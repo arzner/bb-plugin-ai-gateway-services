@@ -1,0 +1,71 @@
+# Agent instructions for bb-plugin-ai-gateway-services
+
+A BB plugin (`AI Gateway Services`, plugin ID `ai-gateway-services`) that routes
+BB's background helper tasks — **Voice input** (`voice`), **Thread titles**
+(`thread-title`), and **Commit messages** (`commit-message`) — through an AI
+gateway (`OmniRoute`, `LiteLLM`, `OpenRouter`, `New-API / One-API`, `Bifrost`)
+using key-scoped virtual API keys instead of host-local upstream OAuth tokens.
+Read `README.md` and `docs/ARCHITECTURE.md` for the full specification.
+
+## Language and privacy
+
+- Everything in the repository and on GitHub is strictly English-only: code,
+  comments, tests, commit messages, branch names, GitHub issues, pull requests,
+  `README.md`, `PLUGIN_OVERVIEW.md`, and `docs/`. Never add `.ru.md` files or
+  bilingual sections.
+- Never commit private/internal hostnames, private IP addresses, real API keys,
+  e-mail addresses, or machine-specific paths. Use neutral examples such as
+  `https://gateway.example.com` and `sk-***`.
+
+## Work items
+
+- Open work lives in GitHub issues of `arzner/bb-plugin-ai-gateway-services`
+  (`gh issue list`). A thread takes one issue; start by reading it and the
+  issues it links.
+- Something found on the way that is out of scope becomes a new issue, not an
+  extra change in the current pull request.
+- The pull request says `Closes #N`. An issue that needs a person (for example,
+  a repository setting) is never closed by an agent.
+
+## Git and pull requests
+
+- One task = one branch = one pull request. Branch names: `feat/…`, `fix/…`,
+  `release/…`. Rename the branch before the first commit.
+- The maintainer squash-merges. Never merge unless the maintainer says so in
+  the thread; never push to `main`.
+- No AI attribution anywhere: no `Co-Authored-By` trailers, no "Generated
+  with …" lines, no session links in commits, pull requests or comments.
+- Never commit `node_modules/`, `dist/` or sandbox dotfiles that may appear in
+  the worktree (`.bashrc`, `.profile`, `.zshrc`, `.zprofile`, `.gitconfig`,
+  `.gitmodules`, `.mcp.json`, `.ripgreprc`, `.claude/`, `.idea/`, `.vscode/`).
+  Stage files by path, not with `git add -A`.
+
+## Security and runtime invariants
+
+- Never require or store gateway admin, master, or `manage` credentials on
+  client BB machines. Operate strictly with least-privilege virtual API keys.
+- Keep configured credentials in BB server-side secret settings
+  (`secret: true`) and check any optional local key-file readers with `lstat`
+  (reject symlinks and files permissive beyond `0600`).
+- Zero external host binary dependencies: multi-minute voice chunking and
+  silence detection must run entirely inside the plugin via embedded
+  WebAssembly (WASM) audio decoding — never require system `ffmpeg`.
+- Parse external HTTP responses and persisted inputs at the boundary with Zod
+  schemas and explicit timeouts respecting BB's task budgets (`8000 ms` for
+  text tasks, `70000 ms` for voice).
+
+## Checks
+
+```sh
+npm test && npm run typecheck && npm run build
+bb plugin publish --check
+```
+
+CI (`.github/workflows/ci.yml`) is the gate on every pull request.
+
+## Never touch the bb you work in
+
+The bb that runs this agent listens on port `38886`. Do not install, reload or
+configure the plugin there and do not point tools at it. Validate with unit
+tests, `bb plugin build`, or a throwaway bb instance on a separate port with
+its own data directory.
