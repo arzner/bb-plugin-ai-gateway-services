@@ -353,6 +353,28 @@ describe("TextCompleter: model retry policy", () => {
     expect(result.model).toBe("model/fallback");
   });
 
+  it("stops on a content-filtered prompt (HTTP 400, code content_filter) without negotiation or failover", async () => {
+    const gw = await start((_req, res) =>
+      sendJson(res, 400, { error: { code: "content_filter", message: "The prompt was filtered", param: "prompt" } }),
+    );
+    const error = await failure(
+      new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "auto", textModels: ["a", "b", "c"] }), "x", call()),
+    );
+    expect(gw.requests).toHaveLength(1);
+    expect(error.message).toContain("HTTP 400 prompt blocked by the content filter (The prompt was filtered)");
+  });
+
+  it("fails over on 501 with a fixed protocol", async () => {
+    const gw = await start((req, res) =>
+      req.body.model === "model/primary"
+        ? sendJson(res, 501, { error: "Not Implemented" })
+        : sendJson(res, 200, responsesReply("from fallback")),
+    );
+    const result = await new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "responses" }), "x", call());
+    expect(result).toMatchObject({ text: "from fallback", model: "model/fallback" });
+    expect(gw.requests).toHaveLength(2);
+  });
+
   it("fails over on a 400 with a numeric code and an unsupported-parameter message", async () => {
     const gw = await start((req, res) =>
       req.body.model === "model/primary"

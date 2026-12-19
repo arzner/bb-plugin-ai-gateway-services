@@ -76,10 +76,10 @@ bb ai-gateway-services test --task complete [--prompt "..."] [--json]
   `chmod 600` or replace the symlink with the file itself.
 - **`HTTP 401` / `HTTP 403`**: the gateway rejected the key; no other model is
   tried.
-- **`HTTP 404` / `408` / `429` / `5xx` (except `501`), timeouts, empty, truncated, unfinished
+- **`HTTP 404` / `408` / `429` / `5xx`, timeouts, empty, truncated, unfinished
   or interrupted replies, or a `400`/`422` about the model or a model-dependent
   parameter**: the next model in `textModels` is tried. Other errors (`413`,
-  `501`, content-filtered replies, connection failures) stop at once.
+  content-filtered prompts or replies, connection failures) stop at once.
   `test` prints each failed attempt.
 - **Redirect errors**: set `baseUrl` to the gateway's final URL; the key is
   never sent to a redirect target.

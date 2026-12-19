@@ -163,6 +163,15 @@ function parseErrorBody(body: string): ParsedErrorBody {
  * first; only without them a narrow message heuristic is used, on the whole
  * bounded message before it is shortened for display.
  */
+/**
+ * Whether an error response says the prompt itself was blocked by a content
+ * filter (Azure OpenAI style `error.code: "content_filter"`). That is the
+ * same on every endpoint and model, so it stops at once.
+ */
+export function isContentFilterRejection(body: string): boolean {
+  return parseErrorBody(body).code?.toLowerCase() === "content_filter";
+}
+
 export function isModelSpecificRejection(body: string): boolean {
   const parsed = parseErrorBody(body);
   // A numeric code (`400`, `"422"`) only repeats the HTTP status: not structured information.
@@ -204,7 +213,7 @@ class AttemptTimeout extends Error {}
 
 /**
  * Model retry policy: whether the next model may succeed where this one
- * failed. Retried: timeouts, 404, 408, 429, 5xx except 501, empty, invalid, truncated or
+ * failed. Retried: timeouts, 404, 408, 429, 5xx, empty, invalid, truncated or
  * interrupted payloads, and model-specific 400/422 (see
  * `isModelSpecificRejection`). Not retried:
  * 401/403, redirects, 413 and other request errors, and network failures,
@@ -216,8 +225,7 @@ function isRetryableForNextModel(failure: AttemptFailure | AttemptTimeout): bool
   if (failure.kind === "filtered") return false;
   if (failure.kind === "network" || failure.status === undefined) return false;
   const status = failure.status;
-  // 501 means the endpoint is not implemented: the same for every model.
-  if (status === 404 || status === 408 || status === 429 || (status >= 500 && status <= 599 && status !== 501)) return true;
+  if (status === 404 || status === 408 || status === 429 || (status >= 500 && status <= 599)) return true;
   if (status === 400 || status === 422) return failure.modelSpecific;
   return false;
 }
@@ -237,7 +245,7 @@ function modelFailureIsRetryable(failures: Array<AttemptFailure | AttemptTimeout
   // its classification. Only when both endpoints were unavailable does a 404
   // on either one (possibly "unknown model") allow the next model.
   if (!isEndpointUnavailable(previous)) return isRetryableForNextModel(previous);
-  return isRetryableForNextModel(previous) || isRetryableForNextModel(last);
+  return [previous, last].some((failure) => failure instanceof AttemptFailure && failure.status === 404);
 }
 
 function isEndpointUnavailable(failure: AttemptFailure | AttemptTimeout): boolean {
@@ -413,6 +421,14 @@ export class TextCompleter {
       }
       if (!response.ok) {
         const errorBody = await this.readErrorBody(response, target.apiKey);
+        if (isContentFilterRejection(errorBody)) {
+          // Terminal before protocol negotiation and model failover.
+          throw new AttemptFailure(
+            "filtered",
+            `HTTP ${response.status} prompt blocked by the content filter${errorDetail(errorBody, target.apiKey)}`,
+            response.status,
+          );
+        }
         throw new AttemptFailure(
           "http",
           `HTTP ${response.status}${errorDetail(errorBody, target.apiKey)}`,
