@@ -132,7 +132,7 @@ export function createGatewayServicesPlugin(deps: GatewayServicesDeps = {}) {
     ): Promise<CompletionResult> {
       // The budget and the caller's signal already apply while reading the configuration.
       const config = await waitWithin(
-        resolve(),
+        resolve,
         signal,
         completer.deadlineFor(startedAt) - completer.now(),
         "AI Gateway Services timed out while reading its configuration",

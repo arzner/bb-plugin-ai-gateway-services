@@ -242,6 +242,40 @@ describe("TextCompleter: unfinished replies", () => {
     ).toThrow(/finish_reason length/u);
   });
 
+  it("stops on a content-filtered reply instead of asking the next model", async () => {
+    const replies = [
+      (res: Parameters<GatewayHandler>[1]) =>
+        sendJson(res, 200, { choices: [{ message: { content: "Partial" }, finish_reason: "content_filter" }] }),
+      (res: Parameters<GatewayHandler>[1]) =>
+        sendSse(res, [
+          { data: { choices: [{ delta: { content: "Partial" }, finish_reason: null }] } },
+          { data: { choices: [{ delta: {}, finish_reason: "content_filter" }] } },
+          { data: "[DONE]" },
+        ]),
+      (res: Parameters<GatewayHandler>[1]) =>
+        sendJson(res, 200, { ...responsesReply("Partial"), status: "incomplete", incomplete_details: { reason: "content_filter" } }),
+      (res: Parameters<GatewayHandler>[1]) =>
+        sendSse(res, [
+          { event: "response.output_text.delta", data: { type: "response.output_text.delta", delta: "Partial" } },
+          {
+            event: "response.incomplete",
+            data: { type: "response.incomplete", response: { status: "incomplete", incomplete_details: { reason: "content_filter" } } },
+          },
+        ]),
+    ];
+    for (const reply of replies) {
+      const gw = await start((_req, res) => reply(res));
+      const error = await failure(
+        new TextCompleter().complete(target(gw.baseUrl, { textModels: ["a", "b", "c"] }), "x", call()),
+      );
+      expect(gw.requests).toHaveLength(1);
+      expect(error.message).toContain("reply blocked by the content filter");
+      expect(error.message).not.toContain("Partial");
+      await gw.close();
+      gateway = undefined;
+    }
+  });
+
   it("fails over when a 200 reply breaks off mid-body", async () => {
     const gw = await start((req, res) => {
       if (req.body.model !== "model/primary") return sendJson(res, 200, responsesReply("Full title"));
@@ -265,6 +299,12 @@ describe("isModelSpecificRejection", () => {
     expect(isModelSpecificRejection(JSON.stringify({ error: { message: "Bad value", code: "unsupported_value", param: "reasoning.effort" } }))).toBe(true);
     expect(isModelSpecificRejection(JSON.stringify({ error: { message: "model is unsupported here", param: "messages" } }))).toBe(false);
     expect(isModelSpecificRejection(JSON.stringify({ error: { message: "unknown model", code: "invalid_json" } }))).toBe(false);
+    // Numeric codes only repeat the status and fall through to the message check.
+    expect(
+      isModelSpecificRejection(JSON.stringify({ error: { message: "Unsupported parameter: reasoning.effort", code: 400 } })),
+    ).toBe(true);
+    expect(isModelSpecificRejection(JSON.stringify({ error: { message: "Unsupported parameter: reasoning.effort", code: "422" } }))).toBe(true);
+    expect(isModelSpecificRejection(JSON.stringify({ error: { message: "Malformed JSON body", code: 400 } }))).toBe(false);
   });
 
   it("uses a narrow message heuristic without structured fields", () => {
@@ -307,6 +347,16 @@ describe("TextCompleter: model retry policy", () => {
     const gw = await start((req, res) =>
       req.body.model === "model/primary"
         ? sendJson(res, 400, { error: { message: "Unsupported parameter: 'reasoning.effort'" } })
+        : sendJson(res, 200, responsesReply("from fallback")),
+    );
+    const result = await new TextCompleter().complete(target(gw.baseUrl), "x", call());
+    expect(result.model).toBe("model/fallback");
+  });
+
+  it("fails over on a 400 with a numeric code and an unsupported-parameter message", async () => {
+    const gw = await start((req, res) =>
+      req.body.model === "model/primary"
+        ? sendJson(res, 400, { error: { message: "Unsupported parameter: reasoning.effort", code: 400 } })
         : sendJson(res, 200, responsesReply("from fallback")),
     );
     const result = await new TextCompleter().complete(target(gw.baseUrl), "x", call());
@@ -572,11 +622,38 @@ describe("TextCompleter: auto wire API", () => {
     ]);
   });
 
-  it("still stops when the first failure was permanent and the alternate is unavailable", async () => {
+  for (const unavailable of [404, 405, 501]) {
+    it(`keeps a permanent 400 terminal when the alternate endpoint answers ${unavailable}`, async () => {
+      const gw = await start((req, res) =>
+        req.path === "/v1/responses"
+          ? sendJson(res, 400, { error: { message: "Unsupported charset for Content-Type" } })
+          : sendJson(res, unavailable, { error: "Route not found" }),
+      );
+      const error = await failure(
+        new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "auto", textModels: ["a", "b", "c"] }), "x", call()),
+      );
+      expect(gw.requests.map((request) => `${request.body.model as string} ${request.path}`)).toEqual([
+        "a /v1/responses",
+        "a /v1/chat/completions",
+      ]);
+      expect(error.message).toContain("HTTP 400 (Unsupported charset for Content-Type)");
+    });
+  }
+
+  it("moves on when /responses is missing (405) and /chat/completions does not know the model (404)", async () => {
+    const gw = await start((req, res) => {
+      if (req.path === "/v1/responses") return sendJson(res, 405, { error: "Method Not Allowed" });
+      return req.body.model === "model/primary"
+        ? sendJson(res, 404, { error: "model not found" })
+        : sendJson(res, 200, chatReply("from fallback"));
+    });
+    const result = await new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call());
+    expect(result).toMatchObject({ text: "from fallback", model: "model/fallback" });
+  });
+
+  it("stops when neither endpoint exists (405 and 501)", async () => {
     const gw = await start((req, res) =>
-      req.path === "/v1/responses"
-        ? sendJson(res, 400, { error: { message: "Malformed JSON body" } })
-        : sendJson(res, 405, { error: "Method Not Allowed" }),
+      req.path === "/v1/responses" ? sendJson(res, 405, { error: "Method Not Allowed" }) : sendJson(res, 501, { error: "Not Implemented" }),
     );
     await failure(new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call()));
     expect(gw.requests).toHaveLength(2);
@@ -614,6 +691,16 @@ describe("TextCompleter: abort", () => {
     await expect(new TextCompleter().complete(target(gw.baseUrl), "x", { signal: controller.signal })).rejects.toBe(reason);
     expect(Date.now() - startedAt).toBeLessThan(1000);
     expect(gw.requests).toHaveLength(1);
+  });
+
+  it("rejects with a non-Error abort reason as-is", async () => {
+    const gw = await start((_req, res) => sendJson(res, 200, responsesReply("x")));
+    const controller = new AbortController();
+    controller.abort("stopped by user");
+    await expect(new TextCompleter().complete(target(gw.baseUrl), "x", { signal: controller.signal })).rejects.toBe(
+      "stopped by user",
+    );
+    expect(gw.requests).toHaveLength(0);
   });
 
   it("does not send a request when the signal is already aborted", async () => {

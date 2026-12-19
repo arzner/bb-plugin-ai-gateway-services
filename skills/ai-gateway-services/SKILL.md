@@ -54,7 +54,8 @@ Inside 2 and 3:
   names (the other prefix's URL, `GOOGLE_GEMINI_BASE_URL` or
   `ANTHROPIC_BASE_URL` + `/v1`). Several origins: "Ambiguous gateway" error.
 - No URL variable at all: `model_providers.omniroute.base_url` from
-  `~/.codex/config.toml` (not a symlink, not group- or world-writable).
+  `~/.codex/config.toml` (not a symlink, not group- or world-writable). If the
+  source supplies URL variables that are all invalid, it is skipped instead.
 - Unused `AI_GATEWAY_*` / `OMNIROUTE_*` variables (e.g. `AI_GATEWAY_BASE_URL`
   without `AI_GATEWAY_API_KEY`) show up as warnings in `status`; vendor URLs
   such as `ANTHROPIC_BASE_URL` are ignored silently.
@@ -75,10 +76,10 @@ bb ai-gateway-services test --task complete [--prompt "..."] [--json]
   `chmod 600` or replace the symlink with the file itself.
 - **`HTTP 401` / `HTTP 403`**: the gateway rejected the key; no other model is
   tried.
-- **`HTTP 404` / `408` / `429` / `5xx`, timeouts, empty, truncated, unfinished
+- **`HTTP 404` / `408` / `429` / `5xx` (except `501`), timeouts, empty, truncated, unfinished
   or interrupted replies, or a `400`/`422` about the model or a model-dependent
   parameter**: the next model in `textModels` is tried. Other errors (`413`,
-  connection failures) stop at once.
+  `501`, content-filtered replies, connection failures) stop at once.
   `test` prints each failed attempt.
 - **Redirect errors**: set `baseUrl` to the gateway's final URL; the key is
   never sent to a redirect target.

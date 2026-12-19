@@ -235,6 +235,35 @@ describe("time budget at service entry", () => {
     await harness.lifecycle.dispose();
   });
 
+  it("does not start reading the configuration for an already-aborted call", async () => {
+    let calls = 0;
+    const failingResolve: typeof resolveGatewayConfig = async (settings, options) => {
+      calls += 1;
+      if (calls > 1) throw new Error("configuration read failed");
+      return resolveGatewayConfig(settings, options);
+    };
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const { harness } = await load(
+        { baseUrl: "https://gateway.example.com/v1", apiKey: SECRET },
+        {},
+        { resolveConfig: failingResolve },
+      );
+      const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+      const controller = new AbortController();
+      controller.abort("cancelled by the composer");
+      await expect(service.complete!("x", { signal: controller.signal })).rejects.toBe("cancelled by the composer");
+      expect(calls).toBe(1);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(unhandled).toEqual([]);
+      await harness.lifecycle.dispose();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
   it("gives up at the deadline while the configuration is still being read", async () => {
     const { harness } = await load(
       { baseUrl: "https://gateway.example.com/v1", apiKey: SECRET },

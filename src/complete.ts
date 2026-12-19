@@ -164,7 +164,9 @@ function parseErrorBody(body: string): ParsedErrorBody {
  * bounded message before it is shortened for display.
  */
 export function isModelSpecificRejection(body: string): boolean {
-  const error = parseErrorBody(body);
+  const parsed = parseErrorBody(body);
+  // A numeric code (`400`, `"422"`) only repeats the HTTP status: not structured information.
+  const error = parsed.code !== undefined && /^\d+$/u.test(parsed.code) ? { ...parsed, code: undefined } : parsed;
   if (error.code !== undefined) {
     if (MODEL_ERROR_CODE.test(error.code)) return true;
     if (PARAMETER_ERROR_CODES.has(error.code.toLowerCase())) {
@@ -179,6 +181,8 @@ export function isModelSpecificRejection(body: string): boolean {
 type FailureKind =
   /** The gateway answered with a non-2xx status. */
   | "http"
+  /** The reply was blocked by a content filter: the same prompt is filtered for every model. */
+  | "filtered"
   /** 2xx with an empty, invalid, failed or oversized payload. */
   | "payload"
   /** The request did not reach the gateway or broke off. */
@@ -200,7 +204,7 @@ class AttemptTimeout extends Error {}
 
 /**
  * Model retry policy: whether the next model may succeed where this one
- * failed. Retried: timeouts, 404, 408, 429, 5xx, empty, invalid, truncated or
+ * failed. Retried: timeouts, 404, 408, 429, 5xx except 501, empty, invalid, truncated or
  * interrupted payloads, and model-specific 400/422 (see
  * `isModelSpecificRejection`). Not retried:
  * 401/403, redirects, 413 and other request errors, and network failures,
@@ -209,9 +213,11 @@ class AttemptTimeout extends Error {}
 function isRetryableForNextModel(failure: AttemptFailure | AttemptTimeout): boolean {
   if (failure instanceof AttemptTimeout) return true;
   if (failure.kind === "payload") return true;
+  if (failure.kind === "filtered") return false;
   if (failure.kind === "network" || failure.status === undefined) return false;
   const status = failure.status;
-  if (status === 404 || status === 408 || status === 429 || (status >= 500 && status <= 599)) return true;
+  // 501 means the endpoint is not implemented: the same for every model.
+  if (status === 404 || status === 408 || status === 429 || (status >= 500 && status <= 599 && status !== 501)) return true;
   if (status === 400 || status === 422) return failure.modelSpecific;
   return false;
 }
@@ -225,13 +231,22 @@ function isRetryableForNextModel(failure: AttemptFailure | AttemptTimeout): bool
  */
 function modelFailureIsRetryable(failures: Array<AttemptFailure | AttemptTimeout>): boolean {
   const last = failures.at(-1)!;
-  if (isRetryableForNextModel(last)) return true;
-  const endpointUnavailable =
-    last instanceof AttemptFailure &&
-    last.kind === "http" &&
-    last.status !== undefined &&
-    ENDPOINT_UNAVAILABLE_STATUSES.has(last.status);
-  return endpointUnavailable && failures.slice(0, -1).some(isRetryableForNextModel);
+  const previous = failures.at(-2);
+  if (previous === undefined || !isEndpointUnavailable(last)) return isRetryableForNextModel(last);
+  // The alternate endpoint is merely unavailable: the original failure keeps
+  // its classification. Only when both endpoints were unavailable does a 404
+  // on either one (possibly "unknown model") allow the next model.
+  if (!isEndpointUnavailable(previous)) return isRetryableForNextModel(previous);
+  return isRetryableForNextModel(previous) || isRetryableForNextModel(last);
+}
+
+function isEndpointUnavailable(failure: AttemptFailure | AttemptTimeout): boolean {
+  return (
+    failure instanceof AttemptFailure &&
+    failure.kind === "http" &&
+    failure.status !== undefined &&
+    ENDPOINT_UNAVAILABLE_STATUSES.has(failure.status)
+  );
 }
 
 /**
@@ -489,6 +504,7 @@ const contentPartSchema = z.looseObject({ type: z.string().optional(), text: z.s
 
 const responsesOutputSchema = z.looseObject({
   status: z.string().nullish(),
+  incomplete_details: z.looseObject({ reason: z.string().nullish() }).nullish(),
   output_text: z.string().optional(),
   output: z
     .array(
@@ -546,6 +562,7 @@ const TERMINAL_FAILURE_EVENTS = new Set([
 export function extractResponsesText(value: unknown): string {
   const parsed = responsesOutputSchema.safeParse(value);
   if (!parsed.success) return "";
+  if (parsed.data.incomplete_details?.reason === "content_filter") throw filteredFailure();
   if (parsed.data.status != null && FAILED_RESPONSE_STATUSES.has(parsed.data.status)) {
     throw new AttemptFailure("payload", `response ${parsed.data.status}`);
   }
@@ -563,13 +580,19 @@ export function extractResponsesText(value: unknown): string {
 }
 
 /** Chat `finish_reason` values that mean the reply was cut off or replaced. */
-const TRUNCATED_FINISH_REASONS = new Set(["length", "content_filter"]);
-
 function checkFinishReason(reason: string | null | undefined): void {
   if (reason === "error") throw new AttemptFailure("payload", "completion finished with an error");
-  if (reason != null && TRUNCATED_FINISH_REASONS.has(reason)) {
-    throw new AttemptFailure("payload", `reply incomplete (finish_reason ${reason})`);
-  }
+  if (reason === "content_filter") throw filteredFailure();
+  if (reason === "length") throw new AttemptFailure("payload", "reply incomplete (finish_reason length)");
+}
+
+function isFilteredResponse(value: unknown): boolean {
+  const parsed = responsesOutputSchema.safeParse(value);
+  return parsed.success && parsed.data.incomplete_details?.reason === "content_filter";
+}
+
+function filteredFailure(): AttemptFailure {
+  return new AttemptFailure("filtered", "reply blocked by the content filter");
 }
 
 function extractChatText(value: unknown): string {
@@ -624,11 +647,12 @@ export function parseSse(body: string, secret = ""): string {
       if (line.startsWith("event:")) eventName = line.slice(6).trim();
       else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /u, ""));
     }
-    if (eventName !== undefined && TERMINAL_FAILURE_EVENTS.has(eventName)) {
-      throw new AttemptFailure("payload", `stream ended with ${eventName}${errorDetail(data.join("\n"), secret)}`);
-    }
-    if (data.length === 0) continue;
+    const terminalEvent = eventName !== undefined && TERMINAL_FAILURE_EVENTS.has(eventName);
     const payload = data.join("\n");
+    if (data.length === 0) {
+      if (terminalEvent) throw new AttemptFailure("payload", `stream ended with ${eventName}`);
+      continue;
+    }
     if (payload.trim() === "[DONE]") {
       chatFinished = true;
       continue;
@@ -637,14 +661,17 @@ export function parseSse(body: string, secret = ""): string {
     try {
       json = JSON.parse(payload);
     } catch {
+      if (terminalEvent) throw new AttemptFailure("payload", `stream ended with ${eventName}${errorDetail(payload, secret)}`);
       continue;
     }
     const event = sseEventSchema.safeParse(json);
-    if (!event.success) continue;
-    const type = event.data.type ?? eventName;
+    const type = (event.success ? event.data.type : undefined) ?? eventName;
     if (type !== undefined && TERMINAL_FAILURE_EVENTS.has(type)) {
+      // A filtered response stays terminal; other failures may work on the next model.
+      if (event.success && isFilteredResponse(event.data.response)) throw filteredFailure();
       throw new AttemptFailure("payload", `stream ended with ${type}${errorDetail(payload, secret)}`);
     }
+    if (!event.success) continue;
     if (hasErrorField(json)) {
       throw new AttemptFailure("payload", `stream error${errorDetail(payload, secret)}`);
     }
@@ -749,17 +776,19 @@ function networkMessage(error: unknown): string {
 }
 
 /**
- * Wait for `promise`, but give up when `signal` aborts (rejecting with its
- * reason) or after `timeoutMs` (rejecting with `timeoutMessage`). The
- * underlying work is not cancelled; its late result is ignored.
+ * Run `start()` and wait for its promise, but give up when `signal` aborts
+ * (rejecting with its reason, as-is) or after `timeoutMs` (rejecting with
+ * `timeoutMessage`). An already-aborted signal never calls `start`. The
+ * underlying work is not cancelled; its late result or rejection is ignored.
  */
 export function waitWithin<T>(
-  promise: Promise<T>,
+  start: () => Promise<T>,
   signal: AbortSignal,
   timeoutMs: number,
   timeoutMessage: string,
 ): Promise<T> {
-  throwIfAborted(signal);
+  // Check first: an aborted call never starts the work, so nothing is left to reject unobserved.
+  if (signal.aborted) return Promise.reject(abortReason(signal));
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => {
       cleanup();
@@ -774,6 +803,14 @@ export function waitWithin<T>(
       signal.removeEventListener("abort", onAbort);
     };
     signal.addEventListener("abort", onAbort, { once: true });
+    let promise: Promise<T>;
+    try {
+      promise = start();
+    } catch (error) {
+      cleanup();
+      reject(error);
+      return;
+    }
     promise.then(
       (value) => {
         cleanup();
@@ -787,9 +824,10 @@ export function waitWithin<T>(
   });
 }
 
-function abortReason(signal: AbortSignal): Error {
+/** The caller's abort reason as-is (any value); a cancellation error only when there is none. */
+function abortReason(signal: AbortSignal): unknown {
   const reason: unknown = signal.reason;
-  return reason instanceof Error ? reason : new DOMException("The request was cancelled", "AbortError");
+  return reason === undefined ? new DOMException("The request was cancelled", "AbortError") : reason;
 }
 
 function throwIfAborted(signal: AbortSignal): void {

@@ -527,10 +527,22 @@ export async function resolveGatewayConfig(
     const urls: Resolved<string>[] = dedicated
       .map((entry) => entry.baseUrl)
       .filter((value): value is Resolved<string> => valid(value));
+    /** Every URL variable this source supplies, usable or not. */
+    const supplied = dedicated.filter((entry) => entry.baseUrl !== null).map((entry) => `${entry.prefix}_BASE_URL`);
     for (const key of VENDOR_BASE_URL_ENV_KEYS) {
       const raw = values.get(key)?.trim();
-      const derived = raw ? deriveBaseUrl(raw) : null;
+      if (!raw) continue;
+      supplied.push(key);
+      const derived = deriveBaseUrl(raw);
       if (derived !== null) urls.push({ value: derived, source: `${origin} ${key} (+/v1)` });
+    }
+    // The source names a destination; if none of it is usable, never fall back
+    // to the Codex URL, which may point elsewhere.
+    if (supplied.length > 0 && urls.length === 0) {
+      warnings.push(
+        `Ignored ${label}: it has ${keyed.prefix}_API_KEY, but none of its URL variables (${supplied.join(", ")}) is a valid URL`,
+      );
+      return null;
     }
     const origins = new Set(urls.map((url) => new URL(url.value).origin));
     if (origins.size > 1) {
@@ -541,7 +553,7 @@ export async function resolveGatewayConfig(
       );
       return "ambiguous";
     }
-    // Codex config.toml only completes a source that names no URL itself.
+    // Codex config.toml only completes a source that supplies no URL variable at all.
     const baseUrl = urls[0] ?? (await readCodexBaseUrl());
     if (baseUrl === null) {
       warnings.push(`Ignored ${label}: it has ${keyed.prefix}_API_KEY but no base URL`);

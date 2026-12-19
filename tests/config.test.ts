@@ -337,6 +337,19 @@ describe("resolveGatewayConfig", () => {
     expect(config.warnings.join("\n")).toContain("Ignored the environment: its base URL is invalid");
   });
 
+  it("never falls back to the Codex URL when the source supplies only unusable URLs", async () => {
+    await writeCodexConfig('[model_providers.omniroute]\nbase_url = "https://codex.example.com/v1"\n');
+    const config = await resolveGatewayConfig(
+      {},
+      { env: { OMNIROUTE_API_KEY: "sk-env", ANTHROPIC_BASE_URL: "gateway.example.com" }, homeDir: home },
+    );
+    expect(config.baseUrl).toBeNull();
+    expect(config.apiKey).toBeNull();
+    expect(config.warnings).toContain(
+      "Ignored the environment: it has OMNIROUTE_API_KEY, but none of its URL variables (ANTHROPIC_BASE_URL) is a valid URL",
+    );
+  });
+
   it("ignores a world-writable or symlinked Codex config.toml", async () => {
     await writeCodexConfig('[model_providers.omniroute]\nbase_url = "https://codex.example.com/v1"\n', 0o666);
     const env = { OMNIROUTE_API_KEY: "sk-env" };

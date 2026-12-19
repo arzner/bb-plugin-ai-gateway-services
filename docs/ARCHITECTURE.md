@@ -164,7 +164,7 @@ No admin/master credentials are ever used. The base URL and the API key are reso
 | 2 | Otherwise the first key (`AI_GATEWAY_API_KEY`, then `OMNIROUTE_API_KEY`) may only go to the single gateway origin the source names: the other prefix's `*_BASE_URL`, `GOOGLE_GEMINI_BASE_URL` (+ `/v1`, after stripping `/v1beta`), or `ANTHROPIC_BASE_URL` (+ `/v1`), in this order. |
 | 3 | If those URLs point at more than one origin, the key's destination is ambiguous: a configuration error, and no later source is tried. |
 | 4 | If the source sets no URL variable at all, the URL comes from `model_providers.omniroute.base_url` in `~/.codex/config.toml` (parsed as TOML; not a symlink, owned by the current UID, not group- or world-writable). Only the `omniroute` provider is read. |
-| 5 | A source with a key but no usable URL, or with an invalid dedicated URL, is skipped with a warning. |
+| 5 | A source with a key but no usable URL is skipped with a warning: an invalid dedicated URL, or URL variables that are all invalid (for example `ANTHROPIC_BASE_URL` without a scheme). The Codex URL of step 4 is never used for a source that supplies a URL variable, valid or not. |
 
 Dedicated gateway variables (`AI_GATEWAY_*`, `OMNIROUTE_*`) that end up unused (for example `AI_GATEWAY_BASE_URL` without `AI_GATEWAY_API_KEY`) produce a warning shown in `status` and the plugin log. Ambient vendor variables (`ANTHROPIC_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`) set for other tools are ignored silently.
 
