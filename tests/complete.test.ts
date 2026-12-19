@@ -673,6 +673,22 @@ describe("TextCompleter: auto wire API", () => {
     expect(result).toMatchObject({ text: "from fallback", model: "model/fallback" });
   });
 
+  it("moves on when /responses answers 501 for the model (param model) and /chat/completions is 405", async () => {
+    const gw = await start((req, res) => {
+      if (req.body.model !== "model/primary") return sendJson(res, 200, responsesReply("from fallback"));
+      return req.path === "/v1/responses"
+        ? sendJson(res, 501, { error: { message: "Backend for this model is not implemented", param: "model" } })
+        : sendJson(res, 405, { error: "Method Not Allowed" });
+    });
+    const result = await new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call());
+    expect(result).toMatchObject({ text: "from fallback", model: "model/fallback" });
+    expect(gw.requests.map((request) => `${request.body.model as string} ${request.path}`)).toEqual([
+      "model/primary /v1/responses",
+      "model/primary /v1/chat/completions",
+      "model/fallback /v1/responses",
+    ]);
+  });
+
   it("stops when neither endpoint exists (405 and 501)", async () => {
     const gw = await start((req, res) =>
       req.path === "/v1/responses" ? sendJson(res, 405, { error: "Method Not Allowed" }) : sendJson(res, 501, { error: "Not Implemented" }),

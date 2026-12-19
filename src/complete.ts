@@ -202,7 +202,7 @@ class AttemptFailure extends Error {
     readonly kind: FailureKind,
     message: string,
     readonly status?: number,
-    /** For 400/422: whether the rejection is about this model. */
+    /** Whether the error's `code`/`param` (or message) names the model or a model-dependent parameter. */
     readonly modelSpecific = false,
   ) {
     super(message);
@@ -242,18 +242,25 @@ function modelFailureIsRetryable(failures: Array<AttemptFailure | AttemptTimeout
   const previous = failures.at(-2);
   if (previous === undefined || !isEndpointUnavailable(last)) return isRetryableForNextModel(last);
   // The alternate endpoint is merely unavailable: the original failure keeps
-  // its classification. Only when both endpoints were unavailable does a 404
-  // on either one (possibly "unknown model") allow the next model.
+  // its classification. Only when both endpoints were unavailable at the
+  // endpoint level does a 404 on either one (possibly "unknown model") allow
+  // the next model.
   if (!isEndpointUnavailable(previous)) return isRetryableForNextModel(previous);
   return [previous, last].some((failure) => failure instanceof AttemptFailure && failure.status === 404);
 }
 
+/**
+ * An endpoint-level "not offered here" answer. A 404/405/501 whose structured
+ * `code`/`param` (or message) names the model is about the model, not the
+ * route, and is judged by the normal retry policy instead.
+ */
 function isEndpointUnavailable(failure: AttemptFailure | AttemptTimeout): boolean {
   return (
     failure instanceof AttemptFailure &&
     failure.kind === "http" &&
     failure.status !== undefined &&
-    ENDPOINT_UNAVAILABLE_STATUSES.has(failure.status)
+    ENDPOINT_UNAVAILABLE_STATUSES.has(failure.status) &&
+    !failure.modelSpecific
   );
 }
 
