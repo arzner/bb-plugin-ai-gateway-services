@@ -41,16 +41,23 @@ combined with a URL from another source:
 
 1. Plugin settings: both `baseUrl` and `apiKey`, or neither (only one is an
    error).
-2. BB server environment: `AI_GATEWAY_API_KEY` → `OMNIROUTE_API_KEY` with
-   `AI_GATEWAY_BASE_URL` → `OMNIROUTE_BASE_URL` → `GOOGLE_GEMINI_BASE_URL` /
-   `ANTHROPIC_BASE_URL` (+ `/v1`).
+2. BB server environment.
 3. `~/.config/bb/omniroute-runtime.env` with the same variable names. It must be
    a regular file (not a symlink) owned by the BB server's user with mode
    `0600` or `0400`.
 
-In 2 and 3, a key without any URL variable takes the URL from
-`model_providers.omniroute.base_url` in `~/.codex/config.toml` (not a symlink,
-not group- or world-writable). A source with a key but no URL is skipped.
+Inside 2 and 3:
+
+- A complete same-prefix pair wins: `AI_GATEWAY_BASE_URL` + `AI_GATEWAY_API_KEY`,
+  then `OMNIROUTE_BASE_URL` + `OMNIROUTE_API_KEY`.
+- A key without its own URL may only use the single gateway origin the source
+  names (the other prefix's URL, `GOOGLE_GEMINI_BASE_URL` or
+  `ANTHROPIC_BASE_URL` + `/v1`). Several origins: "Ambiguous gateway" error.
+- No URL variable at all: `model_providers.omniroute.base_url` from
+  `~/.codex/config.toml` (not a symlink, not group- or world-writable).
+- Unused `AI_GATEWAY_*` / `OMNIROUTE_*` variables (e.g. `AI_GATEWAY_BASE_URL`
+  without `AI_GATEWAY_API_KEY`) show up as warnings in `status`; vendor URLs
+  such as `ANTHROPIC_BASE_URL` are ignored silently.
 
 ## Diagnose
 
@@ -61,15 +68,17 @@ bb ai-gateway-services test --task complete [--prompt "..."] [--json]
 ```
 
 - **Not ready / needs configuration**: no complete base URL and key pair was
-  found, only one of `baseUrl` / `apiKey` is set in the settings, or a setting
-  is invalid. `status` lists the problem and every ignored source.
+  found, only one of `baseUrl` / `apiKey` is set in the settings, the
+  environment is ambiguous, or a setting is invalid. `status` lists the
+  problem and every ignored variable or file.
 - **Ignored `~/.config/bb/omniroute-runtime.env`**: fix the mode with
   `chmod 600` or replace the symlink with the file itself.
 - **`HTTP 401` / `HTTP 403`**: the gateway rejected the key; no other model is
   tried.
-- **`HTTP 404` / `408` / `429` / `5xx`, timeouts, empty or incomplete replies,
-  or a `400`/`422` about the model or an unsupported parameter**: the next model
-  in `textModels` is tried. Other errors (`413`, network failures) stop at once.
+- **`HTTP 404` / `408` / `429` / `5xx`, timeouts, empty, truncated, unfinished
+  or interrupted replies, or a `400`/`422` about the model or a model-dependent
+  parameter**: the next model in `textModels` is tried. Other errors (`413`,
+  connection failures) stop at once.
   `test` prints each failed attempt.
 - **Redirect errors**: set `baseUrl` to the gateway's final URL; the key is
   never sent to a redirect target.

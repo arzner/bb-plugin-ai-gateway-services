@@ -10,6 +10,7 @@ import {
 import {
   GatewayCompletionError,
   TextCompleter,
+  waitWithin,
   type CompletionResult,
   type FetchLike,
 } from "./complete.js";
@@ -89,6 +90,8 @@ export const SETTINGS = {
 } satisfies PluginSettingDescriptors;
 
 export interface GatewayServicesDeps extends ResolveOptions {
+  /** Replaces `resolveGatewayConfig` (tests). */
+  resolveConfig?: typeof resolveGatewayConfig;
   fetchImpl?: FetchLike;
   now?: () => number;
   /** Time budget of one text completion; defaults to BB's 8000 ms. */
@@ -108,7 +111,8 @@ export function createGatewayServicesPlugin(deps: GatewayServicesDeps = {}) {
       ...(deps.homeDir !== undefined ? { homeDir: deps.homeDir } : {}),
       ...(deps.expectedUid !== undefined ? { expectedUid: deps.expectedUid } : {}),
     };
-    const resolve = () => resolveGatewayConfig(currentSettings, resolveOptions);
+    const resolveConfig = deps.resolveConfig ?? resolveGatewayConfig;
+    const resolve = () => resolveConfig(currentSettings, resolveOptions);
     const completer = new TextCompleter({
       ...(deps.fetchImpl !== undefined ? { fetchImpl: deps.fetchImpl } : {}),
       ...(deps.now !== undefined ? { now: deps.now } : {}),
@@ -126,7 +130,13 @@ export function createGatewayServicesPlugin(deps: GatewayServicesDeps = {}) {
       signal: AbortSignal,
       startedAt: number,
     ): Promise<CompletionResult> {
-      const config = await resolve();
+      // The budget and the caller's signal already apply while reading the configuration.
+      const config = await waitWithin(
+        resolve(),
+        signal,
+        completer.deadlineFor(startedAt) - completer.now(),
+        "AI Gateway Services timed out while reading its configuration",
+      );
       const problem = configProblem(config);
       if (problem !== null) throw new Error(problem);
       return completer.complete(

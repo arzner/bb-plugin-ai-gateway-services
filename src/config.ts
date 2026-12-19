@@ -25,9 +25,13 @@ const MAX_LOCAL_FILE_BYTES = 64 * 1024;
 const MAX_TEXT_MODELS = 8;
 
 /** Environment variables, in priority order. */
-const BASE_URL_ENV_KEYS = ["AI_GATEWAY_BASE_URL", "OMNIROUTE_BASE_URL"] as const;
-const DERIVED_BASE_URL_ENV_KEYS = ["GOOGLE_GEMINI_BASE_URL", "ANTHROPIC_BASE_URL"] as const;
-const API_KEY_ENV_KEYS = ["AI_GATEWAY_API_KEY", "OMNIROUTE_API_KEY"] as const;
+/**
+ * Dedicated gateway variable prefixes, in priority order: `<PREFIX>_BASE_URL`
+ * and `<PREFIX>_API_KEY` form a pair.
+ */
+const GATEWAY_ENV_PREFIXES = ["AI_GATEWAY", "OMNIROUTE"] as const;
+/** Ambient vendor URLs of other tools; the OpenAI root is derived (+ `/v1`). */
+const VENDOR_BASE_URL_ENV_KEYS = ["GOOGLE_GEMINI_BASE_URL", "ANTHROPIC_BASE_URL"] as const;
 
 /** Raw plugin settings as BB hands them to the plugin. */
 export interface GatewaySettings {
@@ -367,29 +371,6 @@ interface Resolved<T> {
   source: ValueSource;
 }
 
-function envCandidates(
-  values: { get(key: string): string | undefined },
-  origin: string,
-): { baseUrl: Candidate[]; apiKey: Candidate[] } {
-  const baseUrl: Candidate[] = [];
-  for (const key of BASE_URL_ENV_KEYS) {
-    const value = values.get(key)?.trim();
-    if (value) baseUrl.push({ value, source: `${origin} ${key}` });
-  }
-  for (const key of DERIVED_BASE_URL_ENV_KEYS) {
-    const value = values.get(key)?.trim();
-    if (!value) continue;
-    const derived = deriveBaseUrl(value);
-    baseUrl.push({ value: derived ?? value, source: `${origin} ${key} (+/v1)` });
-  }
-  const apiKey: Candidate[] = [];
-  for (const key of API_KEY_ENV_KEYS) {
-    const value = values.get(key)?.trim();
-    if (value) apiKey.push({ value, source: `${origin} ${key}` });
-  }
-  return { baseUrl, apiKey };
-}
-
 function pickFirstValid<T>(
   candidates: Candidate[],
   schema: z.ZodType<T, string>,
@@ -438,9 +419,13 @@ interface CredentialPair {
  * 2. the process environment;
  * 3. `~/.config/bb/omniroute-runtime.env` (owner-only, checked with `lstat`).
  *
- * In 2 and 3, when no URL variable is set, the URL may come from
- * `model_providers.omniroute.base_url` in `~/.codex/config.toml`. A source
- * with only a key or only a URL is skipped with a warning.
+ * Inside 2 and 3 a complete same-prefix pair wins (`AI_GATEWAY_*`, then
+ * `OMNIROUTE_*`). A key without its own URL may only use the single gateway
+ * origin the source names (the other prefix's URL or a vendor URL + `/v1`),
+ * or, when it names none, `model_providers.omniroute.base_url` from
+ * `~/.codex/config.toml`. Several origins make the source ambiguous, which is
+ * a configuration error. Dedicated variables that end up unused produce a
+ * warning; ambient vendor URLs do not.
  * The other values come from plugin settings or their defaults.
  */
 export async function resolveGatewayConfig(
@@ -479,26 +464,90 @@ export async function resolveGatewayConfig(
     return codexBaseUrl;
   };
 
+  /**
+   * Find the credential pair inside one source (environment or runtime env
+   * file); see `docs/ARCHITECTURE.md` section 5 for the rules.
+   */
   const pairFrom = async (
-    candidates: { baseUrl: Candidate[]; apiKey: Candidate[] },
+    values: { get(key: string): string | undefined },
+    origin: string,
     source: CredentialPair["source"],
     label: string,
-  ): Promise<CredentialPair | null> => {
-    const apiKey = pickFirstValid(candidates.apiKey, apiKeySchema, "apiKey", warnings);
-    const urlFromVariables = pickFirstValid(candidates.baseUrl, baseUrlSchema, "baseUrl", warnings);
-    // A URL without a key is normal (e.g. ANTHROPIC_BASE_URL for another tool).
-    if (apiKey === null) return null;
-    if (candidates.baseUrl.length > 0 && urlFromVariables === null) {
+  ): Promise<CredentialPair | "ambiguous" | null> => {
+    const read = <T>(key: string, schema: z.ZodType<T, string>): Resolved<T> | "invalid" | null => {
+      const raw = values.get(key)?.trim();
+      if (!raw) return null;
+      const parsed = schema.safeParse(raw);
+      if (parsed.success) return { value: parsed.data, source: `${origin} ${key}` };
+      warnings.push(`Ignored ${origin} ${key}: ${issueText(parsed.error)}`);
+      return "invalid";
+    };
+    const valid = <T>(value: Resolved<T> | "invalid" | null): value is Resolved<T> =>
+      value !== null && value !== "invalid";
+
+    const dedicated = GATEWAY_ENV_PREFIXES.map((prefix) => ({
+      prefix,
+      baseUrl: read(`${prefix}_BASE_URL`, baseUrlSchema),
+      apiKey: read(`${prefix}_API_KEY`, apiKeySchema),
+    }));
+    const warnUnused = (chosen: string | null) => {
+      for (const entry of dedicated) {
+        if (entry.prefix === chosen) continue;
+        const hasUrl = entry.baseUrl !== null;
+        const hasKey = entry.apiKey !== null;
+        if (hasUrl !== hasKey) {
+          const [set, missing] = hasUrl ? ["BASE_URL", "API_KEY"] : ["API_KEY", "BASE_URL"];
+          warnings.push(
+            `Ignored ${origin} ${entry.prefix}_${set}: ${entry.prefix}_${missing} is not set next to it` +
+              (chosen === null ? "" : `; using the ${chosen}_* pair`),
+          );
+        }
+      }
+    };
+
+    // 1. A complete same-prefix pair, AI_GATEWAY_* before OMNIROUTE_*.
+    for (const entry of dedicated) {
+      if (valid(entry.baseUrl) && valid(entry.apiKey)) {
+        warnUnused(entry.prefix);
+        return { baseUrl: entry.baseUrl, apiKey: entry.apiKey, source };
+      }
+    }
+
+    // 2. A key without a URL of its own prefix: it may only go to the one
+    //    gateway this source points at.
+    const keyed = dedicated.find((entry) => valid(entry.apiKey));
+    if (keyed === undefined || !valid(keyed.apiKey)) {
+      warnUnused(null);
+      return null;
+    }
+    if (dedicated.some((entry) => entry.baseUrl === "invalid")) {
       warnings.push(`Ignored ${label}: its base URL is invalid`);
       return null;
     }
+    const urls: Resolved<string>[] = dedicated
+      .map((entry) => entry.baseUrl)
+      .filter((value): value is Resolved<string> => valid(value));
+    for (const key of VENDOR_BASE_URL_ENV_KEYS) {
+      const raw = values.get(key)?.trim();
+      const derived = raw ? deriveBaseUrl(raw) : null;
+      if (derived !== null) urls.push({ value: derived, source: `${origin} ${key} (+/v1)` });
+    }
+    const origins = new Set(urls.map((url) => new URL(url.value).origin));
+    if (origins.size > 1) {
+      errors.push(
+        `Ambiguous gateway in ${label}: ${keyed.prefix}_API_KEY is set without ${keyed.prefix}_BASE_URL, and the gateway URLs point at ` +
+          `different origins (${urls.map((url) => url.source).join(", ")}). Set ${keyed.prefix}_BASE_URL next to the key, ` +
+          "or set baseUrl and apiKey in the plugin settings.",
+      );
+      return "ambiguous";
+    }
     // Codex config.toml only completes a source that names no URL itself.
-    const baseUrl = urlFromVariables ?? (await readCodexBaseUrl());
+    const baseUrl = urls[0] ?? (await readCodexBaseUrl());
     if (baseUrl === null) {
-      warnings.push(`Ignored ${label}: it has an API key but no base URL`);
+      warnings.push(`Ignored ${label}: it has ${keyed.prefix}_API_KEY but no base URL`);
       return null;
     }
-    return { baseUrl, apiKey, source };
+    return { baseUrl, apiKey: keyed.apiKey, source };
   };
 
   let pair: CredentialPair | null = null;
@@ -525,18 +574,16 @@ export async function resolveGatewayConfig(
       }
     }
   } else {
-    pair = await pairFrom(envCandidates({ get: (key) => env[key] }, "env"), "env", "the environment");
-    if (pair === null) {
+    const fromEnv = await pairFrom({ get: (key) => env[key] }, "env", "env", "the environment");
+    if (fromEnv !== "ambiguous") pair = fromEnv;
+    if (fromEnv === null) {
       const file = await readLocalFile(path.join(homeDir, ".config", "bb", "omniroute-runtime.env"), {
         ownerOnly: true,
         expectedUid: uid,
       });
       if (file.ok) {
-        pair = await pairFrom(
-          envCandidates(parseDotenv(file.content), RUNTIME_ENV_FILE),
-          "runtime-env-file",
-          RUNTIME_ENV_FILE,
-        );
+        const fromFile = await pairFrom(parseDotenv(file.content), RUNTIME_ENV_FILE, "runtime-env-file", RUNTIME_ENV_FILE);
+        if (fromFile !== "ambiguous") pair = fromFile;
       } else if (!file.missing) {
         warnings.push(`Ignored ${RUNTIME_ENV_FILE}: it ${file.reason}`);
       }

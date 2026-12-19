@@ -4,6 +4,7 @@ import {
   COMPLETION_INSTRUCTIONS,
   errorDetail,
   GatewayCompletionError,
+  isModelSpecificRejection,
   parseSse,
   redactSecret,
   TextCompleter,
@@ -199,6 +200,82 @@ describe("TextCompleter: terminal stream failures", () => {
   });
 });
 
+describe("TextCompleter: unfinished replies", () => {
+  it("fails over when a Responses stream closes after a delta without response.completed", async () => {
+    const gw = await start((req, res) =>
+      req.body.model === "model/primary"
+        ? sendSse(res, [{ event: "response.output_text.delta", data: { type: "response.output_text.delta", delta: "Partial" } }])
+        : sendJson(res, 200, responsesReply("Full title")),
+    );
+    const result = await new TextCompleter().complete(target(gw.baseUrl), "x", call());
+    expect(result).toMatchObject({ text: "Full title", model: "model/fallback" });
+    expect(result.attempts[0]!.message).toBe("stream ended before response.completed");
+  });
+
+  it("fails over when a chat stream stops after a delta without [DONE] or finish_reason", async () => {
+    const gw = await start((req, res) =>
+      req.body.model === "model/primary"
+        ? sendSse(res, [{ data: { choices: [{ delta: { content: "Partial" }, finish_reason: null }] } }])
+        : sendJson(res, 200, chatReply("Full title")),
+    );
+    const result = await new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "chat-completions" }), "x", call());
+    expect(result).toMatchObject({ text: "Full title", model: "model/fallback" });
+    expect(result.attempts[0]!.message).toBe("stream ended before [DONE]");
+  });
+
+  it("accepts a chat stream that ends with a stop finish_reason but no [DONE]", () => {
+    const body = `data: ${JSON.stringify({ choices: [{ delta: { content: "Done" }, finish_reason: "stop" }] })}\n\n`;
+    expect(parseSse(body)).toBe("Done");
+  });
+
+  it("fails over on chat JSON and SSE replies truncated by finish_reason length", async () => {
+    const gw = await start((req, res) =>
+      req.body.model === "model/primary"
+        ? sendJson(res, 200, { choices: [{ message: { content: "Cut off" }, finish_reason: "length" }] })
+        : sendJson(res, 200, chatReply("Full title")),
+    );
+    const result = await new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "chat-completions" }), "x", call());
+    expect(result).toMatchObject({ text: "Full title", model: "model/fallback" });
+    expect(result.attempts[0]!.message).toBe("reply incomplete (finish_reason length)");
+    expect(() =>
+      parseSse(`data: ${JSON.stringify({ choices: [{ delta: { content: "Cut" }, finish_reason: "length" }] })}\n\ndata: [DONE]\n\n`),
+    ).toThrow(/finish_reason length/u);
+  });
+
+  it("fails over when a 200 reply breaks off mid-body", async () => {
+    const gw = await start((req, res) => {
+      if (req.body.model !== "model/primary") return sendJson(res, 200, responsesReply("Full title"));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.write('{"output":[{"type":"message","content":[{"type":"output_text","text":"Par');
+      setTimeout(() => res.destroy(), 20);
+    });
+    const result = await new TextCompleter().complete(target(gw.baseUrl), "x", call());
+    expect(result).toMatchObject({ text: "Full title", model: "model/fallback" });
+    expect(result.attempts[0]!.message).toMatch(/^reply was interrupted/u);
+  });
+});
+
+describe("isModelSpecificRejection", () => {
+  it("uses structured code and param before the message", () => {
+    expect(
+      isModelSpecificRejection(
+        JSON.stringify({ error: { message: "Deployment is unavailable", code: "model_not_found", param: "model" } }),
+      ),
+    ).toBe(true);
+    expect(isModelSpecificRejection(JSON.stringify({ error: { message: "Bad value", code: "unsupported_value", param: "reasoning.effort" } }))).toBe(true);
+    expect(isModelSpecificRejection(JSON.stringify({ error: { message: "model is unsupported here", param: "messages" } }))).toBe(false);
+    expect(isModelSpecificRejection(JSON.stringify({ error: { message: "unknown model", code: "invalid_json" } }))).toBe(false);
+  });
+
+  it("uses a narrow message heuristic without structured fields", () => {
+    expect(isModelSpecificRejection(JSON.stringify({ error: { message: "Unsupported charset for Content-Type" } }))).toBe(false);
+    expect(isModelSpecificRejection(JSON.stringify({ error: { message: "Malformed JSON body" } }))).toBe(false);
+    expect(isModelSpecificRejection(JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning.effort'" } }))).toBe(true);
+    expect(isModelSpecificRejection(JSON.stringify({ error: { message: "The model `x` does not exist" } }))).toBe(true);
+    expect(isModelSpecificRejection(`${"y".repeat(300)} model codex/x is not supported`)).toBe(true);
+  });
+});
+
 describe("TextCompleter: model retry policy", () => {
   for (const status of [404, 429, 500, 502, 503, 504]) {
     it(`fails over to the next model on HTTP ${status}`, async () => {
@@ -236,9 +313,20 @@ describe("TextCompleter: model retry policy", () => {
     expect(result.model).toBe("model/fallback");
   });
 
+  it("fails over on a 422 whose structured code names the model", async () => {
+    const gw = await start((req, res) =>
+      req.body.model === "model/primary"
+        ? sendJson(res, 422, { error: { message: "Deployment is unavailable", code: "model_not_found", param: "model" } })
+        : sendJson(res, 200, responsesReply("from fallback")),
+    );
+    const result = await new TextCompleter().complete(target(gw.baseUrl), "x", call());
+    expect(result.model).toBe("model/fallback");
+  });
+
   for (const [status, body] of [
     [413, { error: { message: "Request too large" } }],
     [400, { error: { message: "Malformed JSON body" } }],
+    [400, { error: { message: "Unsupported charset for Content-Type" } }],
     [410, { error: "gone" }],
   ] as const) {
     it(`does not resend a permanent HTTP ${status} to the other models`, async () => {
@@ -466,6 +554,42 @@ describe("TextCompleter: auto wire API", () => {
       "model/primary /v1/chat/completions",
       "model/fallback /v1/responses",
     ]);
+  });
+
+  it("keeps the retryable 404 when the alternate endpoint is only unavailable (405)", async () => {
+    const gw = await start((req, res) => {
+      if (req.body.model !== "model/primary") return sendJson(res, 200, responsesReply("from fallback"));
+      return req.path === "/v1/responses"
+        ? sendJson(res, 404, { error: { message: "model not found" } })
+        : sendJson(res, 405, { error: "Method Not Allowed" });
+    });
+    const result = await new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call());
+    expect(result).toMatchObject({ text: "from fallback", model: "model/fallback" });
+    expect(gw.requests.map((request) => `${request.body.model as string} ${request.path}`)).toEqual([
+      "model/primary /v1/responses",
+      "model/primary /v1/chat/completions",
+      "model/fallback /v1/responses",
+    ]);
+  });
+
+  it("still stops when the first failure was permanent and the alternate is unavailable", async () => {
+    const gw = await start((req, res) =>
+      req.path === "/v1/responses"
+        ? sendJson(res, 400, { error: { message: "Malformed JSON body" } })
+        : sendJson(res, 405, { error: "Method Not Allowed" }),
+    );
+    await failure(new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call()));
+    expect(gw.requests).toHaveLength(2);
+  });
+
+  it("stops when the alternate endpoint redirects", async () => {
+    const gw = await start((req, res) => {
+      if (req.path === "/v1/responses") return sendJson(res, 404, { error: "model not found" });
+      res.writeHead(302, { location: "https://elsewhere.example.com/" });
+      res.end();
+    });
+    await failure(new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call()));
+    expect(gw.requests).toHaveLength(2);
   });
 
   it("does not try /chat/completions on 429 in auto mode", async () => {

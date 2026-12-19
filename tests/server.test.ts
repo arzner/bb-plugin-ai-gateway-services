@@ -5,7 +5,8 @@ import path from "node:path";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { createGatewayServicesPlugin, SETTINGS } from "../src/server.js";
+import { resolveGatewayConfig } from "../src/config.js";
+import { createGatewayServicesPlugin, SETTINGS, type GatewayServicesDeps } from "../src/server.js";
 import {
   responsesReply,
   sendJson,
@@ -27,9 +28,13 @@ afterEach(async () => {
   await rm(home, { recursive: true, force: true });
 });
 
-async function load(settings: Record<string, string> = {}, env: NodeJS.ProcessEnv = {}) {
+async function load(
+  settings: Record<string, string> = {},
+  env: NodeJS.ProcessEnv = {},
+  deps: Omit<GatewayServicesDeps, "env" | "homeDir"> = {},
+) {
   const host = createFakePluginHost({ pluginId: "ai-gateway-services", settings });
-  await createGatewayServicesPlugin({ env, homeDir: home })(host.bb);
+  await createGatewayServicesPlugin({ env, homeDir: home, ...deps })(host.bb);
   return host;
 }
 
@@ -109,6 +114,43 @@ describe("server plugin", () => {
 });
 
 describe("credential origins", () => {
+  it("sends an environment key only to the URL of its own prefix", async () => {
+    const staging = await startFakeGateway((_req, res) => sendJson(res, 200, responsesReply("staging")));
+    const production = await startFakeGateway((_req, res) => sendJson(res, 200, responsesReply("production")));
+    try {
+      const { harness } = await load(
+        {},
+        {
+          AI_GATEWAY_BASE_URL: staging.baseUrl,
+          OMNIROUTE_BASE_URL: production.baseUrl,
+          OMNIROUTE_API_KEY: "sk-production-key",
+        },
+      );
+      const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+      expect(await service.complete!("x", { signal: new AbortController().signal })).toBe("production");
+      expect(production.requests.map((request) => request.headers.authorization)).toEqual(["Bearer sk-production-key"]);
+      expect(staging.requests).toHaveLength(0);
+      const status = await harness.behavior.runCli(["status"]);
+      expect(status.stdout).toContain("warning: Ignored env AI_GATEWAY_BASE_URL: AI_GATEWAY_API_KEY is not set next to it");
+      await harness.lifecycle.dispose();
+
+      // A key without its own URL and two candidate origins is a configuration error.
+      const ambiguous = await load(
+        {},
+        { OMNIROUTE_API_KEY: "sk-production-key", AI_GATEWAY_BASE_URL: staging.baseUrl, ANTHROPIC_BASE_URL: production.baseUrl },
+      );
+      const ambiguousService = ambiguous.harness.inspection.registrations.aiServiceRegistrations[0]!;
+      expect(await ambiguousService.status!()).toMatchObject({ ready: false, message: expect.stringContaining("Ambiguous gateway") });
+      await expect(ambiguousService.complete!("x", { signal: new AbortController().signal })).rejects.toThrow(/Ambiguous gateway/u);
+      expect(staging.requests).toHaveLength(0);
+      expect(production.requests).toHaveLength(1);
+      await ambiguous.harness.lifecycle.dispose();
+    } finally {
+      await staging.close();
+      await production.close();
+    }
+  });
+
   it("never sends an environment key to a staging URL from settings", async () => {
     const staging = await startFakeGateway((_req, res) => sendJson(res, 200, responsesReply("staging")));
     const production = await startFakeGateway((_req, res) => sendJson(res, 200, responsesReply("production")));
@@ -169,6 +211,42 @@ describe("secret redaction", () => {
 
     expect(harness.inspection.logEntries.length).toBeGreaterThan(0);
     expect(JSON.stringify(harness.inspection.logEntries)).not.toContain(prefix);
+    await harness.lifecycle.dispose();
+  });
+});
+
+describe("time budget at service entry", () => {
+  const slowResolve: typeof resolveGatewayConfig = (settings, options) =>
+    new Promise((resolve) => setTimeout(() => resolve(resolveGatewayConfig(settings, options)), 700));
+
+  it("propagates the caller's abort while the configuration is still being read", async () => {
+    const { harness } = await load(
+      { baseUrl: "https://gateway.example.com/v1", apiKey: SECRET },
+      {},
+      { resolveConfig: slowResolve, textBudgetMs: 400 },
+    );
+    const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+    const controller = new AbortController();
+    const reason = new Error("Timed out after 8000ms");
+    setTimeout(() => controller.abort(reason), 25);
+    const startedAt = Date.now();
+    await expect(service.complete!("x", { signal: controller.signal })).rejects.toBe(reason);
+    expect(Date.now() - startedAt).toBeLessThan(200);
+    await harness.lifecycle.dispose();
+  });
+
+  it("gives up at the deadline while the configuration is still being read", async () => {
+    const { harness } = await load(
+      { baseUrl: "https://gateway.example.com/v1", apiKey: SECRET },
+      {},
+      { resolveConfig: slowResolve, textBudgetMs: 400 },
+    );
+    const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+    const startedAt = Date.now();
+    await expect(service.complete!("x", { signal: new AbortController().signal })).rejects.toThrow(
+      /timed out while reading its configuration/u,
+    );
+    expect(Date.now() - startedAt).toBeLessThan(400);
     await harness.lifecycle.dispose();
   });
 });

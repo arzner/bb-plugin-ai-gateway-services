@@ -86,9 +86,95 @@ const PROTOCOL_NEGOTIATION_STATUSES = new Set([400, 404, 405, 415, 422, 501]);
 const RESPONSES_MISSING_STATUSES = new Set([404, 405, 501]);
 /** Statuses that are the same for every model. */
 const AUTH_STATUSES = new Set([401, 403]);
-/** A 400/422 that names the model or an unsupported parameter is model-specific. */
-const MODEL_SPECIFIC_REJECTION =
-  /\bmodels?\b|unsupported|not supported|unknown (?:parameter|field)|unrecognized|reasoning|effort/iu;
+/** Alternate-endpoint statuses that only mean "this endpoint is not offered". */
+const ENDPOINT_UNAVAILABLE_STATUSES = new Set([404, 405, 501]);
+/** Structured error codes that name the model or deployment. */
+const MODEL_ERROR_CODE = /model|deployment/iu;
+/** Structured error codes for a parameter the model does not accept. */
+const PARAMETER_ERROR_CODES = new Set([
+  "unsupported_parameter",
+  "unsupported_value",
+  "unknown_parameter",
+  "unrecognized_parameter",
+]);
+/** Request fields whose rejection depends on the model, not on the request shape. */
+const MODEL_DEPENDENT_PARAMS = new Set([
+  "model",
+  "reasoning",
+  "reasoning.effort",
+  "reasoning_effort",
+  "store",
+  "instructions",
+  "temperature",
+  "max_tokens",
+  "max_output_tokens",
+  "max_completion_tokens",
+]);
+/** Narrow fallback when the error has no structured code or param. */
+const MODEL_SPECIFIC_MESSAGE =
+  /\b(?:model|deployment)\b[^.]{0,80}?\b(?:not found|does not exist|not supported|unsupported|not available|unavailable|unknown|invalid|disabled)\b|\b(?:unsupported|unknown|invalid) (?:model|deployment)\b|\b(?:unsupported|unknown|unrecognized) (?:parameter|argument)s?\b|\b(?:parameter|argument)\b[^.]{0,80}?\bnot supported\b|\breasoning[._ ]effort\b/iu;
+
+const structuredErrorSchema = z.looseObject({
+  error: z
+    .union([
+      z.string(),
+      z.looseObject({
+        message: z.string().nullish(),
+        code: z.union([z.string(), z.number()]).nullish(),
+        param: z.string().nullish(),
+      }),
+    ])
+    .nullish(),
+  message: z.string().nullish(),
+  code: z.union([z.string(), z.number()]).nullish(),
+  param: z.string().nullish(),
+});
+
+interface ParsedErrorBody {
+  /** Error message (or the raw body when it is not a known JSON shape). */
+  message: string;
+  code?: string;
+  param?: string;
+}
+
+function parseErrorBody(body: string): ParsedErrorBody {
+  try {
+    const parsed = structuredErrorSchema.safeParse(JSON.parse(body));
+    if (parsed.success) {
+      const { error } = parsed.data;
+      const nested = typeof error === "object" && error !== null ? error : undefined;
+      const code = nested?.code ?? parsed.data.code;
+      const param = nested?.param ?? parsed.data.param;
+      return {
+        message: (typeof error === "string" ? error : nested?.message) ?? parsed.data.message ?? "",
+        ...(code != null ? { code: String(code) } : {}),
+        ...(param != null ? { param } : {}),
+      };
+    }
+  } catch {
+    // Not JSON: use the raw text.
+  }
+  return { message: body };
+}
+
+/**
+ * Whether a 400/422 rejects something about this model (so another model may
+ * work) rather than the request itself. Structured `code` and `param` decide
+ * first; only without them a narrow message heuristic is used, on the whole
+ * bounded message before it is shortened for display.
+ */
+export function isModelSpecificRejection(body: string): boolean {
+  const error = parseErrorBody(body);
+  if (error.code !== undefined) {
+    if (MODEL_ERROR_CODE.test(error.code)) return true;
+    if (PARAMETER_ERROR_CODES.has(error.code.toLowerCase())) {
+      return error.param === undefined || MODEL_DEPENDENT_PARAMS.has(error.param);
+    }
+  }
+  if (error.param !== undefined) return MODEL_DEPENDENT_PARAMS.has(error.param);
+  if (error.code !== undefined && error.code !== "") return false;
+  return MODEL_SPECIFIC_MESSAGE.test(error.message);
+}
 
 type FailureKind =
   /** The gateway answered with a non-2xx status. */
@@ -103,6 +189,8 @@ class AttemptFailure extends Error {
     readonly kind: FailureKind,
     message: string,
     readonly status?: number,
+    /** For 400/422: whether the rejection is about this model. */
+    readonly modelSpecific = false,
   ) {
     super(message);
   }
@@ -112,8 +200,9 @@ class AttemptTimeout extends Error {}
 
 /**
  * Model retry policy: whether the next model may succeed where this one
- * failed. Retried: timeouts, 404, 408, 429, 5xx, empty or invalid payloads,
- * and 400/422 that name the model or an unsupported parameter. Not retried:
+ * failed. Retried: timeouts, 404, 408, 429, 5xx, empty, invalid, truncated or
+ * interrupted payloads, and model-specific 400/422 (see
+ * `isModelSpecificRejection`). Not retried:
  * 401/403, redirects, 413 and other request errors, and network failures,
  * which are the same for every model.
  */
@@ -123,8 +212,26 @@ function isRetryableForNextModel(failure: AttemptFailure | AttemptTimeout): bool
   if (failure.kind === "network" || failure.status === undefined) return false;
   const status = failure.status;
   if (status === 404 || status === 408 || status === 429 || (status >= 500 && status <= 599)) return true;
-  if (status === 400 || status === 422) return MODEL_SPECIFIC_REJECTION.test(failure.message);
+  if (status === 400 || status === 422) return failure.modelSpecific;
   return false;
+}
+
+/**
+ * Decide for a model after all its protocol attempts. The last failure
+ * decides, except that an alternate endpoint that is merely unavailable
+ * (`404`/`405`/`501`) keeps an earlier retryable failure of the same model.
+ * Authentication errors never get here (they stop at once), and a redirect
+ * is never "merely unavailable".
+ */
+function modelFailureIsRetryable(failures: Array<AttemptFailure | AttemptTimeout>): boolean {
+  const last = failures.at(-1)!;
+  if (isRetryableForNextModel(last)) return true;
+  const endpointUnavailable =
+    last instanceof AttemptFailure &&
+    last.kind === "http" &&
+    last.status !== undefined &&
+    ENDPOINT_UNAVAILABLE_STATUSES.has(last.status);
+  return endpointUnavailable && failures.slice(0, -1).some(isRetryableForNextModel);
 }
 
 /**
@@ -155,7 +262,7 @@ export class TextCompleter {
   async complete(target: CompletionTarget, prompt: string, options: CompleteCallOptions): Promise<CompletionResult> {
     const { signal } = options;
     const startedAt = options.startedAt ?? this.now();
-    const deadline = startedAt + Math.max(0, this.budgetMs - this.safetyMarginMs);
+    const deadline = this.deadlineFor(startedAt);
     const attempts: AttemptRecord[] = [];
     const models = target.textModels;
     const fail = () => new GatewayCompletionError(summarize(attempts), attempts);
@@ -172,21 +279,21 @@ export class TextCompleter {
       const share = Math.max(this.minAttemptMs, remaining / (models.length - index));
       const modelDeadline = Math.min(deadline, this.now() + share);
 
-      let lastFailure: AttemptFailure | AttemptTimeout | undefined;
+      const failures: Array<AttemptFailure | AttemptTimeout> = [];
       for (let step = 0; step < protocols.length; step += 1) {
         const wireApi = protocols[step]!;
         const attemptStart = this.now();
         try {
           const text = await this.attempt(target, model, wireApi, prompt, signal, modelDeadline);
           attempts.push({ model, wireApi, ok: true, status: 200, durationMs: this.now() - attemptStart });
-          this.rememberProtocol(target, model, wireApi, lastFailure);
+          this.rememberProtocol(target, model, wireApi, failures.at(-1));
           return { text, model, wireApi, durationMs: this.now() - startedAt, attempts };
         } catch (error) {
           throwIfAborted(signal);
           const durationMs = this.now() - attemptStart;
           if (error instanceof AttemptTimeout) {
             attempts.push({ model, wireApi, ok: false, message: `timed out after ${durationMs} ms`, durationMs });
-            lastFailure = error;
+            failures.push(error);
             break;
           }
           const failure =
@@ -199,7 +306,7 @@ export class TextCompleter {
             message: redactSecret(failure.message, target.apiKey),
             durationMs,
           });
-          lastFailure = failure;
+          failures.push(failure);
           if (failure.status !== undefined && AUTH_STATUSES.has(failure.status)) throw fail();
           const negotiate =
             step < protocols.length - 1 &&
@@ -209,9 +316,14 @@ export class TextCompleter {
           if (!negotiate) break;
         }
       }
-      if (lastFailure !== undefined && !isRetryableForNextModel(lastFailure)) throw fail();
+      if (failures.length > 0 && !modelFailureIsRetryable(failures)) throw fail();
     }
     throw fail();
+  }
+
+  /** The time by which a call that started at `startedAt` must have answered. */
+  deadlineFor(startedAt: number): number {
+    return startedAt + Math.max(0, this.budgetMs - this.safetyMarginMs);
   }
 
   private cacheKey(target: CompletionTarget, model: string): string {
@@ -285,10 +397,22 @@ export class TextCompleter {
         );
       }
       if (!response.ok) {
-        const detail = await this.readErrorDetail(response, target.apiKey);
-        throw new AttemptFailure("http", `HTTP ${response.status}${detail}`, response.status);
+        const errorBody = await this.readErrorBody(response, target.apiKey);
+        throw new AttemptFailure(
+          "http",
+          `HTTP ${response.status}${errorDetail(errorBody, target.apiKey)}`,
+          response.status,
+          isModelSpecificRejection(errorBody),
+        );
       }
-      const body = await readBody(response, MAX_RESPONSE_BYTES);
+      let body: string;
+      try {
+        body = await readBody(response, MAX_RESPONSE_BYTES);
+      } catch (error) {
+        if (error instanceof AttemptFailure || attemptSignal.aborted) throw error;
+        // The gateway accepted the request; the reply broke off. Another model may work.
+        throw new AttemptFailure("payload", `reply was interrupted: ${networkMessage(error)}`, response.status);
+      }
       const contentType = response.headers.get("content-type") ?? "";
       const head = body.trimStart();
       const isSse =
@@ -305,8 +429,8 @@ export class TextCompleter {
     }
   }
 
-  /** Best-effort, bounded read of an error body; never throws. */
-  private async readErrorDetail(response: Response, secret: string): Promise<string> {
+  /** Best-effort, bounded read of an error body, with the key redacted; never throws. */
+  private async readErrorBody(response: Response, secret: string): Promise<string> {
     if (response.body === null) return "";
     const reader = response.body.getReader();
     const chunks: Uint8Array[] = [];
@@ -329,7 +453,7 @@ export class TextCompleter {
       reader.cancel().catch(() => {});
     }
     const text = new TextDecoder().decode(Buffer.concat(chunks)).slice(0, MAX_ERROR_BODY_BYTES);
-    return errorDetail(text, secret);
+    return redactSecret(text, secret);
   }
 }
 
@@ -438,11 +562,21 @@ export function extractResponsesText(value: unknown): string {
   return parsed.data.output_text ?? "";
 }
 
+/** Chat `finish_reason` values that mean the reply was cut off or replaced. */
+const TRUNCATED_FINISH_REASONS = new Set(["length", "content_filter"]);
+
+function checkFinishReason(reason: string | null | undefined): void {
+  if (reason === "error") throw new AttemptFailure("payload", "completion finished with an error");
+  if (reason != null && TRUNCATED_FINISH_REASONS.has(reason)) {
+    throw new AttemptFailure("payload", `reply incomplete (finish_reason ${reason})`);
+  }
+}
+
 function extractChatText(value: unknown): string {
   const parsed = chatCompletionSchema.safeParse(value);
   if (!parsed.success) return "";
   const choice = parsed.data.choices?.[0];
-  if (choice?.finish_reason === "error") throw new AttemptFailure("payload", "completion finished with an error");
+  checkFinishReason(choice?.finish_reason);
   const content = choice?.message?.content;
   if (typeof content === "string") return content;
   return (content ?? []).map((part) => part.text ?? "").join("");
@@ -468,14 +602,21 @@ export function parseJsonCompletion(body: string, wireApi: WireApi, secret = "")
 /**
  * Collect text from a Server-Sent Events body: Responses events
  * (`response.output_text.delta`, `.done`, `response.completed`) and
- * chat-completions chunks (`choices[].delta.content`). A terminal failure
- * (`response.failed`, `response.incomplete`, `error`, a chunk with an
- * `error` field or `finish_reason: "error"`) discards any partial text.
+ * chat-completions chunks (`choices[].delta.content`).
+ *
+ * A stream only counts when it finished: a Responses stream needs
+ * `response.completed`, a chat stream `data: [DONE]` or a `finish_reason`.
+ * A terminal failure (`response.failed`, `response.incomplete`, `error`, a
+ * chunk with an `error` field, `finish_reason` `error`, `length` or
+ * `content_filter`) or a stream that just stops discards any partial text.
  */
 export function parseSse(body: string, secret = ""): string {
   let deltas = "";
   let doneText = "";
   let completedText = "";
+  let responsesStream = false;
+  let responsesCompleted = false;
+  let chatFinished = false;
   for (const block of body.split(/\r?\n\r?\n/u)) {
     let eventName: string | undefined;
     const data: string[] = [];
@@ -483,21 +624,19 @@ export function parseSse(body: string, secret = ""): string {
       if (line.startsWith("event:")) eventName = line.slice(6).trim();
       else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /u, ""));
     }
-    if (data.length === 0) {
-      if (eventName !== undefined && TERMINAL_FAILURE_EVENTS.has(eventName)) {
-        throw new AttemptFailure("payload", `stream ended with ${eventName}`);
-      }
+    if (eventName !== undefined && TERMINAL_FAILURE_EVENTS.has(eventName)) {
+      throw new AttemptFailure("payload", `stream ended with ${eventName}${errorDetail(data.join("\n"), secret)}`);
+    }
+    if (data.length === 0) continue;
+    const payload = data.join("\n");
+    if (payload.trim() === "[DONE]") {
+      chatFinished = true;
       continue;
     }
-    const payload = data.join("\n");
-    if (payload.trim() === "[DONE]") continue;
     let json: unknown;
     try {
       json = JSON.parse(payload);
     } catch {
-      if (eventName !== undefined && TERMINAL_FAILURE_EVENTS.has(eventName)) {
-        throw new AttemptFailure("payload", `stream ended with ${eventName}`);
-      }
       continue;
     }
     const event = sseEventSchema.safeParse(json);
@@ -509,18 +648,27 @@ export function parseSse(body: string, secret = ""): string {
     if (hasErrorField(json)) {
       throw new AttemptFailure("payload", `stream error${errorDetail(payload, secret)}`);
     }
+    if (type?.startsWith("response.")) responsesStream = true;
     if (type === "response.output_text.delta" && typeof event.data.delta === "string") {
       deltas += event.data.delta;
     } else if (type === "response.output_text.done" && event.data.text !== undefined) {
       doneText += event.data.text;
     } else if (type === "response.completed") {
+      responsesCompleted = true;
       completedText = extractResponsesText(event.data.response);
     } else {
       const chunk = chatChunkSchema.safeParse(json);
       const choice = chunk.success ? chunk.data.choices?.[0] : undefined;
-      if (choice?.finish_reason === "error") throw new AttemptFailure("payload", "stream finished with an error");
+      checkFinishReason(choice?.finish_reason);
+      if (choice?.finish_reason != null) chatFinished = true;
       if (typeof choice?.delta?.content === "string") deltas += choice.delta.content;
     }
+  }
+  if (responsesStream ? !responsesCompleted : !chatFinished && deltas !== "") {
+    throw new AttemptFailure(
+      "payload",
+      responsesStream ? "stream ended before response.completed" : "stream ended before [DONE]",
+    );
   }
   return deltas !== "" ? deltas : doneText !== "" ? doneText : completedText;
 }
@@ -600,10 +748,52 @@ function networkMessage(error: unknown): string {
   return "request failed";
 }
 
-function throwIfAborted(signal: AbortSignal): void {
-  if (!signal.aborted) return;
+/**
+ * Wait for `promise`, but give up when `signal` aborts (rejecting with its
+ * reason) or after `timeoutMs` (rejecting with `timeoutMessage`). The
+ * underlying work is not cancelled; its late result is ignored.
+ */
+export function waitWithin<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  timeoutMs: number,
+  timeoutMessage: string,
+): Promise<T> {
+  throwIfAborted(signal);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
+      reject(abortReason(signal));
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(timeoutMessage));
+    }, Math.max(0, timeoutMs));
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error: unknown) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
+function abortReason(signal: AbortSignal): Error {
   const reason: unknown = signal.reason;
-  throw reason instanceof Error ? reason : new DOMException("The request was cancelled", "AbortError");
+  return reason instanceof Error ? reason : new DOMException("The request was cancelled", "AbortError");
+}
+
+function throwIfAborted(signal: AbortSignal): void {
+  if (signal.aborted) throw abortReason(signal);
 }
 
 function summarize(attempts: AttemptRecord[]): string {

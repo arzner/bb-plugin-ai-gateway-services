@@ -141,7 +141,7 @@ To ensure a 5-minute (`300 s`) or 10-minute (`600 s`) voice note succeeds reliab
 
 ## 5. Credential & Configuration Resolution (Least Privilege)
 
-No admin/master credentials are ever used. Resolution order (first complete source wins, observable in `bb ai-gateway-services status`):
+No admin/master credentials are ever used. The base URL and the API key are resolved **as a pair from the first complete source**, so a key is only ever sent to the URL that came with it (observable in `bb ai-gateway-services status`):
 
 1. **BB Plugin Settings** (`Settings → Installed plugins → AI Gateway Services`):
    - `baseUrl` (`string`, e.g. `https://gateway.example.com/v1`)
@@ -150,11 +150,23 @@ No admin/master credentials are ever used. Resolution order (first complete sour
    - `textModels` (default: `"codex/gpt-6-luna, codex/gpt-5.6-luna"`)
    - `textWireApi` (`"auto" | "responses" | "chat-completions"`, default: `"auto"`)
    - `maxConcurrency` (`1 | 2`, default: `2`)
-2. **Process Environment Variables** (inherited by `bb.service` via `EnvironmentFile=`):
-   - Base URL: `AI_GATEWAY_BASE_URL` → `OMNIROUTE_BASE_URL` → derived from `GOOGLE_GEMINI_BASE_URL` / `ANTHROPIC_BASE_URL` + `/v1` → `~/.codex/config.toml` `model_providers.omniroute.base_url`.
-   - API Key: `AI_GATEWAY_API_KEY` → `OMNIROUTE_API_KEY`.
-3. **Optional Mode-`0600` Runtime Env File** (`~/.config/bb/omniroute-runtime.env`):
-   - Verified with `fs.lstat`: must be a regular file (never a symlink), owned by the current UID, with mode `(st.mode & 0o077) === 0`.
+
+   `baseUrl` and `apiKey` are set together or not at all. Only one of them is a configuration error; it is never completed from another source.
+2. **Process Environment Variables** (inherited by `bb.service` via `EnvironmentFile=`).
+3. **Optional Mode-`0600` Runtime Env File** (`~/.config/bb/omniroute-runtime.env`), same variable names as 2:
+   - Verified with `fs.lstat` and again with `fstat` on the descriptor opened with `O_NOFOLLOW`: must be a regular file (never a symlink), owned by the current UID, with mode `(st.mode & 0o077) === 0`, at most 64 KiB.
+
+### 5.1 Variable Precedence Inside One Source (2 and 3)
+
+| Step | Rule |
+| --- | --- |
+| 1 | A complete same-prefix pair wins: `AI_GATEWAY_BASE_URL` + `AI_GATEWAY_API_KEY`, then `OMNIROUTE_BASE_URL` + `OMNIROUTE_API_KEY`. |
+| 2 | Otherwise the first key (`AI_GATEWAY_API_KEY`, then `OMNIROUTE_API_KEY`) may only go to the single gateway origin the source names: the other prefix's `*_BASE_URL`, `GOOGLE_GEMINI_BASE_URL` (+ `/v1`, after stripping `/v1beta`), or `ANTHROPIC_BASE_URL` (+ `/v1`), in this order. |
+| 3 | If those URLs point at more than one origin, the key's destination is ambiguous: a configuration error, and no later source is tried. |
+| 4 | If the source sets no URL variable at all, the URL comes from `model_providers.omniroute.base_url` in `~/.codex/config.toml` (parsed as TOML; not a symlink, owned by the current UID, not group- or world-writable). Only the `omniroute` provider is read. |
+| 5 | A source with a key but no usable URL, or with an invalid dedicated URL, is skipped with a warning. |
+
+Dedicated gateway variables (`AI_GATEWAY_*`, `OMNIROUTE_*`) that end up unused (for example `AI_GATEWAY_BASE_URL` without `AI_GATEWAY_API_KEY`) produce a warning shown in `status` and the plugin log. Ambient vendor variables (`ANTHROPIC_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`) set for other tools are ignored silently.
 
 ---
 

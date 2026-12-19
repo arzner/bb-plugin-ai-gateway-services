@@ -172,24 +172,90 @@ describe("resolveGatewayConfig", () => {
     expect(configProblem(config)).toBeNull();
   });
 
-  it("falls back to environment variables in priority order", async () => {
-    await writeRuntimeEnv("OMNIROUTE_API_KEY=sk-file\n");
+  it("prefers the AI_GATEWAY_* pair over the OMNIROUTE_* pair", async () => {
+    await writeRuntimeEnv("OMNIROUTE_API_KEY=sk-file\nOMNIROUTE_BASE_URL=https://file.example.com/v1\n");
     const config = await resolveGatewayConfig(
       {},
       {
         env: {
           OMNIROUTE_API_KEY: "sk-omniroute",
-          AI_GATEWAY_API_KEY: "sk-gateway",
           OMNIROUTE_BASE_URL: "https://omniroute.example.com",
-          ANTHROPIC_BASE_URL: "https://anthropic.example.com",
+          AI_GATEWAY_API_KEY: "sk-gateway",
+          AI_GATEWAY_BASE_URL: "https://gateway.example.com",
         },
         homeDir: home,
       },
     );
+    expect(config.credentialSource).toBe("env");
     expect(config.apiKey).toBe("sk-gateway");
-    expect(config.sources.apiKey).toBe("env AI_GATEWAY_API_KEY");
-    expect(config.baseUrl).toBe("https://omniroute.example.com/v1");
-    expect(config.sources.baseUrl).toBe("env OMNIROUTE_BASE_URL");
+    expect(config.baseUrl).toBe("https://gateway.example.com/v1");
+    expect(config.sources).toMatchObject({ apiKey: "env AI_GATEWAY_API_KEY", baseUrl: "env AI_GATEWAY_BASE_URL" });
+    expect(config.warnings).toEqual([]);
+  });
+
+  it("never pairs a key with a URL of the other prefix when its own prefix is half set", async () => {
+    const config = await resolveGatewayConfig(
+      {},
+      {
+        env: {
+          OMNIROUTE_API_KEY: "sk-production",
+          OMNIROUTE_BASE_URL: "https://production.example.com/v1",
+          AI_GATEWAY_BASE_URL: "https://staging.example.com/v1",
+        },
+        homeDir: home,
+      },
+    );
+    expect(config.baseUrl).toBe("https://production.example.com/v1");
+    expect(config.apiKey).toBe("sk-production");
+    expect(config.warnings).toEqual([
+      "Ignored env AI_GATEWAY_BASE_URL: AI_GATEWAY_API_KEY is not set next to it; using the OMNIROUTE_* pair",
+    ]);
+  });
+
+  it("reports an ambiguous source when a key without its own URL could go to several origins", async () => {
+    const config = await resolveGatewayConfig(
+      {},
+      {
+        env: {
+          OMNIROUTE_API_KEY: "sk-production",
+          AI_GATEWAY_BASE_URL: "https://staging.example.com/v1",
+          ANTHROPIC_BASE_URL: "https://production.example.com",
+        },
+        homeDir: home,
+      },
+    );
+    expect(config.baseUrl).toBeNull();
+    expect(config.apiKey).toBeNull();
+    expect(configProblem(config)).toContain("Ambiguous gateway in the environment: OMNIROUTE_API_KEY is set without OMNIROUTE_BASE_URL");
+    expect(configProblem(config)).not.toContain("sk-production");
+  });
+
+  it("pairs a key with the single gateway origin its source names", async () => {
+    const config = await resolveGatewayConfig(
+      {},
+      {
+        env: {
+          OMNIROUTE_API_KEY: "sk-env",
+          GOOGLE_GEMINI_BASE_URL: "https://gateway.example.com/v1beta",
+          ANTHROPIC_BASE_URL: "https://gateway.example.com",
+        },
+        homeDir: home,
+      },
+    );
+    expect(config.baseUrl).toBe("https://gateway.example.com/v1");
+    expect(config.sources.baseUrl).toBe("env GOOGLE_GEMINI_BASE_URL (+/v1)");
+  });
+
+  it("warns about a dedicated gateway variable that is set alone, but not about vendor URLs", async () => {
+    const config = await resolveGatewayConfig(
+      {},
+      { env: { AI_GATEWAY_BASE_URL: "https://gateway.example.com/v1", ANTHROPIC_BASE_URL: "https://vendor.example.com" }, homeDir: home },
+    );
+    expect(config.baseUrl).toBeNull();
+    expect(config.warnings).toEqual(["Ignored env AI_GATEWAY_BASE_URL: AI_GATEWAY_API_KEY is not set next to it"]);
+
+    const vendorOnly = await resolveGatewayConfig({}, { env: { ANTHROPIC_BASE_URL: "https://vendor.example.com" }, homeDir: home });
+    expect(vendorOnly.warnings).toEqual([]);
   });
 
   it("derives the base URL from GOOGLE_GEMINI_BASE_URL", async () => {
@@ -291,12 +357,12 @@ describe("resolveGatewayConfig", () => {
     const config = await resolveGatewayConfig(
       { textModels: "a b", textWireApi: "graphql" },
       {
-        env: { AI_GATEWAY_BASE_URL: "ftp://bad", OMNIROUTE_BASE_URL: "https://gateway.example.com/v1", AI_GATEWAY_API_KEY: "sk-ok" },
+        env: { AI_GATEWAY_BASE_URL: "ftp://bad", OMNIROUTE_BASE_URL: "https://gateway.example.com/v1", OMNIROUTE_API_KEY: "sk-ok" },
         homeDir: home,
       },
     );
     expect(config.baseUrl).toBe("https://gateway.example.com/v1");
-    expect(config.warnings.join("\n")).toContain("Ignored baseUrl from env AI_GATEWAY_BASE_URL");
+    expect(config.warnings.join("\n")).toContain("Ignored env AI_GATEWAY_BASE_URL: must be an http(s) URL");
     expect(config.errors.join("\n")).toContain("Setting textModels is invalid");
     expect(config.errors.join("\n")).toContain("Setting textWireApi is invalid");
     expect(configProblem(config)).toContain("Setting textModels is invalid");
@@ -327,7 +393,7 @@ describe("resolveGatewayConfig", () => {
     expect(config.credentialSource).toBe("runtime-env-file");
     expect(config.apiKey).toBe("sk-file");
     expect(config.baseUrl).toBe("https://file.example.com/v1");
-    expect(config.warnings.join("\n")).toContain("Ignored the environment: it has an API key but no base URL");
+    expect(config.warnings.join("\n")).toContain("Ignored the environment: it has AI_GATEWAY_API_KEY but no base URL");
   });
 
   it("skips a runtime env file with a key but no URL", async () => {
@@ -335,7 +401,7 @@ describe("resolveGatewayConfig", () => {
     const config = await resolveGatewayConfig({}, { env: { OMNIROUTE_BASE_URL: "https://env.example.com/v1" }, homeDir: home });
     expect(config.baseUrl).toBeNull();
     expect(config.apiKey).toBeNull();
-    expect(config.warnings.join("\n")).toContain("Ignored ~/.config/bb/omniroute-runtime.env: it has an API key but no base URL");
+    expect(config.warnings.join("\n")).toContain("Ignored ~/.config/bb/omniroute-runtime.env: it has OMNIROUTE_API_KEY but no base URL");
   });
 
   it("never exposes the key in the described configuration", async () => {
