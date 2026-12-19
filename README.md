@@ -43,14 +43,15 @@ Plugin settings (**Settings → Installed plugins → AI Gateway Services**, or 
 | `textWireApi` | `auto` | `auto` (`/responses`, then `/chat/completions` for the same model when `/responses` is rejected), `responses`, or `chat-completions`. |
 | `maxConcurrency` | `2` | Parallel transcription requests (`1` or `2`). |
 
-`baseUrl` and `apiKey` each take the first valid value from:
+`baseUrl` and `apiKey` are resolved as a pair from the first complete source, so a key is only ever sent to the URL that came with it:
 
-1. Plugin settings.
-2. The BB server environment: `AI_GATEWAY_BASE_URL` → `OMNIROUTE_BASE_URL` → `GOOGLE_GEMINI_BASE_URL` / `ANTHROPIC_BASE_URL` (+ `/v1`), and `AI_GATEWAY_API_KEY` → `OMNIROUTE_API_KEY`.
-3. `~/.config/bb/omniroute-runtime.env` (same variable names), accepted only as a regular file — not a symlink — owned by the BB server's user with mode `0600` or `0400`.
-4. Base URL only: `base_url` of the active `model_provider` (default `omniroute`) in `~/.codex/config.toml`.
+1. Plugin settings — set both `baseUrl` and `apiKey`, or neither. Setting only one is an error; it is never completed from another source.
+2. The BB server environment: `AI_GATEWAY_API_KEY` → `OMNIROUTE_API_KEY` with `AI_GATEWAY_BASE_URL` → `OMNIROUTE_BASE_URL` → `GOOGLE_GEMINI_BASE_URL` / `ANTHROPIC_BASE_URL` (+ `/v1`).
+3. `~/.config/bb/omniroute-runtime.env` with the same variable names, accepted only as a regular file — not a symlink — owned by the BB server's user with mode `0600` or `0400` (checked with `lstat` and again on the open descriptor).
 
-Text completions fail over to the next model on `404`, `429`, `5xx`, timeouts, network errors, and empty replies, and always hold back time for the next model inside BB's `8 s` budget. `401` and `403` stop immediately.
+In 2 and 3, when the source has a key but sets no URL variable, the URL may come from `model_providers.omniroute.base_url` in `~/.codex/config.toml` (parsed as TOML; not a symlink, not group- or world-writable). A source with only a key is skipped with a warning.
+
+Text completions try `textModels` in order. The time left in BB's `8 s` budget, counted from when BB calls the service, is split evenly between the models still to try. The next model is tried after a timeout, `404`, `408`, `429`, `5xx`, an empty, failed or incomplete reply, or a `400`/`422` that names the model or an unsupported parameter. Authentication errors (`401`/`403`), redirects, other request errors such as `413`, and network failures stop immediately. In `auto` mode the same model is first retried on the other endpoint when `/responses` (or `/chat/completions`) is rejected with `400`, `404`, `405`, `415`, `422` or `501`; a model whose `/responses` endpoint is missing is remembered and asked on `/chat/completions` first. The key is redacted from every error message and reply.
 
 ## CLI
 

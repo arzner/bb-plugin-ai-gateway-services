@@ -102,22 +102,85 @@ describe("server plugin", () => {
     const { harness } = await load();
     const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
     await expect(service.complete!("x", { signal: new AbortController().signal })).rejects.toThrow(
-      /no gateway base URL or API key/u,
+      /no gateway base URL and API key/u,
     );
+    await harness.lifecycle.dispose();
+  });
+});
+
+describe("credential origins", () => {
+  it("never sends an environment key to a staging URL from settings", async () => {
+    const staging = await startFakeGateway((_req, res) => sendJson(res, 200, responsesReply("staging")));
+    const production = await startFakeGateway((_req, res) => sendJson(res, 200, responsesReply("production")));
+    try {
+      const { harness } = await load(
+        { baseUrl: staging.baseUrl },
+        { AI_GATEWAY_BASE_URL: production.baseUrl, AI_GATEWAY_API_KEY: "sk-production-key" },
+      );
+      const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+      const status = await service.status!();
+      expect(status.ready).toBe(false);
+      expect(status).toMatchObject({ message: expect.stringContaining("Setting apiKey is empty") });
+      await expect(service.complete!("x", { signal: new AbortController().signal })).rejects.toThrow(
+        /Setting apiKey is empty/u,
+      );
+      const cli = await harness.behavior.runCli(["test", "--task", "complete"]);
+      expect(cli.exitCode).not.toBe(0);
+      expect(staging.requests).toHaveLength(0);
+      expect(production.requests).toHaveLength(0);
+
+      // With a complete settings pair, each key goes only to its own origin.
+      await harness.behavior.setSettings({ apiKey: "sk-staging-key" });
+      expect(await service.complete!("x", { signal: new AbortController().signal })).toBe("staging");
+      expect(staging.requests.map((request) => request.headers.authorization)).toEqual(["Bearer sk-staging-key"]);
+      expect(production.requests).toHaveLength(0);
+      await harness.lifecycle.dispose();
+    } finally {
+      await staging.close();
+      await production.close();
+    }
+  });
+});
+
+describe("secret redaction", () => {
+  it("keeps an echoed key out of logs, CLI stdout and stderr", async () => {
+    let succeed = false;
+    gateway = await startFakeGateway((_req, res) =>
+      succeed
+        ? sendJson(res, 200, responsesReply(`Title ${SECRET}`))
+        : sendJson(res, 503, { error: { message: `${"x".repeat(185)} key ${SECRET} rejected` } }),
+    );
+    const { harness } = await load({ baseUrl: gateway.baseUrl, apiKey: SECRET, textWireApi: "responses" });
+    const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+    const prefix = SECRET.slice(0, 6);
+
+    const error = await service.complete!("x", { signal: new AbortController().signal }).catch((caught: unknown) => caught);
+    expect(String((error as Error).message)).not.toContain(prefix);
+    const text = await harness.behavior.runCli(["test", "--task", "complete"]);
+    const json = await harness.behavior.runCli(["test", "--task", "complete", "--json"]);
+    for (const output of [text.stdout, text.stderr, json.stdout, json.stderr]) expect(output).not.toContain(prefix);
+    expect(text.stderr).toContain("HTTP 503");
+
+    succeed = true;
+    expect(await service.complete!("x", { signal: new AbortController().signal })).toBe("Title ***");
+    const ok = await harness.behavior.runCli(["test", "--task", "complete", "--json"]);
+    expect(ok.stdout).not.toContain(prefix);
+    expect(JSON.parse(ok.stdout)).toMatchObject({ ok: true, text: "Title ***" });
+
+    expect(harness.inspection.logEntries.length).toBeGreaterThan(0);
+    expect(JSON.stringify(harness.inspection.logEntries)).not.toContain(prefix);
     await harness.lifecycle.dispose();
   });
 });
 
 describe("CLI", () => {
   it("prints status with sources and without the key", async () => {
-    const { harness } = await load(
-      { baseUrl: "https://gateway.example.com/v1" },
-      { OMNIROUTE_API_KEY: SECRET },
-    );
+    const { harness } = await load({}, { OMNIROUTE_BASE_URL: "https://gateway.example.com/v1", OMNIROUTE_API_KEY: SECRET });
     const text = await harness.behavior.runCli(["status"]);
     expect(text.exitCode).toBe(0);
     expect(text.stdout).toContain("ready");
-    expect(text.stdout).toContain("https://gateway.example.com/v1  [settings]");
+    expect(text.stdout).toContain("credentials     from env");
+    expect(text.stdout).toContain("https://gateway.example.com/v1  [env OMNIROUTE_BASE_URL]");
     expect(text.stdout).toContain("configured  [env OMNIROUTE_API_KEY]");
     expect(text.stdout).not.toContain(SECRET);
 
@@ -128,7 +191,8 @@ describe("CLI", () => {
       ok: true,
       ready: true,
       config: {
-        baseUrl: { value: "https://gateway.example.com/v1", source: "settings" },
+        credentialSource: "env",
+        baseUrl: { value: "https://gateway.example.com/v1", source: "env OMNIROUTE_BASE_URL" },
         apiKey: { configured: true, source: "env OMNIROUTE_API_KEY" },
         textModels: { value: ["codex/gpt-6-luna", "codex/gpt-5.6-luna"], source: "default" },
       },

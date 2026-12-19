@@ -1,8 +1,9 @@
-import { constants as fsConstants } from "node:fs";
-import { lstat, open } from "node:fs/promises";
+import { constants as fsConstants, type Stats } from "node:fs";
+import { lstat, open, type FileHandle } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import { parse as parseToml } from "toml";
 import { z } from "zod";
 
 /** Defaults from `docs/ARCHITECTURE.md` section 5. */
@@ -47,6 +48,9 @@ export interface ResolveOptions {
   expectedUid?: number;
 }
 
+/** The source that supplied the base URL and key pair. */
+export type CredentialSource = "settings" | "env" | "runtime-env-file" | "none";
+
 /** Where a resolved value came from. Never contains the value itself. */
 export type ValueSource = string;
 
@@ -57,6 +61,11 @@ export interface ResolvedGatewayConfig {
   textModels: string[];
   textWireApi: TextWireApi;
   maxConcurrency: 1 | 2;
+  /**
+   * Where the base URL and key pair came from. Both always come from the same
+   * source, so a key is never sent to a URL from another source.
+   */
+  credentialSource: CredentialSource;
   sources: {
     baseUrl: ValueSource;
     apiKey: ValueSource;
@@ -201,56 +210,67 @@ export interface LocalFilePolicy {
   expectedUid: number | null;
 }
 
-/**
- * Read a small local file after `lstat` checks: a regular file (never a
- * symlink), owned by the expected UID, and either owner-only (`0600`/`0400`)
- * or at least not group/world-writable. The file is opened with
- * `O_NOFOLLOW` and re-checked with `fstat` so a swap between the check and
- * the read is detected.
- */
-export async function readLocalFile(
-  filePath: string,
-  policy: LocalFilePolicy,
-): Promise<LocalFileResult> {
-  let stat;
-  try {
-    stat = await lstat(filePath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { ok: false, missing: true };
-    return { ok: false, missing: false, reason: "cannot be inspected" };
-  }
-  const reject = (reason: string): LocalFileResult => ({ ok: false, missing: false, reason });
-  if (stat.isSymbolicLink()) return reject("is a symlink");
-  if (!stat.isFile()) return reject("is not a regular file");
+/** Owner, mode and size rules shared by the `lstat` and the `fstat` check. */
+function statProblem(stat: Stats, policy: LocalFilePolicy): string | null {
+  if (stat.isSymbolicLink()) return "is a symlink";
+  if (!stat.isFile()) return "is not a regular file";
   if (policy.expectedUid !== null && stat.uid !== policy.expectedUid) {
-    return reject("is not owned by the current user");
+    return "is not owned by the current user";
   }
   const mode = stat.mode & 0o777;
   const octal = mode.toString(8).padStart(4, "0");
-  if (policy.ownerOnly && (mode & 0o077) !== 0) {
-    return reject(`has mode ${octal}; run chmod 600 on it`);
-  }
-  if (!policy.ownerOnly && (mode & 0o022) !== 0) {
-    return reject(`has mode ${octal} and is group- or world-writable`);
-  }
-  if (stat.size > MAX_LOCAL_FILE_BYTES) return reject("is larger than 64 KiB");
+  if (policy.ownerOnly && (mode & 0o077) !== 0) return `has mode ${octal}; run chmod 600 on it`;
+  if (!policy.ownerOnly && (mode & 0o022) !== 0) return `has mode ${octal} and is group- or world-writable`;
+  if (stat.size > MAX_LOCAL_FILE_BYTES) return "is larger than 64 KiB";
+  return null;
+}
 
-  let handle;
+/**
+ * Read a small local file that passes `lstat` checks: a regular file (never a
+ * symlink), owned by the expected UID, and either owner-only (`0600`/`0400`)
+ * or at least not group/world-writable. The file is opened with `O_NOFOLLOW`
+ * and the open descriptor must be the same file and pass the same owner, mode
+ * and size checks (`fstat`), so a swap or `chmod` in between is caught. The
+ * read stops at the size limit even if the file grows.
+ */
+export async function readLocalFile(filePath: string, policy: LocalFilePolicy): Promise<LocalFileResult> {
+  const reject = (reason: string): LocalFileResult => ({ ok: false, missing: false, reason });
+  let before: Stats;
   try {
-    handle = await open(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    before = await lstat(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { ok: false, missing: true };
+    return reject("cannot be inspected");
+  }
+  const problem = statProblem(before, policy);
+  if (problem !== null) return reject(problem);
+
+  let handle: FileHandle;
+  try {
+    handle = await open(
+      filePath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
   } catch {
     return reject("cannot be opened");
   }
   try {
     const opened = await handle.stat();
-    if (opened.ino !== stat.ino || opened.dev !== stat.dev || !opened.isFile()) {
-      return reject("changed while it was being read");
+    if (opened.ino !== before.ino || opened.dev !== before.dev) return reject("changed while it was being read");
+    const openedProblem = statProblem(opened, policy);
+    if (openedProblem !== null) return reject(openedProblem);
+
+    const buffer = Buffer.alloc(MAX_LOCAL_FILE_BYTES + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
     }
-    const buffer = await handle.readFile();
-    if (buffer.byteLength > MAX_LOCAL_FILE_BYTES) return reject("is larger than 64 KiB");
+    if (length > MAX_LOCAL_FILE_BYTES) return reject("is larger than 64 KiB");
     let content: string;
     try {
-      content = new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+      content = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, length));
     } catch {
       return reject("is not valid UTF-8");
     }
@@ -284,62 +304,48 @@ export function parseDotenv(content: string): Map<string, string> {
   return values;
 }
 
-function parseTomlString(raw: string): string | null {
-  const value = raw.trim();
-  const basic = /^"((?:[^"\\]|\\.)*)"/u.exec(value);
-  if (basic !== null) {
-    try {
-      return JSON.parse(`"${basic[1]}"`) as string;
-    } catch {
-      return null;
-    }
-  }
-  const literal = /^'([^']*)'/u.exec(value);
-  return literal === null ? null : literal[1]!;
-}
+/** The gateway provider whose `base_url` is read from Codex `config.toml`. */
+export const CODEX_GATEWAY_PROVIDER = "omniroute";
 
-function parseTomlKeyPath(raw: string): string[] {
-  return raw
-    .split(".")
-    .map((part) => part.trim())
-    .map((part) => (/^".*"$|^'.*'$/u.test(part) ? part.slice(1, -1) : part));
-}
+const codexConfigSchema = z.looseObject({
+  model_providers: z
+    .record(z.string(), z.unknown())
+    .optional(),
+});
+const codexProviderSchema = z.looseObject({ base_url: z.string() });
+
+export type CodexBaseUrlResult =
+  | { ok: true; baseUrl: string }
+  | { ok: false; reason: "absent" }
+  | { ok: false; reason: "invalid"; message: string };
 
 /**
- * Read the gateway URL from a Codex `config.toml`: the `base_url` of the
- * active `model_provider` (default `omniroute`) under `[model_providers.<id>]`.
- * A deliberately small reader for the two keys it needs, not a TOML parser.
+ * Read `model_providers.omniroute.base_url` from a Codex `config.toml` with a
+ * full TOML parser. Only the documented gateway provider is used, never the
+ * URL of another (possibly unrelated) provider.
  */
-export function parseCodexBaseUrl(content: string): { provider: string; baseUrl: string } | null {
-  let table: string[] = [];
-  let activeProvider: string | null = null;
-  const baseUrls = new Map<string, string>();
-  for (const rawLine of content.split(/\r?\n/u)) {
-    const line = rawLine.trim();
-    if (line === "" || line.startsWith("#")) continue;
-    const header = /^\[([^[\]]+)\]\s*(?:#.*)?$/u.exec(line);
-    if (header !== null) {
-      table = parseTomlKeyPath(header[1]!);
-      continue;
-    }
-    if (line.startsWith("[[")) {
-      table = ["<array>"];
-      continue;
-    }
-    const assignment = /^([A-Za-z0-9_.\-"' ]+?)\s*=\s*(.+)$/u.exec(line);
-    if (assignment === null) continue;
-    const keyPath = [...table, ...parseTomlKeyPath(assignment[1]!)];
-    const value = parseTomlString(assignment[2]!);
-    if (value === null) continue;
-    if (keyPath.length === 1 && keyPath[0] === "model_provider") {
-      activeProvider = value;
-    } else if (keyPath.length === 3 && keyPath[0] === "model_providers" && keyPath[2] === "base_url") {
-      baseUrls.set(keyPath[1]!, value);
-    }
+export function parseCodexBaseUrl(content: string): CodexBaseUrlResult {
+  let document: unknown;
+  try {
+    document = parseToml(content);
+  } catch {
+    return { ok: false, reason: "invalid", message: "is not valid TOML" };
   }
-  const provider = activeProvider ?? "omniroute";
-  const baseUrl = baseUrls.get(provider);
-  return baseUrl === undefined ? null : { provider, baseUrl };
+  const config = codexConfigSchema.safeParse(document);
+  if (!config.success) return { ok: false, reason: "invalid", message: "has an unexpected structure" };
+  const providers = config.data.model_providers;
+  if (providers === undefined || !Object.hasOwn(providers, CODEX_GATEWAY_PROVIDER)) {
+    return { ok: false, reason: "absent" };
+  }
+  const provider = codexProviderSchema.safeParse(providers[CODEX_GATEWAY_PROVIDER]);
+  if (!provider.success) {
+    return {
+      ok: false,
+      reason: "invalid",
+      message: `has no string model_providers.${CODEX_GATEWAY_PROVIDER}.base_url`,
+    };
+  }
+  return { ok: true, baseUrl: provider.data.base_url };
 }
 
 // ---------------------------------------------------------------------------
@@ -353,6 +359,11 @@ function currentUid(override: number | undefined): number | null {
 
 interface Candidate {
   value: string;
+  source: ValueSource;
+}
+
+interface Resolved<T> {
+  value: T;
   source: ValueSource;
 }
 
@@ -384,7 +395,7 @@ function pickFirstValid<T>(
   schema: z.ZodType<T, string>,
   field: string,
   warnings: string[],
-): { value: T; source: ValueSource } | null {
+): Resolved<T> | null {
   for (const candidate of candidates) {
     const parsed = schema.safeParse(candidate.value);
     if (parsed.success) return { value: parsed.data, source: candidate.source };
@@ -399,7 +410,7 @@ function resolveSetting<T>(
   schema: z.ZodType<T, string>,
   field: string,
   errors: string[],
-): { value: T; source: ValueSource } {
+): Resolved<T> {
   const trimmed = raw?.trim() ?? "";
   if (trimmed !== "") {
     const parsed = schema.safeParse(trimmed);
@@ -411,11 +422,25 @@ function resolveSetting<T>(
   return { value: schema.parse(fallback), source: "default" };
 }
 
+interface CredentialPair {
+  baseUrl: Resolved<string>;
+  apiKey: Resolved<string>;
+  source: Exclude<CredentialSource, "none">;
+}
+
 /**
  * Resolve the gateway configuration (`docs/ARCHITECTURE.md` section 5).
- * `baseUrl` and `apiKey` each take the first valid value from: plugin
- * settings → process environment → `~/.config/bb/omniroute-runtime.env`
- * (owner-only, checked with `lstat`) → `~/.codex/config.toml` (base URL only).
+ *
+ * The base URL and API key are resolved as a pair from the first complete
+ * source, so a key is only ever sent to the URL that came with it:
+ *
+ * 1. plugin settings (`baseUrl` and `apiKey`; setting only one is an error);
+ * 2. the process environment;
+ * 3. `~/.config/bb/omniroute-runtime.env` (owner-only, checked with `lstat`).
+ *
+ * In 2 and 3, when no URL variable is set, the URL may come from
+ * `model_providers.omniroute.base_url` in `~/.codex/config.toml`. A source
+ * with only a key or only a URL is skipped with a warning.
  * The other values come from plugin settings or their defaults.
  */
 export async function resolveGatewayConfig(
@@ -428,62 +453,93 @@ export async function resolveGatewayConfig(
   const errors: string[] = [];
   const warnings: string[] = [];
 
-  let baseUrl: { value: string; source: ValueSource } | null = null;
-  let apiKey: { value: string; source: ValueSource } | null = null;
-
-  const settingsBaseUrl = settings.baseUrl?.trim() ?? "";
-  if (settingsBaseUrl !== "") {
-    const parsed = baseUrlSchema.safeParse(settingsBaseUrl);
-    if (parsed.success) baseUrl = { value: parsed.data, source: "settings" };
-    else errors.push(`Setting baseUrl is invalid: ${issueText(parsed.error)}`);
-  }
-  const settingsApiKey = settings.apiKey?.trim() ?? "";
-  if (settingsApiKey !== "") {
-    const parsed = apiKeySchema.safeParse(settingsApiKey);
-    if (parsed.success) apiKey = { value: parsed.data, source: "settings" };
-    else errors.push(`Setting apiKey is invalid: ${issueText(parsed.error)}`);
-  }
-
-  const fromEnv = envCandidates({ get: (key) => env[key] }, "env");
-  baseUrl ??= pickFirstValid(fromEnv.baseUrl, baseUrlSchema, "baseUrl", warnings);
-  apiKey ??= pickFirstValid(fromEnv.apiKey, apiKeySchema, "apiKey", warnings);
-
-  if (baseUrl === null || apiKey === null) {
-    const file = await readLocalFile(path.join(homeDir, ".config", "bb", "omniroute-runtime.env"), {
-      ownerOnly: true,
-      expectedUid: uid,
-    });
-    if (file.ok) {
-      const fromFile = envCandidates(parseDotenv(file.content), RUNTIME_ENV_FILE);
-      baseUrl ??= pickFirstValid(fromFile.baseUrl, baseUrlSchema, "baseUrl", warnings);
-      apiKey ??= pickFirstValid(fromFile.apiKey, apiKeySchema, "apiKey", warnings);
-    } else if (!file.missing) {
-      warnings.push(`Ignored ${RUNTIME_ENV_FILE}: it ${file.reason}`);
-    }
-  }
-
-  if (baseUrl === null) {
+  let codexBaseUrl: Resolved<string> | null | undefined;
+  const readCodexBaseUrl = async (): Promise<Resolved<string> | null> => {
+    if (codexBaseUrl !== undefined) return codexBaseUrl;
+    codexBaseUrl = null;
     const file = await readLocalFile(path.join(homeDir, ".codex", "config.toml"), {
       ownerOnly: false,
       expectedUid: uid,
     });
-    if (file.ok) {
-      const found = parseCodexBaseUrl(file.content);
-      if (found !== null) {
-        baseUrl = pickFirstValid(
-          [
-            {
-              value: found.baseUrl,
-              source: `${CODEX_CONFIG_FILE} model_providers.${found.provider}.base_url`,
-            },
-          ],
-          baseUrlSchema,
-          "baseUrl",
-          warnings,
-        );
+    if (!file.ok) {
+      if (!file.missing) warnings.push(`Ignored ${CODEX_CONFIG_FILE}: it ${file.reason}`);
+      return codexBaseUrl;
+    }
+    const found = parseCodexBaseUrl(file.content);
+    if (found.ok) {
+      codexBaseUrl = pickFirstValid(
+        [{ value: found.baseUrl, source: `${CODEX_CONFIG_FILE} model_providers.${CODEX_GATEWAY_PROVIDER}.base_url` }],
+        baseUrlSchema,
+        "baseUrl",
+        warnings,
+      );
+    } else if (found.reason === "invalid") {
+      warnings.push(`Ignored ${CODEX_CONFIG_FILE}: it ${found.message}`);
+    }
+    return codexBaseUrl;
+  };
+
+  const pairFrom = async (
+    candidates: { baseUrl: Candidate[]; apiKey: Candidate[] },
+    source: CredentialPair["source"],
+    label: string,
+  ): Promise<CredentialPair | null> => {
+    const apiKey = pickFirstValid(candidates.apiKey, apiKeySchema, "apiKey", warnings);
+    const urlFromVariables = pickFirstValid(candidates.baseUrl, baseUrlSchema, "baseUrl", warnings);
+    // A URL without a key is normal (e.g. ANTHROPIC_BASE_URL for another tool).
+    if (apiKey === null) return null;
+    if (candidates.baseUrl.length > 0 && urlFromVariables === null) {
+      warnings.push(`Ignored ${label}: its base URL is invalid`);
+      return null;
+    }
+    // Codex config.toml only completes a source that names no URL itself.
+    const baseUrl = urlFromVariables ?? (await readCodexBaseUrl());
+    if (baseUrl === null) {
+      warnings.push(`Ignored ${label}: it has an API key but no base URL`);
+      return null;
+    }
+    return { baseUrl, apiKey, source };
+  };
+
+  let pair: CredentialPair | null = null;
+  const settingsBaseUrl = settings.baseUrl?.trim() ?? "";
+  const settingsApiKey = settings.apiKey?.trim() ?? "";
+  if (settingsBaseUrl !== "" || settingsApiKey !== "") {
+    // Explicit settings never fall through to, or mix with, other sources.
+    if (settingsBaseUrl === "" || settingsApiKey === "") {
+      errors.push(
+        `Setting ${settingsBaseUrl === "" ? "baseUrl" : "apiKey"} is empty: set both baseUrl and apiKey in the plugin settings, ` +
+          "or leave both empty to use the environment or local files. A key is never combined with a URL from another source.",
+      );
+    } else {
+      const baseUrl = baseUrlSchema.safeParse(settingsBaseUrl);
+      const apiKey = apiKeySchema.safeParse(settingsApiKey);
+      if (!baseUrl.success) errors.push(`Setting baseUrl is invalid: ${issueText(baseUrl.error)}`);
+      if (!apiKey.success) errors.push(`Setting apiKey is invalid: ${issueText(apiKey.error)}`);
+      if (baseUrl.success && apiKey.success) {
+        pair = {
+          baseUrl: { value: baseUrl.data, source: "settings" },
+          apiKey: { value: apiKey.data, source: "settings" },
+          source: "settings",
+        };
       }
-    } else if (!file.missing) {
-      warnings.push(`Ignored ${CODEX_CONFIG_FILE}: it ${file.reason}`);
+    }
+  } else {
+    pair = await pairFrom(envCandidates({ get: (key) => env[key] }, "env"), "env", "the environment");
+    if (pair === null) {
+      const file = await readLocalFile(path.join(homeDir, ".config", "bb", "omniroute-runtime.env"), {
+        ownerOnly: true,
+        expectedUid: uid,
+      });
+      if (file.ok) {
+        pair = await pairFrom(
+          envCandidates(parseDotenv(file.content), RUNTIME_ENV_FILE),
+          "runtime-env-file",
+          RUNTIME_ENV_FILE,
+        );
+      } else if (!file.missing) {
+        warnings.push(`Ignored ${RUNTIME_ENV_FILE}: it ${file.reason}`);
+      }
     }
   }
 
@@ -505,15 +561,16 @@ export async function resolveGatewayConfig(
   );
 
   return {
-    baseUrl: baseUrl?.value ?? null,
-    apiKey: apiKey?.value ?? null,
+    baseUrl: pair?.baseUrl.value ?? null,
+    apiKey: pair?.apiKey.value ?? null,
     voiceModel: voiceModel.value,
     textModels: textModels.value,
     textWireApi: textWireApi.value,
     maxConcurrency: maxConcurrency.value,
+    credentialSource: pair?.source ?? "none",
     sources: {
-      baseUrl: baseUrl?.source ?? "none",
-      apiKey: apiKey?.source ?? "none",
+      baseUrl: pair?.baseUrl.source ?? "none",
+      apiKey: pair?.apiKey.source ?? "none",
       voiceModel: voiceModel.source,
       textModels: textModels.source,
       textWireApi: textWireApi.source,
@@ -527,12 +584,9 @@ export async function resolveGatewayConfig(
 /** Why the service cannot run with this configuration, or `null` when it can. */
 export function configProblem(config: ResolvedGatewayConfig): string | null {
   if (config.errors.length > 0) return config.errors.join(" ");
-  const missing: string[] = [];
-  if (config.baseUrl === null) missing.push("base URL");
-  if (config.apiKey === null) missing.push("API key");
-  if (missing.length === 0) return null;
+  if (config.baseUrl !== null && config.apiKey !== null) return null;
   return (
-    `AI Gateway Services has no gateway ${missing.join(" or ")}. ` +
+    "AI Gateway Services has no gateway base URL and API key. " +
     "Set baseUrl and apiKey in Settings → Installed plugins → AI Gateway Services, " +
     "or provide AI_GATEWAY_BASE_URL and AI_GATEWAY_API_KEY to the BB server."
   );
@@ -541,6 +595,7 @@ export function configProblem(config: ResolvedGatewayConfig): string | null {
 /** A secret-free view of the configuration for status output. */
 export function describeConfig(config: ResolvedGatewayConfig) {
   return {
+    credentialSource: config.credentialSource,
     baseUrl: { value: config.baseUrl, source: config.sources.baseUrl },
     apiKey: { configured: config.apiKey !== null, source: config.sources.apiKey },
     voiceModel: { value: config.voiceModel, source: config.sources.voiceModel },

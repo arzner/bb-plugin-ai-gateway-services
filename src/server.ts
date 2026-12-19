@@ -41,7 +41,7 @@ export const SETTINGS = {
     type: "string",
     label: "Gateway base URL",
     description:
-      "OpenAI-compatible API root, e.g. https://gateway.example.com/v1. Leave empty to use AI_GATEWAY_BASE_URL / OMNIROUTE_BASE_URL, ~/.config/bb/omniroute-runtime.env or ~/.codex/config.toml.",
+      "OpenAI-compatible API root, e.g. https://gateway.example.com/v1. Set it together with the API key, or leave both empty to use AI_GATEWAY_BASE_URL and AI_GATEWAY_API_KEY (or OMNIROUTE_*) or ~/.config/bb/omniroute-runtime.env.",
     default: "",
     experimental_schema: baseUrlSettingSchema,
   },
@@ -49,7 +49,7 @@ export const SETTINGS = {
     type: "string",
     label: "Virtual API key",
     description:
-      "Least-privilege virtual key for the gateway (never an admin or master key). Leave empty to use AI_GATEWAY_API_KEY / OMNIROUTE_API_KEY or ~/.config/bb/omniroute-runtime.env.",
+      "Least-privilege virtual key for the gateway (never an admin or master key). Only sent to the base URL above; set both or neither.",
     secret: true,
   },
   voiceModel: {
@@ -62,7 +62,7 @@ export const SETTINGS = {
     type: "string",
     label: "Text models",
     description:
-      "Comma-separated models for thread titles and commit messages, tried in order; the next one is used on 404, 429, 5xx, timeouts or an empty reply.",
+      "Comma-separated models for thread titles and commit messages, tried in order; the next one is used on 404, 429, 5xx, timeouts, empty replies or a model-specific 400.",
     default: DEFAULT_TEXT_MODELS,
     experimental_schema: textModelsSettingSchema,
   },
@@ -120,7 +120,12 @@ export function createGatewayServicesPlugin(deps: GatewayServicesDeps = {}) {
     const initialProblem = configProblem(initial);
     if (initialProblem !== null) bb.status.needsConfiguration(initialProblem);
 
-    async function completeWithDetails(prompt: string, signal: AbortSignal): Promise<CompletionResult> {
+    /** `startedAt` is taken when BB calls in, so credential resolution counts against the budget. */
+    async function completeWithDetails(
+      prompt: string,
+      signal: AbortSignal,
+      startedAt: number,
+    ): Promise<CompletionResult> {
       const config = await resolve();
       const problem = configProblem(config);
       if (problem !== null) throw new Error(problem);
@@ -132,7 +137,7 @@ export function createGatewayServicesPlugin(deps: GatewayServicesDeps = {}) {
           textWireApi: config.textWireApi,
         },
         prompt,
-        signal,
+        { signal, startedAt },
       );
     }
 
@@ -141,7 +146,7 @@ export function createGatewayServicesPlugin(deps: GatewayServicesDeps = {}) {
       displayName: AI_SERVICE_DISPLAY_NAME,
       async complete(prompt, options) {
         try {
-          const result = await completeWithDetails(prompt, options.signal);
+          const result = await completeWithDetails(prompt, options.signal, completer.now());
           if (result.attempts.length > 1) {
             bb.log.info(`Text completion answered by ${result.model} after ${result.attempts.length} attempts`);
           }
@@ -184,9 +189,10 @@ export function createGatewayServicesPlugin(deps: GatewayServicesDeps = {}) {
               json: { type: "boolean", description: "Print JSON." },
             },
             async run({ options }, ctx) {
+              const startedAt = completer.now();
               const signal = ctx.signal ?? new AbortController().signal;
               return runCompleteTest(
-                () => completeWithDetails(options.prompt ?? DEFAULT_TEST_PROMPT, signal),
+                () => completeWithDetails(options.prompt ?? DEFAULT_TEST_PROMPT, signal, startedAt),
                 options.json,
               );
             },
@@ -216,6 +222,7 @@ function renderStatus(config: ResolvedGatewayConfig, json: boolean): PluginCliRe
     `AI Gateway Services (service "${AI_SERVICE_ID}"): ${problem === null ? "ready" : "not ready"}`,
     ...(problem !== null ? [`  ${problem}`] : []),
     "",
+    `credentials     ${view.credentialSource === "none" ? "(none)" : `from ${view.credentialSource} (base URL and key always come from one source)`}`,
     `baseUrl         ${view.baseUrl.value ?? "(not set)"}  [${view.baseUrl.source}]`,
     `apiKey          ${view.apiKey.configured ? "configured" : "(not set)"}  [${view.apiKey.source}]`,
     `voiceModel      ${view.voiceModel.value}  [${view.voiceModel.source}]`,

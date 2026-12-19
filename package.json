@@ -46,6 +46,7 @@
   },
   "dependencies": {
     "@get-bb/plugin-sdk": "0.6.255",
+    "toml": "^5.0.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -55,6 +56,6 @@
     "cron-parser": "^5.10.7",
     "hono": "^4.13.27",
     "typescript": "^5.7.0",
-    "vitest": "^3.2.4"
+    "vitest": "^4.1.12"
   }
 }

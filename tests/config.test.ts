@@ -80,7 +80,7 @@ describe("parsers", () => {
     expect(values.get("PLAIN")).toBe("value");
   });
 
-  it("reads the active model provider's base_url from Codex config.toml", () => {
+  it("reads only model_providers.omniroute.base_url from Codex config.toml", () => {
     expect(
       parseCodexBaseUrl(
         [
@@ -88,17 +88,43 @@ describe("parsers", () => {
           'model_provider = "team"',
           "",
           "[model_providers.omniroute]",
-          'base_url = "https://other.example.com/v1"',
+          'base_url = "https://gateway.example.com/v1" # comment',
           "",
           '[model_providers."team"]',
-          "base_url = 'https://gateway.example.com/v1' # comment",
+          "base_url = 'https://other.example.com/v1'",
         ].join("\n"),
       ),
-    ).toEqual({ provider: "team", baseUrl: "https://gateway.example.com/v1" });
+    ).toEqual({ ok: true, baseUrl: "https://gateway.example.com/v1" });
+    expect(parseCodexBaseUrl('model_provider = "team"\n[model_providers.team]\nbase_url = "https://other.example.com/v1"\n')).toEqual({
+      ok: false,
+      reason: "absent",
+    });
+    expect(parseCodexBaseUrl('model = "gpt-5"\n')).toEqual({ ok: false, reason: "absent" });
+  });
+
+  it("does not treat headers or assignments inside multiline strings as config", () => {
+    const content = [
+      'notes = """',
+      "[model_providers.omniroute]",
+      'base_url = "https://injected.example.com/v1"',
+      '"""',
+      "literal = '''",
+      "[model_providers.omniroute]",
+      "base_url = 'https://injected2.example.com/v1'",
+      "'''",
+    ].join("\n");
+    expect(parseCodexBaseUrl(content)).toEqual({ ok: false, reason: "absent" });
     expect(
-      parseCodexBaseUrl('[model_providers.omniroute]\nname = "OmniRoute"\nbase_url = "https://gateway.example.com/v1"\n'),
-    ).toEqual({ provider: "omniroute", baseUrl: "https://gateway.example.com/v1" });
-    expect(parseCodexBaseUrl('model = "gpt-5"\n')).toBeNull();
+      parseCodexBaseUrl(`${content}\n[model_providers.omniroute]\nbase_url = "https://gateway.example.com/v1"\n`),
+    ).toEqual({ ok: true, baseUrl: "https://gateway.example.com/v1" });
+  });
+
+  it("rejects invalid TOML and a non-string base_url", () => {
+    expect(parseCodexBaseUrl("[model_providers.omniroute\nbase_url = ")).toMatchObject({ ok: false, reason: "invalid" });
+    expect(parseCodexBaseUrl("[model_providers.omniroute]\nbase_url = 42\n")).toMatchObject({
+      ok: false,
+      reason: "invalid",
+    });
   });
 });
 
@@ -112,7 +138,8 @@ describe("resolveGatewayConfig", () => {
     expect(config.textWireApi).toBe("auto");
     expect(config.maxConcurrency).toBe(2);
     expect(config.sources).toMatchObject({ baseUrl: "none", apiKey: "none", textModels: "default" });
-    expect(configProblem(config)).toContain("no gateway base URL or API key");
+    expect(config.credentialSource).toBe("none");
+    expect(configProblem(config)).toContain("no gateway base URL and API key");
   });
 
   it("prefers plugin settings over environment and files", async () => {
@@ -168,7 +195,7 @@ describe("resolveGatewayConfig", () => {
   it("derives the base URL from GOOGLE_GEMINI_BASE_URL", async () => {
     const config = await resolveGatewayConfig(
       {},
-      { env: { GOOGLE_GEMINI_BASE_URL: "https://gateway.example.com/v1beta" }, homeDir: home },
+      { env: { GOOGLE_GEMINI_BASE_URL: "https://gateway.example.com/v1beta", OMNIROUTE_API_KEY: "sk-env" }, homeDir: home },
     );
     expect(config.baseUrl).toBe("https://gateway.example.com/v1");
     expect(config.sources.baseUrl).toBe("env GOOGLE_GEMINI_BASE_URL (+/v1)");
@@ -215,22 +242,39 @@ describe("resolveGatewayConfig", () => {
     expect(config.warnings.join("\n")).toContain("is not a regular file");
   });
 
-  it("takes the base URL from Codex config.toml last", async () => {
+  it("completes an environment key with the Codex config.toml URL when no URL variable is set", async () => {
     await writeCodexConfig('[model_providers.omniroute]\nbase_url = "https://codex.example.com/v1"\n');
     const config = await resolveGatewayConfig({}, { env: { OMNIROUTE_API_KEY: "sk-env" }, homeDir: home });
+    expect(config.credentialSource).toBe("env");
     expect(config.baseUrl).toBe("https://codex.example.com/v1");
     expect(config.sources.baseUrl).toBe("~/.codex/config.toml model_providers.omniroute.base_url");
 
     const withEnv = await resolveGatewayConfig(
       {},
-      { env: { OMNIROUTE_BASE_URL: "https://env.example.com/v1" }, homeDir: home },
+      { env: { OMNIROUTE_BASE_URL: "https://env.example.com/v1", OMNIROUTE_API_KEY: "sk-env" }, homeDir: home },
     );
     expect(withEnv.baseUrl).toBe("https://env.example.com/v1");
+
+    const urlOnly = await resolveGatewayConfig({}, { env: {}, homeDir: home });
+    expect(urlOnly.baseUrl).toBeNull();
+    expect(urlOnly.credentialSource).toBe("none");
+  });
+
+  it("does not complete an invalid URL variable with the Codex URL", async () => {
+    await writeCodexConfig('[model_providers.omniroute]\nbase_url = "https://codex.example.com/v1"\n');
+    const config = await resolveGatewayConfig(
+      {},
+      { env: { AI_GATEWAY_BASE_URL: "ftp://bad", AI_GATEWAY_API_KEY: "sk-env" }, homeDir: home },
+    );
+    expect(config.baseUrl).toBeNull();
+    expect(config.apiKey).toBeNull();
+    expect(config.warnings.join("\n")).toContain("Ignored the environment: its base URL is invalid");
   });
 
   it("ignores a world-writable or symlinked Codex config.toml", async () => {
     await writeCodexConfig('[model_providers.omniroute]\nbase_url = "https://codex.example.com/v1"\n', 0o666);
-    const writable = await resolveGatewayConfig({}, { env: {}, homeDir: home });
+    const env = { OMNIROUTE_API_KEY: "sk-env" };
+    const writable = await resolveGatewayConfig({}, { env, homeDir: home });
     expect(writable.baseUrl).toBeNull();
     expect(writable.warnings.join("\n")).toContain("group- or world-writable");
 
@@ -238,7 +282,7 @@ describe("resolveGatewayConfig", () => {
     await writeFile(real, '[model_providers.omniroute]\nbase_url = "https://codex.example.com/v1"\n');
     await rm(path.join(home, ".codex", "config.toml"));
     await symlink(real, path.join(home, ".codex", "config.toml"));
-    const linked = await resolveGatewayConfig({}, { env: {}, homeDir: home });
+    const linked = await resolveGatewayConfig({}, { env, homeDir: home });
     expect(linked.baseUrl).toBeNull();
     expect(linked.warnings.join("\n")).toContain("is a symlink");
   });
@@ -256,6 +300,42 @@ describe("resolveGatewayConfig", () => {
     expect(config.errors.join("\n")).toContain("Setting textModels is invalid");
     expect(config.errors.join("\n")).toContain("Setting textWireApi is invalid");
     expect(configProblem(config)).toContain("Setting textModels is invalid");
+  });
+
+  it("never combines a settings URL with a key from another source", async () => {
+    await writeRuntimeEnv("OMNIROUTE_API_KEY=sk-file\nOMNIROUTE_BASE_URL=https://prod.example.com/v1\n");
+    const config = await resolveGatewayConfig(
+      { baseUrl: "https://staging.example.com/v1" },
+      { env: { AI_GATEWAY_API_KEY: "sk-prod", AI_GATEWAY_BASE_URL: "https://prod.example.com/v1" }, homeDir: home },
+    );
+    expect(config.baseUrl).toBeNull();
+    expect(config.apiKey).toBeNull();
+    expect(config.credentialSource).toBe("none");
+    expect(configProblem(config)).toContain("Setting apiKey is empty");
+
+    const keyOnly = await resolveGatewayConfig(
+      { apiKey: "sk-settings" },
+      { env: { AI_GATEWAY_BASE_URL: "https://prod.example.com/v1" }, homeDir: home },
+    );
+    expect(keyOnly.baseUrl).toBeNull();
+    expect(configProblem(keyOnly)).toContain("Setting baseUrl is empty");
+  });
+
+  it("skips an environment key without a URL instead of pairing it with the file URL", async () => {
+    await writeRuntimeEnv("OMNIROUTE_API_KEY=sk-file\nOMNIROUTE_BASE_URL=https://file.example.com/v1\n");
+    const config = await resolveGatewayConfig({}, { env: { AI_GATEWAY_API_KEY: "sk-env" }, homeDir: home });
+    expect(config.credentialSource).toBe("runtime-env-file");
+    expect(config.apiKey).toBe("sk-file");
+    expect(config.baseUrl).toBe("https://file.example.com/v1");
+    expect(config.warnings.join("\n")).toContain("Ignored the environment: it has an API key but no base URL");
+  });
+
+  it("skips a runtime env file with a key but no URL", async () => {
+    await writeRuntimeEnv("OMNIROUTE_API_KEY=sk-file\n");
+    const config = await resolveGatewayConfig({}, { env: { OMNIROUTE_BASE_URL: "https://env.example.com/v1" }, homeDir: home });
+    expect(config.baseUrl).toBeNull();
+    expect(config.apiKey).toBeNull();
+    expect(config.warnings.join("\n")).toContain("Ignored ~/.config/bb/omniroute-runtime.env: it has an API key but no base URL");
   });
 
   it("never exposes the key in the described configuration", async () => {
