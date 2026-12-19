@@ -1,0 +1,60 @@
+{
+  "name": "bb-plugin-ai-gateway-services",
+  "version": "0.1.0",
+  "description": "Route BB's voice input, thread titles and commit messages through an AI gateway with least-privilege virtual API keys.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Alexander Arzner",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/arzner/bb-plugin-ai-gateway-services.git"
+  },
+  "keywords": [
+    "bb-plugin",
+    "ai-gateway",
+    "ai-services",
+    "omniroute",
+    "litellm",
+    "openrouter",
+    "voice",
+    "transcription",
+    "thread-title",
+    "commit-message"
+  ],
+  "engines": {
+    "bb": ">=0.52.0",
+    "bbPluginSdk": ">=0.6.255"
+  },
+  "bb": {
+    "name": "AI Gateway Services",
+    "description": "Route BB's voice input, thread titles and commit messages through an AI gateway with least-privilege virtual API keys.",
+    "branding": {
+      "icon": "./assets/icon.svg"
+    },
+    "server": "./src/server.ts",
+    "skills": [
+      "skills"
+    ]
+  },
+  "bbMarketplace": {
+    "category": "agents-and-providers"
+  },
+  "scripts": {
+    "build": "bb plugin build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.0.0",
+    "better-sqlite3": "^12.11.1",
+    "cron-parser": "^5.10.7",
+    "hono": "^4.13.27",
+    "typescript": "^5.7.0",
+    "vitest": "^3.2.4"
+  }
+}

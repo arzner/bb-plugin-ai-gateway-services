@@ -22,3 +22,49 @@ When coding agents (`Codex`, `Claude Code`, `Antigravity` ACP, etc.) connect thr
 ## Architecture & Design Specification
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the verified BB `0.52.0` `experimental_aiServices` contract, gateway protocol quirks (`OmniRoute v3.8.55+` `codex-stt` form validation, `120 s` PCM ceiling, `2`-slot concurrency guard), embedded WASM silence-splitting pipeline, credential resolution rules, and test strategy.
+
+## Configuration
+
+Select the service per task in **Settings → AI services**, or:
+
+```sh
+bb settings ai-services set thread-title ai-gateway
+bb settings ai-services set commit-message ai-gateway
+```
+
+Plugin settings (**Settings → Installed plugins → AI Gateway Services**, or `bb plugin config ai-gateway-services`):
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `baseUrl` | empty | OpenAI-compatible API root, e.g. `https://gateway.example.com/v1`. A bare origin gets `/v1` appended. |
+| `apiKey` (secret) | empty | Least-privilege virtual API key. Never an admin or master key. |
+| `voiceModel` | `codex/transcribe` | Transcription model for voice input. |
+| `textModels` | `codex/gpt-6-luna, codex/gpt-5.6-luna` | Models for thread titles and commit messages, tried in order. |
+| `textWireApi` | `auto` | `auto` (`/responses`, then `/chat/completions` for the same model when `/responses` is rejected), `responses`, or `chat-completions`. |
+| `maxConcurrency` | `2` | Parallel transcription requests (`1` or `2`). |
+
+`baseUrl` and `apiKey` each take the first valid value from:
+
+1. Plugin settings.
+2. The BB server environment: `AI_GATEWAY_BASE_URL` → `OMNIROUTE_BASE_URL` → `GOOGLE_GEMINI_BASE_URL` / `ANTHROPIC_BASE_URL` (+ `/v1`), and `AI_GATEWAY_API_KEY` → `OMNIROUTE_API_KEY`.
+3. `~/.config/bb/omniroute-runtime.env` (same variable names), accepted only as a regular file — not a symlink — owned by the BB server's user with mode `0600` or `0400`.
+4. Base URL only: `base_url` of the active `model_provider` (default `omniroute`) in `~/.codex/config.toml`.
+
+Text completions fail over to the next model on `404`, `429`, `5xx`, timeouts, network errors, and empty replies, and always hold back time for the next model inside BB's `8 s` budget. `401` and `403` stop immediately.
+
+## CLI
+
+```sh
+bb ai-gateway-services status [--json]                            # resolved values and their sources (never the key)
+bb ai-gateway-services test --task complete [--prompt "..."] [--json]  # one real request with BB's time budget
+```
+
+## Development
+
+```sh
+npm ci
+npm test && npm run typecheck && npm run build
+bb plugin publish --check
+```
+
+Tests run against a local fake HTTP gateway and the SDK's fake plugin host; no real gateway is needed.
