@@ -1,0 +1,165 @@
+import { ascii, startsWith, u16le, u32le } from "./bytes";
+import { AudioDecodeError, corrupt, unsupportedCodec } from "./errors";
+import type { DemuxedTrack, PcmFormat } from "./track";
+
+/** What a WAV header says, read without touching the sample data. */
+export interface WavInfo {
+  /** 1 = integer PCM, 3 = IEEE float (WAVE_FORMAT_EXTENSIBLE resolved to its sub-format). */
+  formatTag: 1 | 3;
+  channels: number;
+  sampleRate: number;
+  bitsPerSample: number;
+  blockAlign: number;
+  /** Byte offset of the first sample. */
+  dataOffset: number;
+  /** Bytes of sample data present in the file (a streaming writer's placeholder size is clamped). */
+  dataBytes: number;
+  frames: number;
+  durationSeconds: number;
+}
+
+const WAVE_FORMAT_PCM = 1;
+const WAVE_FORMAT_IEEE_FLOAT = 3;
+const WAVE_FORMAT_EXTENSIBLE = 0xfffe;
+
+/** The 44-byte canonical header is all this library writes. */
+export const WAV_HEADER_BYTES = 44;
+
+/**
+ * Parses a RIFF/WAVE (or RF64/BW64) header in O(1): it walks the chunk headers
+ * up to `data` and never reads samples, so a 25 MiB file costs the same as a
+ * 1 KiB one.
+ */
+export function parseWavHeader(bytes: Uint8Array): WavInfo {
+  const isRf64 = startsWith(bytes, 0, "RF64") || startsWith(bytes, 0, "BW64");
+  if (!(startsWith(bytes, 0, "RIFF") || isRf64) || !startsWith(bytes, 8, "WAVE")) {
+    throw new AudioDecodeError("unsupported_format", "The recording is not a WAV file.");
+  }
+  let ds64DataBytes: number | null = null;
+  let fmt: Omit<WavInfo, "dataOffset" | "dataBytes" | "frames" | "durationSeconds"> | null = null;
+  let offset = 12;
+  while (offset + 8 <= bytes.length) {
+    const id = ascii(bytes, offset, 4);
+    const size = u32le(bytes, offset + 4);
+    const body = offset + 8;
+    if (id === "ds64" && size >= 16) {
+      ds64DataBytes = u32le(bytes, body + 8) + u32le(bytes, body + 12) * 0x100000000;
+    } else if (id === "fmt ") {
+      fmt = readFmt(bytes, body, size);
+    } else if (id === "data") {
+      if (!fmt) throw corrupt("The WAV file has no format chunk before its data.");
+      const available = bytes.length - body;
+      let dataBytes = isRf64 && size === 0xffffffff && ds64DataBytes !== null ? ds64DataBytes : size;
+      // Streaming writers leave 0 or 0xFFFFFFFF until they finish; take what is there.
+      if (dataBytes === 0 || dataBytes > available) dataBytes = available;
+      const frames = Math.floor(dataBytes / fmt.blockAlign);
+      return {
+        ...fmt,
+        dataOffset: body,
+        dataBytes: frames * fmt.blockAlign,
+        frames,
+        durationSeconds: frames / fmt.sampleRate,
+      };
+    }
+    offset = body + size + (size & 1);
+  }
+  throw corrupt("The WAV file has no data chunk.");
+}
+
+function readFmt(
+  bytes: Uint8Array,
+  body: number,
+  size: number,
+): Omit<WavInfo, "dataOffset" | "dataBytes" | "frames" | "durationSeconds"> {
+  if (size < 16 || body + 16 > bytes.length) throw corrupt("The WAV format chunk is truncated.");
+  let tag = u16le(bytes, body);
+  const channels = u16le(bytes, body + 2);
+  const sampleRate = u32le(bytes, body + 4);
+  const bitsPerSample = u16le(bytes, body + 14);
+  // Some writers get nBlockAlign wrong; for PCM it follows from the other fields.
+  const blockAlign = (bitsPerSample / 8) * channels;
+  if (tag === WAVE_FORMAT_EXTENSIBLE) {
+    if (size < 40 || body + 26 > bytes.length) throw corrupt("The WAV extensible format chunk is truncated.");
+    // The sub-format GUID starts with the plain format tag.
+    tag = u16le(bytes, body + 24);
+  }
+  if (tag !== WAVE_FORMAT_PCM && tag !== WAVE_FORMAT_IEEE_FLOAT) {
+    throw unsupportedCodec(`WAV format 0x${tag.toString(16)} is not supported; use PCM or IEEE float.`);
+  }
+  const validBits =
+    tag === WAVE_FORMAT_PCM ? [8, 16, 24, 32].includes(bitsPerSample) : [32, 64].includes(bitsPerSample);
+  if (!validBits) throw unsupportedCodec(`${bitsPerSample}-bit WAV samples are not supported.`);
+  if (channels < 1 || channels > 64 || sampleRate < 1000 || sampleRate > 768000) {
+    throw corrupt("The WAV format chunk is inconsistent.");
+  }
+  return { formatTag: tag, channels, sampleRate, bitsPerSample, blockAlign };
+}
+
+/** Duration of a WAV recording from its header alone. */
+export function wavDurationSeconds(bytes: Uint8Array): number {
+  return parseWavHeader(bytes).durationSeconds;
+}
+
+/** About one second of frames per block keeps decoding interruptible without per-sample calls. */
+const WAV_BLOCK_FRAMES = 16384;
+
+/** A WAV file as a PCM track: its sample data split into blocks of whole frames. */
+export function demuxWav(bytes: Uint8Array): DemuxedTrack {
+  const info = parseWavHeader(bytes);
+  const pcm: PcmFormat = {
+    bitsPerSample: info.bitsPerSample as PcmFormat["bitsPerSample"],
+    float: info.formatTag === WAVE_FORMAT_IEEE_FLOAT,
+    littleEndian: true,
+    unsigned8: true,
+  };
+  const blockBytes = WAV_BLOCK_FRAMES * info.blockAlign;
+  const packets: Uint8Array[] = [];
+  const end = info.dataOffset + info.dataBytes;
+  for (let offset = info.dataOffset; offset < end; offset += blockBytes) {
+    packets.push(bytes.subarray(offset, Math.min(end, offset + blockBytes)));
+  }
+  return {
+    container: "wav",
+    codec: "pcm",
+    sampleRate: info.sampleRate,
+    channels: info.channels,
+    pcm,
+    packets,
+    trimStartSeconds: 0,
+    durationSeconds: info.durationSeconds,
+  };
+}
+
+const HOST_IS_LITTLE_ENDIAN = new Uint8Array(Uint16Array.of(1).buffer)[0] === 1;
+
+/**
+ * A canonical 44-byte RIFF/WAVE file of 16-bit PCM. The samples are copied
+ * after the header; the input is not modified.
+ */
+export function encodeWav(samples: Int16Array, sampleRate = 16000, channels = 1): Uint8Array {
+  const dataBytes = samples.length * 2;
+  const out = new Uint8Array(WAV_HEADER_BYTES + dataBytes);
+  const view = new DataView(out.buffer);
+  const writeAscii = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i++) out[offset + i] = text.charCodeAt(i);
+  };
+  writeAscii(0, "RIFF");
+  view.setUint32(4, 36 + dataBytes, true);
+  writeAscii(8, "WAVE");
+  writeAscii(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, WAVE_FORMAT_PCM, true);
+  view.setUint16(22, channels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * channels * 2, true);
+  view.setUint16(32, channels * 2, true);
+  view.setUint16(34, 16, true);
+  writeAscii(36, "data");
+  view.setUint32(40, dataBytes, true);
+  if (HOST_IS_LITTLE_ENDIAN) {
+    out.set(new Uint8Array(samples.buffer, samples.byteOffset, dataBytes), WAV_HEADER_BYTES);
+  } else {
+    for (let i = 0; i < samples.length; i++) view.setInt16(WAV_HEADER_BYTES + i * 2, samples[i]!, true);
+  }
+  return out;
+}

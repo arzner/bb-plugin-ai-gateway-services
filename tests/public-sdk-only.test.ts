@@ -5,18 +5,20 @@ import { experimental_scanPublicSdkOnly } from "@get-bb/plugin-sdk/testing";
 import { describe, expect, it } from "vitest";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+/** The embedded audio decoders (docs/ARCHITECTURE.md, section 4.3). */
+const AUDIO_DECODERS = [/^opus-decoder$/u, /^@ts-audio\/(aac|core|mp3|vorbis)$/u];
 
 describe("public SDK surface", () => {
   it("imports only public @get-bb/plugin-sdk entry points and no private @bb/* packages", () => {
     const report = experimental_scanPublicSdkOnly(packageRoot, {
-      allow: [/^zod$/u, /^toml$/u, /^vitest(\/config)?$/u, /^@get-bb\/plugin-sdk\/testing$/u],
+      allow: [/^zod$/u, /^toml$/u, /^vitest(\/config)?$/u, /^@get-bb\/plugin-sdk\/testing$/u, ...AUDIO_DECODERS],
     });
     expect(report.privateDependencies).toEqual([]);
     expect(report.violations).toEqual([]);
   });
 
   it("keeps test-only entry points out of the plugin source", () => {
-    const report = experimental_scanPublicSdkOnly(packageRoot, { allow: [/^zod$/u, /^toml$/u] });
+    const report = experimental_scanPublicSdkOnly(packageRoot, { allow: [/^zod$/u, /^toml$/u, ...AUDIO_DECODERS] });
     const sourceViolations = report.violations.filter((violation) => violation.file.startsWith("src/"));
     expect(sourceViolations).toEqual([]);
   });
