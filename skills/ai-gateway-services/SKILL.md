@@ -1,0 +1,85 @@
+---
+name: ai-gateway-services
+description: "Configure and troubleshoot the AI Gateway Services BB plugin (ai-gateway-services): the ai-gateway AI service for thread titles, commit messages and voice input, its settings, credential sources, and the bb ai-gateway-services status/test commands."
+---
+
+# AI Gateway Services (`ai-gateway-services`)
+
+The plugin registers one AI service, `ai-gateway` ("AI Gateway"), for BB's
+helper tasks. It sends requests to an OpenAI-compatible AI gateway with a
+least-privilege virtual API key.
+
+- `thread-title` and `commit-message` use `complete`: `POST {baseUrl}/responses`
+  (JSON or SSE) or `POST {baseUrl}/chat/completions`, trying `textModels` in
+  order within BB's 8-second budget.
+- `voice` (`transcribe`) is not available in this version yet.
+
+## Select the service
+
+```sh
+bb settings ai-services set thread-title ai-gateway
+bb settings ai-services set commit-message ai-gateway
+```
+
+## Settings (`bb plugin config ai-gateway-services`)
+
+- `baseUrl`: OpenAI-compatible API root, e.g. `https://gateway.example.com/v1`.
+  A bare origin gets `/v1` appended.
+- `apiKey` (secret): virtual API key. Set it in Settings → Installed plugins →
+  AI Gateway Services rather than on the command line.
+- `voiceModel` (default `codex/transcribe`).
+- `textModels` (default `codex/gpt-6-luna, codex/gpt-5.6-luna`):
+  comma-separated, tried in order.
+- `textWireApi`: `auto` (default; `/responses`, then `/chat/completions` for the
+  same model when `/responses` is rejected), `responses` or `chat-completions`.
+- `maxConcurrency`: `2` (default) or `1` parallel transcription requests.
+
+## Where `baseUrl` and `apiKey` come from
+
+They are resolved as a pair from the first complete source; a key is never
+combined with a URL from another source:
+
+1. Plugin settings: both `baseUrl` and `apiKey`, or neither (only one is an
+   error).
+2. BB server environment.
+3. `~/.config/bb/omniroute-runtime.env` with the same variable names. It must be
+   a regular file (not a symlink) owned by the BB server's user with mode
+   `0600` or `0400`.
+
+Inside 2 and 3:
+
+- A complete same-prefix pair wins: `AI_GATEWAY_BASE_URL` + `AI_GATEWAY_API_KEY`,
+  then `OMNIROUTE_BASE_URL` + `OMNIROUTE_API_KEY`.
+- A key without its own URL may only use the single gateway origin the source
+  names (the other prefix's URL, `GOOGLE_GEMINI_BASE_URL` or
+  `ANTHROPIC_BASE_URL` + `/v1`). Several origins: "Ambiguous gateway" error.
+- No URL variable at all: `model_providers.omniroute.base_url` from
+  `~/.codex/config.toml` (not a symlink, not group- or world-writable). If the
+  source supplies URL variables that are all invalid, it is skipped instead.
+- Unused `AI_GATEWAY_*` / `OMNIROUTE_*` variables (e.g. `AI_GATEWAY_BASE_URL`
+  without `AI_GATEWAY_API_KEY`) show up as warnings in `status`; vendor URLs
+  such as `ANTHROPIC_BASE_URL` are ignored silently.
+
+## Diagnose
+
+```sh
+bb ai-gateway-services status          # resolved values and their sources; never prints the key
+bb ai-gateway-services status --json
+bb ai-gateway-services test --task complete [--prompt "..."] [--json]
+```
+
+- **Not ready / needs configuration**: no complete base URL and key pair was
+  found, only one of `baseUrl` / `apiKey` is set in the settings, the
+  environment is ambiguous, or a setting is invalid. `status` lists the
+  problem and every ignored variable or file.
+- **Ignored `~/.config/bb/omniroute-runtime.env`**: fix the mode with
+  `chmod 600` or replace the symlink with the file itself.
+- **`HTTP 401` / `HTTP 403`**: the gateway rejected the key; no other model is
+  tried.
+- **`HTTP 404` / `408` / `429` / `5xx`, timeouts, empty, truncated, unfinished
+  or interrupted replies, or a `400`/`422` about the model or a model-dependent
+  parameter**: the next model in `textModels` is tried. Other errors (`413`,
+  content-filtered prompts or replies, connection failures) stop at once.
+  `test` prints each failed attempt.
+- **Redirect errors**: set `baseUrl` to the gateway's final URL; the key is
+  never sent to a redirect target.

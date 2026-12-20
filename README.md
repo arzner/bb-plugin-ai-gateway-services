@@ -22,3 +22,50 @@ When coding agents (`Codex`, `Claude Code`, `Antigravity` ACP, etc.) connect thr
 ## Architecture & Design Specification
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the verified BB `0.52.0` `experimental_aiServices` contract, gateway protocol quirks (`OmniRoute v3.8.55+` `codex-stt` form validation, `120 s` PCM ceiling, `2`-slot concurrency guard), embedded WASM silence-splitting pipeline, credential resolution rules, and test strategy.
+
+## Configuration
+
+Select the service per task in **Settings → AI services**, or:
+
+```sh
+bb settings ai-services set thread-title ai-gateway
+bb settings ai-services set commit-message ai-gateway
+```
+
+Plugin settings (**Settings → Installed plugins → AI Gateway Services**, or `bb plugin config ai-gateway-services`):
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `baseUrl` | empty | OpenAI-compatible API root, e.g. `https://gateway.example.com/v1`. A bare origin gets `/v1` appended. |
+| `apiKey` (secret) | empty | Least-privilege virtual API key. Never an admin or master key. |
+| `voiceModel` | `codex/transcribe` | Transcription model for voice input. |
+| `textModels` | `codex/gpt-6-luna, codex/gpt-5.6-luna` | Models for thread titles and commit messages, tried in order. |
+| `textWireApi` | `auto` | `auto` (`/responses`, then `/chat/completions` for the same model when `/responses` is rejected), `responses`, or `chat-completions`. |
+| `maxConcurrency` | `2` | Parallel transcription requests (`1` or `2`). |
+
+`baseUrl` and `apiKey` are resolved as a pair from the first complete source, so a key is only ever sent to the URL that came with it:
+
+1. Plugin settings — set both `baseUrl` and `apiKey`, or neither. Setting only one is an error; it is never completed from another source.
+2. The BB server environment.
+3. `~/.config/bb/omniroute-runtime.env` with the same variable names, accepted only as a regular file — not a symlink — owned by the BB server's user with mode `0600` or `0400` (checked with `lstat` and again on the open descriptor).
+
+Inside 2 and 3 a complete same-prefix pair wins: `AI_GATEWAY_BASE_URL` + `AI_GATEWAY_API_KEY`, then `OMNIROUTE_BASE_URL` + `OMNIROUTE_API_KEY`. A key without its own URL may only use the single gateway origin the source names (the other prefix's URL, or `GOOGLE_GEMINI_BASE_URL` / `ANTHROPIC_BASE_URL` + `/v1`); several origins are a configuration error. When the source supplies no URL variable at all, `model_providers.omniroute.base_url` from `~/.codex/config.toml` is used; if it supplies URL variables that are all invalid, the source is skipped instead. Unused `AI_GATEWAY_*` / `OMNIROUTE_*` variables are reported as warnings. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) section 5.1.
+
+Text completions try `textModels` in order. The time left in BB's `8 s` budget, counted from when BB calls the service (including reading the configuration), is split evenly between the models still to try. The next model is tried after a timeout, `404`, `408`, `429`, `5xx`, an empty, failed, truncated (`finish_reason: length`), unfinished (no `response.completed` / `[DONE]`) or interrupted reply, or a `400`/`422` about the model or a model-dependent parameter (decided by the error's `code`/`param`, then by a narrow message check). Authentication errors (`401`/`403`), redirects, other request errors such as `413`, content-filtered prompts (`error.code: content_filter`) and replies (`finish_reason: content_filter`), and connection failures stop immediately. In `auto` mode the same model is first retried on the other endpoint when `/responses` (or `/chat/completions`) is rejected with `400`, `404`, `405`, `415`, `422` or `501`; if the other endpoint is merely unavailable (`404`/`405`/`501`), the first failure still decides, and when both endpoints are unavailable at the endpoint level only a `404` moves on to the next model (an error whose `code`/`param` names the model is judged as a model failure). A model whose `/responses` endpoint is missing is remembered and asked on `/chat/completions` first. The key is redacted from every error message and reply.
+
+## CLI
+
+```sh
+bb ai-gateway-services status [--json]                            # resolved values and their sources (never the key)
+bb ai-gateway-services test --task complete [--prompt "..."] [--json]  # one real request with BB's time budget
+```
+
+## Development
+
+```sh
+npm ci
+npm test && npm run typecheck && npm run build
+bb plugin publish --check
+```
+
+Tests run against a local fake HTTP gateway and the SDK's fake plugin host; no real gateway is needed.
