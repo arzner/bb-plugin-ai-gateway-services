@@ -34,6 +34,8 @@ export interface GitInstallOptions {
   env: Record<string, string>;
   /** The npm command (default `npm` on the environment's PATH). */
   npm?: string;
+  /** npm's working directory (`npmSetup().cwd`: no project .npmrc above it). */
+  npmCwd?: string;
   timeoutMs?: number;
 }
 
@@ -64,7 +66,7 @@ export async function prepareGitInstallCopy(options: GitInstallOptions): Promise
   }
   for (const name of GIT_INSTALL_REMOVED_FILES) rmSync(join(dest, name), { force: true });
 
-  const installed = await run(options.npm ?? "npm", ["install", "--prefix", dest, ...GIT_INSTALL_NPM_FLAGS], env, timeoutMs);
+  const installed = await run(options.npm ?? "npm", ["install", "--prefix", dest, ...GIT_INSTALL_NPM_FLAGS], env, timeoutMs, options.npmCwd);
   if (installed.code !== 0) throw failure(`npm install ${GIT_INSTALL_NPM_FLAGS.join(" ")}`, installed);
   return { dir: dest, commit, uncommitted: status.stdout.trim() !== "" };
 }

@@ -34,7 +34,17 @@ import { BUDGET_MS, BUDGET_SHARE, overBudget, Redactor, renderReport, writeRepor
 import { collectOutputs, scanFiles, type Exemption } from "./livecheck/leaks.js";
 import { keepOrStop, KEPT_MARKER, keptProjectName, stillServing } from "./livecheck/kept-bb.js";
 import { prepareGitInstallCopy } from "./livecheck/git-install.js";
-import { checkPort, DEFAULT_PORT, npmEnv, stopChildren, ThrowawayBb, which, type CliResult } from "./livecheck/throwaway-bb.js";
+import { guardEnvProxy } from "./livecheck/network-env.js";
+import { checkPort, DEFAULT_PORT, npmSetup, stopChildren, ThrowawayBb, which, type CliResult } from "./livecheck/throwaway-bb.js";
+
+// NODE_USE_ENV_PROXY and --use-env-proxy are refused, the other proxy
+// variables removed, before anything else runs (tools/livecheck/network-env.ts).
+const envProxy = guardEnvProxy();
+if (envProxy.refused !== null) {
+  console.error(`[livecheck] ${envProxy.refused}`);
+  process.exit(1);
+}
+if (envProxy.removed.length > 0) console.log(`[livecheck] ignoring ${envProxy.removed.join(", ")}: the live check connects directly`);
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ID = "ai-gateway-services";
@@ -204,7 +214,8 @@ async function waitForServiceStatus(ready: boolean, reason?: RegExp, timeoutMs =
 async function installPlugin(): Promise<void> {
   await check("Setup", "Plugin installed from a git-install copy of HEAD", "git archive HEAD, npm install --omit=dev --omit=optional --ignore-scripts, bb plugin install <copy>", async () => {
     // Prepared like `bb plugin install git:...` does, so a dependency missing from a git install fails here (issue #17).
-    const copy = await prepareGitInstallCopy({ root: ROOT, dest: join(work!, "plugin"), env: npmEnv() });
+    const npm = npmSetup();
+    const copy = await prepareGitInstallCopy({ root: ROOT, dest: join(work!, "plugin"), env: npm.env, npmCwd: npm.cwd });
     if (copy.uncommitted) notes.push("the checkout has uncommitted changes; the live check installed HEAD without them");
     const result = await cli(["plugin", "install", copy.dir, "--yes"], 300_000);
     assert(result.code === 0, `install failed: ${errorText(result)}`);

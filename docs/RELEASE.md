@@ -75,8 +75,9 @@ dependency only.
 - **Isolation.** The bb CLI and Chrome run with an allow-listed environment
   and the run's own empty HOME. The script refuses to run when a variable
   would make Playwright use a remote browser (`SELENIUM_REMOTE_URL`,
-  `PW_TEST_CONNECT_*`, `PLAYWRIGHT_SERVICE_*`, ...) or `NODE_USE_ENV_PROXY`,
-  and removes them, and `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and
+  `PW_TEST_CONNECT_*`, `PLAYWRIGHT_SERVICE_*`, ...), `NODE_USE_ENV_PROXY` or
+  Node's `--use-env-proxy` option (command line or `NODE_OPTIONS`), and
+  removes them, and `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and
   `NO_PROXY` (any case), before it loads Playwright or makes a request. Its
   own connections use explicit direct agents, never the global agent or
   `fetch()`. The run owns its cleanup and its signals (Playwright's

@@ -14,6 +14,7 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, join, resolve, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
+import { answers } from "./kept-bb.js";
 import { walkFiles } from "./leaks.js";
 
 /** Server and host daemon ports of the bb you work in. Nothing here may touch them. */
@@ -124,9 +125,15 @@ function killGroup(pid: number, signal: NodeJS.Signals): void {
  * `stopChildren()` kills it (and whatever it started) on teardown, so a
  * signal during an npm install or a CLI call leaves nothing running.
  */
-export function run(command: string, args: string[], env: Record<string, string>, timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }> {
+export function run(
+  command: string,
+  args: string[],
+  env: Record<string, string>,
+  timeoutMs: number,
+  cwd?: string,
+): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((done) => {
-    const child = spawn(command, args, { env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, args, { env, cwd, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
@@ -172,32 +179,54 @@ function cacheDir(): string {
   return join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), CACHE_NAME);
 }
 
-/** Environment for npm: allow-listed, with its own HOME and npm cache in the private cache (no real ~/.npmrc). */
-export function npmEnv(): Record<string, string> {
-  const cache = cacheDir();
+/** How npm runs: its environment and its working directory. */
+export interface NpmSetup {
+  env: Record<string, string>;
+  cwd: string;
+}
+
+/**
+ * npm's environment and working directory, all inside the private cache.
+ * The allow-listed variables only (no npm_config_* or proxy of this
+ * machine), its own HOME and npm cache, and empty user and global config
+ * files written for the run, so neither the real ~/.npmrc nor npm's
+ * installation-wide etc/npmrc applies. The working directory holds its own
+ * package.json and an empty .npmrc: npm looks no further up for a project
+ * .npmrc.
+ */
+export function npmSetup(source: NodeJS.ProcessEnv = process.env, cache: string = cacheDir()): NpmSetup {
   const npmHome = join(cache, "npm-home");
-  mkdirSync(npmHome, { recursive: true, mode: 0o700 });
+  const cwd = join(npmHome, "project");
+  mkdirSync(cwd, { recursive: true, mode: 0o700 });
+  const userconfig = join(npmHome, ".npmrc");
+  const globalconfig = join(npmHome, "global-npmrc");
+  for (const file of [userconfig, globalconfig, join(cwd, ".npmrc")]) writeFileSync(file, "", { mode: 0o600 });
+  writeFileSync(join(cwd, "package.json"), '{ "private": true }\n', { mode: 0o600 });
   return {
-    ...allowListed(process.env),
-    HOME: npmHome,
-    npm_config_cache: join(cache, "npm-cache"),
-    npm_config_update_notifier: "false",
-    npm_config_fund: "false",
-    npm_config_audit: "false",
+    env: {
+      ...allowListed(source),
+      HOME: npmHome,
+      npm_config_userconfig: userconfig,
+      npm_config_globalconfig: globalconfig,
+      npm_config_cache: join(cache, "npm-cache"),
+      npm_config_update_notifier: "false",
+      npm_config_fund: "false",
+      npm_config_audit: "false",
+    },
+    cwd,
   };
 }
 
 /**
  * The unpacked `bb-app` package of `version`: --bb-app, the global install
- * when it matches, or a private cache. npm runs with the allow-listed
- * environment, its own HOME and npm cache inside the private cache, and
- * piped output: no BB_* variable, no key, no real ~/.npmrc.
+ * when it matches, or a private cache. npm runs as `npmSetup()` sets it up,
+ * with piped output: no BB_* variable, no key, no npm config of this machine.
  */
 export async function findBbApp(version: string, explicit: string | undefined, log: (line: string) => void): Promise<string> {
   if (explicit !== undefined) return resolve(explicit);
   const cache = cacheDir();
-  const env = npmEnv();
-  const root = await run("npm", ["root", "-g"], env, 60_000);
+  const npm = npmSetup();
+  const root = await run("npm", ["root", "-g"], npm.env, 60_000, npm.cwd);
   if (root.code === 0) {
     const global = join(root.stdout.trim(), "bb-app");
     try {
@@ -209,7 +238,7 @@ export async function findBbApp(version: string, explicit: string | undefined, l
   if (!existsSync(join(pkg, "package.json"))) {
     log(`installing bb-app@${version} into ${dir}`);
     mkdirSync(dir, { recursive: true });
-    const installed = await run("npm", ["install", "--prefix", dir, `bb-app@${version}`, "--loglevel=error"], env, 600_000);
+    const installed = await run("npm", ["install", "--prefix", dir, `bb-app@${version}`, "--loglevel=error"], npm.env, 600_000, npm.cwd);
     if (installed.code !== 0) {
       throw new Error(`npm install bb-app@${version} failed (${installed.code}): ${(installed.stderr || installed.stdout).trim().split("\n").slice(-5).join(" ")}`);
     }
@@ -318,13 +347,8 @@ export class ThrowawayBb {
     while (Date.now() < deadline) {
       if (this.exited !== null) throw new Error(`bb exited during start (${this.exited}); see bb-log-tail.txt`);
       if (this.stopping !== null) throw new Error("stopped while starting");
-      if (await portInUse(this.port)) {
-        try {
-          // Own port only, and never follow a redirect elsewhere.
-          await fetch(`${this.base}/`, { redirect: "manual", signal: AbortSignal.timeout(2000) });
-          return;
-        } catch {}
-      }
+      // Own port only, over a direct connection that follows nothing.
+      if ((await portInUse(this.port)) && (await answers(this.base, 2000))) return;
       await sleep(500);
     }
     throw new Error(`bb did not answer on ${this.base} within ${Math.round(timeoutMs / 1000)} s`);
@@ -339,10 +363,7 @@ export class ThrowawayBb {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       if (this.exited !== null || this.stopping !== null) return false;
-      try {
-        await fetch(`${this.base}/`, { redirect: "manual", signal: AbortSignal.timeout(2000) });
-        return true;
-      } catch {}
+      if (await answers(this.base, 2000)) return true;
       await sleep(1000);
     }
     return false;

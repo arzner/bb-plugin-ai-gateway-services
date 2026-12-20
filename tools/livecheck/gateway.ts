@@ -13,7 +13,8 @@
 // URL; the real URL stays in this process, and only the expected key is
 // forwarded.
 
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { Agent as HttpAgent, createServer, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import type { AddressInfo } from "node:net";
 
 import { decodeAudio } from "../../src/audio/index.js";
@@ -417,17 +418,16 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
       }
     });
     try {
-      const response = await fetch(target, { method: "POST", headers, body: new Uint8Array(body), redirect: "manual", signal: controller.signal });
+      const response = await directPost(target, headers, body, controller.signal);
       if (response.status >= 300 && response.status < 400) {
         gateway.problems.push(`request ${record.id}: the gateway redirected (${response.status}); not followed`);
-        await response.body?.cancel();
         return fail502(`gateway redirect ${response.status} refused by the live check proxy`);
       }
-      const reply = Buffer.from(await response.arrayBuffer());
+      const reply = response.body;
       const out: Record<string, string> = {};
       for (const name of ["content-type", "retry-after"]) {
-        const value = response.headers.get(name);
-        if (value !== null) out[name] = value;
+        const value = response.headers[name];
+        if (typeof value === "string") out[name] = value;
       }
       record.status = response.status;
       record.endedAt = Date.now();
@@ -503,4 +503,32 @@ function summarizeReply(body: string, contentType: string): string {
   } catch {
     return contentType.startsWith("text/plain") ? body.slice(0, 200) : `(${contentType || "unknown"} reply)`;
   }
+}
+
+/**
+ * `POST <target>` over a connection of its own: an explicit agent, never the
+ * global agent or global fetch(), which Node 24 sends through HTTP(S)_PROXY
+ * with NODE_USE_ENV_PROXY. Follows nothing; the whole reply is read.
+ */
+function directPost(
+  target: string,
+  headers: Record<string, string>,
+  body: Buffer,
+  signal: AbortSignal,
+): Promise<{ status: number; headers: IncomingMessage["headers"]; body: Buffer }> {
+  const url = new URL(target);
+  const secure = url.protocol === "https:";
+  if (!secure && url.protocol !== "http:") return Promise.reject(new Error(`unsupported gateway protocol ${url.protocol}`));
+  const agent = secure ? new HttpsAgent({ keepAlive: false }) : new HttpAgent({ keepAlive: false });
+  const send = secure ? httpsRequest : httpRequest;
+  return new Promise<{ status: number; headers: IncomingMessage["headers"]; body: Buffer }>((resolve, reject) => {
+    const req = send(url, { method: "POST", headers: { ...headers, "content-length": String(body.length) }, agent, signal }, (answer) => {
+      const chunks: Buffer[] = [];
+      answer.on("data", (chunk: Buffer) => chunks.push(chunk));
+      answer.on("end", () => resolve({ status: answer.statusCode ?? 0, headers: answer.headers, body: Buffer.concat(chunks) }));
+      answer.on("error", reject);
+    });
+    req.on("error", reject);
+    req.end(body);
+  }).finally(() => agent.destroy());
 }
