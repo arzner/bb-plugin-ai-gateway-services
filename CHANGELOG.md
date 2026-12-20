@@ -22,7 +22,12 @@ least-privilege virtual API key.
   WebAssembly, AAC and MP3 in TypeScript; no ffmpeg), split in pauses into WAV
   chunks of at most 110 s, transcribed with at most two requests in flight and
   joined in order, within bb's 70-second budget. `429`, `502`, `503`, `504` are
-  retried with backoff, honoring `Retry-After`.
+  retried with backoff, honoring `Retry-After`. A WAV file whose header
+  undercounts its samples (a writer that was killed) is read to its end and
+  sent as fresh WAV chunks instead of losing the tail (#8). On a gateway host
+  without FFmpeg, where OmniRoute answers compressed recordings with
+  `503 Codex transcription requires FFmpeg`, the plugin sends WAV it decoded
+  itself instead of retrying (#11).
 - **Credentials** from the secret settings `baseUrl` + `apiKey`, the bb server
   environment (`AI_GATEWAY_*`, `OMNIROUTE_*`), or an owner-only
   `~/.config/bb/omniroute-runtime.env` (checked with `lstat` and on the open
@@ -34,12 +39,7 @@ least-privilege virtual API key.
 - **Live check** (`npm run livecheck`, [docs/LIVECHECK.md](docs/LIVECHECK.md)):
   the plugin in a throwaway bb 0.52.0 against an OmniRoute mock, with bb's own
   CLI paths for all three tasks, 5-minute recordings in seven formats, gateway
-  errors, budgets and a key-leak scan. Runs in CI as a gate and keeps a
-  pull-request comment; a live mode checks a real gateway through a local
-  recording proxy.
+  errors (including a gateway without FFmpeg), budgets and a key-leak scan.
+  Runs in CI as a gate and keeps a pull-request comment; a live mode checks a
+  real gateway through a local recording proxy.
 - Releases are tagged `vX.Y.Z` on merge to `main` ([docs/RELEASE.md](docs/RELEASE.md)).
-
-Known issue: a gateway without FFmpeg answers compressed recordings (WebM,
-Ogg, MP4) of at most 105 s with `503 Codex transcription requires FFmpeg`;
-WAV and long recordings (sent as WAV chunks) work. Tracked in
-[#11](https://github.com/arzner/bb-plugin-ai-gateway-services/issues/11).

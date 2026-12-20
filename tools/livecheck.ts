@@ -339,6 +339,9 @@ async function transcribe(recording: Recording, path: string): Promise<VoiceRun>
   return { result, text: (JSON.parse(result.stdout) as { text: string }).text, error: null, requests };
 }
 
+/** OmniRoute's answer when its host has no FFmpeg (mock: the message; proxy: `error: <message>`). */
+const noFfmpeg = (request: GatewayRequest) => request.status === 503 && (request.reply ?? "").includes(NO_FFMPEG_MESSAGE);
+
 const voiceTrigger = (recording: Recording) => `bb voice transcribe ${recording.name} --type ${recording.mimeType}`;
 const voiceTime = "voice: bb voice transcribe wall time, CLI start-up and upload included";
 
@@ -353,14 +356,24 @@ async function checkShortVoice(recording: Recording, path: string): Promise<void
       assert(run.requests.length === 0, "the recording reached the gateway");
       return { ok: true, details: `refused before any request: "${run.error.replace(/^HTTP \d+: /u, "")}"`, ...timing };
     }
-    assert(run.error === null, `transcription failed: ${run.error}`);
+    assert(run.error === null, `transcription failed after ${run.requests.length} request(s) (${statuses(run.requests)}): ${run.error}`);
+    const fields = run.requests.find((request) => request.fields.join(",") !== "file,model,response_format")?.fields;
+    assert(fields === undefined, `form fields ${fields?.join(", ")}`);
+    if (mode === "live") {
+      // A gateway without FFmpeg refuses compressed audio once; the plugin then sends WAV (#11).
+      const refusals = run.requests.filter(noFfmpeg);
+      const answered = run.requests.filter((request) => request.status === 200);
+      const others = run.requests.filter((request) => request.status !== 200 && !refusals.includes(request));
+      assert(others.length === 0 && refusals.length <= 1 && answered.length > 0, `gateway statuses ${statuses(run.requests)}`);
+      const whole = answered.length === 1 && !/^chunk-\d{3}\.wav$/u.test(answered[0]!.upload?.name ?? "");
+      const route = whole
+        ? `sent whole as ${answered[0]!.upload?.name} (${answered[0]!.upload?.type})`
+        : `${refusals.length > 0 ? `one 503 "${NO_FFMPEG_MESSAGE}", then ` : ""}sent as WAV ${answered.map((request) => request.upload?.name).join(", ")}`;
+      return { ok: true, details: `${route}; ${run.text!.length} characters back`, ...timing };
+    }
     assert(run.requests.length === 1, `${run.requests.length} gateway requests (${statuses(run.requests)}), expected 1`);
     const request = run.requests[0]!;
     assert(request.status === 200, `gateway answered ${request.status}`);
-    assert(request.fields.join(",") === "file,model,response_format", `form fields ${request.fields.join(", ")}`);
-    if (mode === "live") {
-      return { ok: true, details: `sent whole as ${request.upload?.name} (${request.upload?.type}); ${run.text!.length} characters back`, ...timing };
-    }
     const parts = parseTranscript(run.text!);
     assert(parts !== null && parts.length === 1, `unexpected transcript: ${run.text}`);
     assert(Math.abs(parts[0]!.seconds - recording.seconds!) <= 0.01, `the gateway decoded ${parts[0]!.seconds} s, expected ${recording.seconds}`);
@@ -453,7 +466,7 @@ async function checkWithoutFfmpeg(recordings: Map<string, { recording: Recording
       await check("Resilience", `Gateway without FFmpeg (#11), ${recording.label}, ${recording.seconds!.toFixed(1)} s`, voiceTrigger(recording), async (timing) => {
         const run = await transcribe(recording, path);
         Object.assign(timing, { ms: run.result.ms, budgetMs: BUDGET_MS.voice, measured: voiceTime });
-        const refusals = run.requests.filter((request) => request.status === 503 && request.reply === NO_FFMPEG_MESSAGE);
+        const refusals = run.requests.filter(noFfmpeg);
         assert(run.error === null, `transcription failed after ${run.requests.length} request(s) (${statuses(run.requests)}): ${run.error}`);
         assert(refusals.length <= 1, `"${NO_FFMPEG_MESSAGE}" was retried: ${refusals.length} times`);
         const others = run.requests.filter((request) => request.status !== 200 && !refusals.includes(request));
