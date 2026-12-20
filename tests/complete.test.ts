@@ -22,7 +22,8 @@ import {
   type FakeGateway,
   type GatewayHandler,
 } from "./helpers/fake-gateway.js";
-import { eventually, useFakeTime, useRealTime } from "./helpers/fake-time.js";
+import { perfLimit } from "./helpers/perf.js";
+import { eventually, track, useFakeTime, useRealTime, watchTimers, whileRunning } from "./helpers/fake-time.js";
 
 const API_KEY = "sk-test-virtual-key-0123456789abcdef";
 let gateway: FakeGateway | undefined;
@@ -467,9 +468,21 @@ describe("TextCompleter: authentication failures", () => {
       res.writeHead(403, { "content-type": "application/json" });
       res.write('{"error":{"message":"forbi');
     });
-    const error = await failure(
-      new TextCompleter({ ...roomy, errorBodyTimeoutMs: 200 }).complete(target(gw.baseUrl, { textModels: ["a", "b", "c"] }), "x", call()),
+    // The body never ends: the call must settle at the body-read limit (2.5 s, moved by hand), not wait for more.
+    useFakeTime();
+    const timers = watchTimers();
+    const pending = track(
+      new TextCompleter({ ...roomy, errorBodyTimeoutMs: 2500 }).complete(target(gw.baseUrl, { textModels: ["a", "b", "c"] }), "x", call()),
     );
+    await whileRunning(pending, eventually(() => timers.count(2500) === 1, "the body read to start"));
+    await vi.advanceTimersByTimeAsync(2499);
+    expect(pending.outcome().done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await eventually(() => pending.outcome().done, "the call to settle at the body-read limit", 5000);
+    const outcome = await pending.settled;
+    expect(outcome.ok).toBe(false);
+    const error = (outcome as { error: GatewayCompletionError }).error;
+    expect(error).toBeInstanceOf(GatewayCompletionError);
     expect(error.attempts).toHaveLength(1);
     expect(error.attempts[0]).toMatchObject({ status: 403, ok: false });
     expect(gw.requests).toHaveLength(1);
@@ -586,6 +599,17 @@ describe("TextCompleter: time budget", () => {
     // Everything ended at the deadline, a full margin ahead of the budget.
     expect(Date.now() - started).toBe(2000);
     expect(Date.now() - started).toBeLessThan(fast.budgetMs);
+  });
+
+  it("ends before the budget on the real clock when every model hangs", async () => {
+    // The tests above move time by hand and so cannot see a timer that runs late; this one runs
+    // on the real clock. Its bound is a speed measure: tight on a quiet machine (BB_PERF_STRICT=1).
+    const { handler } = hangingRequests();
+    const gw = await start(handler);
+    const startedAt = Date.now();
+    await failure(new TextCompleter(fast).complete(target(gw.baseUrl), "x", call()));
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(1900);
+    expect(Date.now() - startedAt).toBeLessThan(perfLimit(fast.budgetMs, 30_000));
   });
 
   it("counts the budget from startedAt, not from the call", async () => {

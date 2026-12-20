@@ -17,13 +17,14 @@ import {
   type TranscriptionTarget,
 } from "../src/transcribe.js";
 import { hang, sendJson, startFakeGateway, type FakeGateway } from "./helpers/fake-gateway.js";
-import { eventually, useFakeTime, useRealTime } from "./helpers/fake-time.js";
+import { eventually, track, useFakeTime, useRealTime, watchTimers, whileRunning } from "./helpers/fake-time.js";
 import { perfLimit, PROMPT_MS } from "./helpers/perf.js";
 import {
   CODEX_FIELDS_MESSAGE,
   fakeAudio,
   fakeOmniRoute,
   fakeRecording,
+  holdRequests,
   inspectAudio,
   wavWithWords,
   type FakeOmniRoute,
@@ -85,7 +86,8 @@ function overlapGate(): { gate: Promise<void>; open: (omni: FakeOmniRoute, count
   });
   return {
     gate,
-    open: (omni, count) => void omni.until(() => omni.started >= count, `${count} requests in flight`).then(release),
+    // A gateway that never sees them still lets the test fail on its own assertions.
+    open: (omni, count) => void omni.until(() => omni.started >= count, `${count} requests in flight`).then(release, release),
   };
 }
 
@@ -174,7 +176,8 @@ describe("request shape", () => {
 describe("long recordings", () => {
   it("transcribes a 5-minute recording in ordered chunks well inside the 70 s budget", async () => {
     const overlap = overlapGate();
-    const { transcriber, target, gateway, omni } = await setup({ delayMs: 400, gate: overlap.gate });
+    // About 2.5 s per chunk at the gateway, as with the real upstream.
+    const { transcriber, target, gateway, omni } = await setup({ delayMs: 2500, gate: overlap.gate });
     overlap.open(omni, 2);
     const text = words(90);
     const result = await transcriber.transcribe(target, fakeRecording(300, text), { signal: signal() });
@@ -191,8 +194,10 @@ describe("long recordings", () => {
     }
     expect(omni.maxInFlight).toBe(2);
     expect(omni.statuses).toEqual([200, 200, 200]);
-    // Two rounds of 0.4 s at two slots. A speed measure: strict only on request, as load stretches it.
-    expect(result.durationMs).toBeLessThan(perfLimit(VOICE_TASK_BUDGET_MS / 5, Number.POSITIVE_INFINITY));
+    // Two rounds of 2.5 s at two slots (serial would take 7.5 s). A speed measure: tight only on a
+    // quiet machine, otherwise the real budget it has to stay inside.
+    expect(result.durationMs).toBeLessThan(perfLimit(7000, VOICE_TASK_BUDGET_MS));
+    expect(result.durationMs).toBeLessThan(perfLimit(VOICE_TASK_BUDGET_MS / 5, VOICE_TASK_BUDGET_MS));
   });
 
   it("keeps chunk order when later chunks answer first", async () => {
@@ -350,16 +355,33 @@ describe("concurrency", () => {
   });
 
   it("retries 503 busy with backoff when another client holds a slot", async () => {
-    const { transcriber, target, omni } = await setup({ delayMs: 30 });
+    const { transcriber, target, omni } = await setup({ delayMs: 30 }, { retryDelaysMs: [400, 400, 400, 400] });
+    const timers = watchTimers();
     const release = [omni.occupy(), omni.occupy()];
-    const pending = transcriber.transcribe(target, fakeRecording(30, "after busy"), { signal: signal() });
-    // Free the slots only once the gateway has turned the first attempt away.
-    await omni.until(() => omni.statuses.includes(503), "a 503 for the first attempt");
-    for (const free of release) free();
-    const result = await pending;
+    const dictation = track(transcriber.transcribe(target, fakeRecording(30, "after busy"), { signal: signal() }));
+    try {
+      // Free the slots only once the gateway has turned the first attempt away and the
+      // dictation waits out its back-off, so the retry is the back-off's doing.
+      await whileRunning(
+        dictation,
+        Promise.all([
+          omni.until(() => omni.statuses.includes(503), "a 503 for the first attempt"),
+          eventually(() => timers.count(400) === 1, "the 400 ms back-off"),
+        ]),
+      );
+    } finally {
+      for (const free of release) free();
+    }
+    const outcome = await dictation.settled;
+    if (!outcome.ok) throw outcome.error;
+    const result = outcome.value;
     expect(result.text).toBe("after busy");
+    // Every 503 was followed by exactly one 400 ms back-off (a loaded machine may turn the first
+    // retry away again before the slots are free), and the dictation ended on a 200.
+    const busy = omni.statuses.filter((status) => status === 503).length;
+    expect(busy).toBeGreaterThan(0);
+    expect(timers.count(400)).toBe(busy);
     expect(omni.statuses.at(-1)).toBe(200);
-    expect(omni.statuses.filter((status) => status === 503).length).toBeGreaterThan(0);
     expect(result.attempts.at(0)).toMatchObject({ ok: false, status: 503, message: "HTTP 503 (Codex transcription is busy)" });
   });
 
@@ -497,7 +519,10 @@ describe("abort and deadline", () => {
     const controller = new AbortController();
     const reason = new Error("Timed out after 70000ms");
     // Abort once both chunks are being transcribed at the gateway.
-    void omni.until(() => omni.started === 2, "two chunks in flight").then(() => controller.abort(reason));
+    void omni.until(() => omni.started === 2, "two chunks in flight").then(
+      () => controller.abort(reason),
+      (error: unknown) => controller.abort(error),
+    );
     const startedAt = Date.now();
     await expect(transcriber.transcribe(target, fakeRecording(300, words(9)), { signal: controller.signal })).rejects.toBe(reason);
     expect(Date.now() - startedAt).toBeLessThan(PROMPT_MS);
@@ -509,14 +534,18 @@ describe("abort and deadline", () => {
   it("rejects with the abort reason while waiting to retry", async () => {
     const { transcriber, target, omni } = await setup(
       { inject: [{ status: 503, body: { error: { message: "busy" } } }] },
-      { retryDelaysMs: [30_000] },
+      { retryDelaysMs: [30_001] },
     );
+    const timers = watchTimers();
     const controller = new AbortController();
-    // Abort while the dictation sits in its 30 s back-off after the first 503.
-    void omni.until(() => omni.statuses.length === 1, "the 503").then(() => controller.abort("cancelled"));
-    const startedAt = Date.now();
-    await expect(transcriber.transcribe(target, fakeRecording(10, "x"), { signal: controller.signal })).rejects.toBe("cancelled");
-    expect(Date.now() - startedAt).toBeLessThan(PROMPT_MS);
+    const dictation = track(transcriber.transcribe(target, fakeRecording(10, "x"), { signal: controller.signal }));
+    // Abort only once the dictation sits in its 30 s back-off after the 503.
+    await whileRunning(dictation, eventually(() => timers.count(30_001) === 1, "the retry back-off"));
+    expect(omni.statuses).toEqual([503]);
+    controller.abort("cancelled");
+    // The back-off is 30 s: only honouring the abort ends the call in time.
+    await eventually(() => dictation.outcome().done, "the dictation to end after the abort", 5000);
+    expect(dictation.outcome()).toMatchObject({ ok: false, error: "cancelled" });
   });
 
   it("does not start for an already-aborted call", async () => {
@@ -545,6 +574,22 @@ describe("abort and deadline", () => {
     expect((error as Error).message).toBe("AI Gateway voice transcription timed out after 1 s.");
     // The deadline is BB's budget less the safety margin.
     expect(Date.now() - startedAt).toBe(1250);
+  });
+
+  it("ends before the budget on the real clock when the gateway hangs", async () => {
+    // The test above moves time by hand and so cannot see a timer that runs late. The bound is
+    // a speed measure: tight on a quiet machine (BB_PERF_STRICT=1).
+    gateway = await startFakeGateway(hang);
+    const transcriber = new Transcriber({ audio: fakeAudio(), budgetMs: 1500, safetyMarginMs: 250, minRequestMs: 100 });
+    const startedAt = Date.now();
+    const error = await transcriber
+      .transcribe({ baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe" }, fakeRecording(10, "x"), {
+        signal: signal(),
+      })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(GatewayTranscriptionError);
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(1200);
+    expect(Date.now() - startedAt).toBeLessThan(perfLimit(1500, 30_000));
   });
 
   it("counts the budget from startedAt", async () => {
@@ -649,38 +694,46 @@ describe("review regressions", () => {
   });
 
   it("applies a lowered maxConcurrency to chunks already queued", async () => {
-    // The gateway holds both uploads until the limit has been lowered.
-    let lowered: () => void = () => {};
-    const gate = new Promise<void>((resolve) => {
-      lowered = resolve;
-    });
-    const { transcriber, target, omni } = await setup({ delayMs: 0, gate });
-    const pending = transcriber.transcribe(target, fakeRecording(500, words(10)), { signal: signal() });
+    // Every upload is held at the gateway until the test lets it go, one at a time.
+    const holds = holdRequests();
+    const { transcriber, target, omni } = await setup({ delayMs: 0, gate: holds.gate });
+    const dictation = track(transcriber.transcribe(target, fakeRecording(500, words(10)), { signal: signal() }));
     try {
       // Lower the limit while two uploads are in flight and three chunks wait.
-      await omni.until(() => omni.started === 2, "two chunks in flight");
+      await whileRunning(dictation, omni.until(() => omni.started === 2, "two chunks in flight"));
       expect(omni.startedInFlight).toEqual([1, 2]);
       transcriber.setMaxConcurrency(1);
+      // Upload 1 finishes: the slot comes back, and with a limit of 1 nobody is admitted
+      // while upload 2 is still in flight. (With the old limit chunk 3 would start at once.)
+      holds.release(1);
+      await whileRunning(dictation, eventually(() => transcriber.semaphore.inFlight < 2 || omni.started >= 3, "the first upload to finish"));
+      expect(transcriber.semaphore.inFlight).toBe(1);
+      expect(omni.started).toBe(2);
+      holds.release(2);
+      // Every later upload runs alone, each held until it has been seen alone.
+      for (const n of [3, 4, 5]) {
+        await whileRunning(dictation, omni.until(() => omni.started === n, `upload ${n} to start`));
+        expect(omni.inFlight).toBe(1);
+        expect(transcriber.semaphore.inFlight).toBe(1);
+        holds.release(n);
+      }
     } finally {
       // Never leave the dictation running when the fake gateway closes.
-      lowered();
-      await pending.catch(() => {});
+      holds.releaseAll();
+      await dictation.settled;
     }
-    expect((await pending).text).toBe(words(10));
+    const outcome = await dictation.settled;
+    if (!outcome.ok) throw outcome.error;
+    expect(outcome.value.text).toBe(words(10));
     // The two uploads in flight drained; every later one ran alone.
     expect(omni.startedInFlight).toEqual([1, 2, 1, 1, 1]);
   });
 
   it("stops the dictation on a 403 status line even when its body stalls", async () => {
-    // Chunk 1 answers 403 only once chunk 2 is being transcribed; its body stays
-    // open until the test lets it end, which it does after chunk 2 was cancelled.
+    // Chunk 1 answers 403 only once chunk 2 is being transcribed; its body then never ends.
     let secondStarted: () => void = () => {};
     const started = new Promise<void>((resolve) => {
       secondStarted = resolve;
-    });
-    let endBody: () => void = () => {};
-    const bodyMayEnd = new Promise<void>((resolve) => {
-      endBody = resolve;
     });
     const omni = fakeOmniRoute({ delayMs: 30_000, onStart: () => secondStarted() });
     gateway = await startFakeGateway(async (req, res) => {
@@ -688,27 +741,30 @@ describe("review regressions", () => {
         await started;
         res.writeHead(403, { "content-type": "application/json" });
         res.write('{"error":{"message":"forbidden');
-        await bodyMayEnd;
-        res.end('"}}');
         return;
       }
       return omni.handler(req, res);
     });
-    const transcriber = new Transcriber({ audio: fakeAudio(), errorBodyTimeoutMs: 30_000, retryDelaysMs: FAST_RETRIES });
-    const pending = transcriber
-      .transcribe({ baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe" }, fakeRecording(400, words(8)), {
+    // Time is moved by hand: the body-read limit is 2.5 s.
+    useFakeTime();
+    const timers = watchTimers();
+    const transcriber = new Transcriber({ audio: fakeAudio(), errorBodyTimeoutMs: 2500, retryDelaysMs: FAST_RETRIES });
+    const dictation = track(
+      transcriber.transcribe({ baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe" }, fakeRecording(400, words(8)), {
         signal: signal(),
-      })
-      .catch((caught: unknown) => caught);
-    let error: unknown;
-    try {
-      // The sibling is cancelled on the status line, while the body is still stalled.
-      await omni.until(() => omni.aborted === 1, "chunk 2 cancelled while the body of the 403 stalls");
-    } finally {
-      endBody();
-      error = await pending;
-    }
-    expect((error as Error).message).toMatch(
+      }),
+    );
+    // The sibling is cancelled on the status line, while the body is still stalled...
+    await whileRunning(dictation, omni.until(() => omni.aborted === 1, "chunk 2 cancelled while the body of the 403 stalls"));
+    await whileRunning(dictation, eventually(() => timers.count(2500) === 1, "the body read to start"));
+    // ...and the caller gets the 403 at the body-read limit, not later.
+    await vi.advanceTimersByTimeAsync(2499);
+    expect(dictation.outcome().done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await eventually(() => dictation.outcome().done, "the dictation to settle at the body-read limit", 5000);
+    const outcome = await dictation.settled;
+    expect(outcome.ok).toBe(false);
+    expect(((outcome as { error: Error }).error).message).toMatch(
       /^AI Gateway could not transcribe the recording: chunk 1\/4: HTTP 403 \(.*forbidden\); check the API key and its access to codex\/transcribe$/u,
     );
     // Chunk 2 was cancelled in flight; chunks 3 and 4 never left the queue.

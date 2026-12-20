@@ -104,8 +104,8 @@ describe("real recordings, end to end", () => {
     expect(parts.map((part) => part.slice(1, 14))).toEqual(uploads.map((upload) => upload.name).sort());
     for (const part of parts) expect(Number(/([\d.]+) s\]$/u.exec(part)![1])).toBeLessThanOrEqual(110);
     expect(omni.maxInFlight).toBeLessThanOrEqual(2);
-    // Decoding takes CPU seconds that stretch under load: a speed measure, strict only on request.
-    expect(result.durationMs).toBeLessThan(perfLimit(VOICE_TASK_BUDGET_MS / 3, Number.POSITIVE_INFINITY));
+    // Decoding takes CPU seconds that stretch under load: a speed measure, tight only on request.
+    expect(result.durationMs).toBeLessThan(perfLimit(VOICE_TASK_BUDGET_MS / 3, VOICE_TASK_BUDGET_MS));
   });
 
   it("falls back to real chunks when the gateway answers 413", async () => {

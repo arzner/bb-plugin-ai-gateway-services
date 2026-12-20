@@ -173,8 +173,12 @@ export interface FakeOmniRouteOptions {
   /** Replies returned (in order) before normal handling. */
   inject?: InjectedReply[];
   apiKey?: string;
-  /** Requests are answered only after this settles (and after their delay): holds them in flight on demand. */
-  gate?: Promise<unknown>;
+  /**
+   * Requests are answered only after this settles (and after their delay):
+   * holds them in flight on demand. A function gets the 1-based number of the
+   * request that started "transcribing" and returns what that one waits for.
+   */
+  gate?: Promise<unknown> | ((started: number) => Promise<unknown> | undefined);
   /** Called when a request starts "transcribing" (counted in flight). */
   onStart?: (request: RecordedRequest) => void;
   /**
@@ -305,13 +309,18 @@ export function fakeOmniRoute(options: FakeOmniRouteOptions = {}): FakeOmniRoute
       fake.maxInFlight = Math.max(fake.maxInFlight, fake.inFlight);
       fake.startedInFlight.push(fake.inFlight);
       fake.started += 1;
+      const startNumber = fake.started;
       onStart?.(request);
       changed();
       let closed = false;
       try {
         const wait = typeof delayMs === "function" ? delayMs(audio) : delayMs;
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => (gate === undefined ? resolve() : void gate.then(() => resolve(), () => resolve())), wait);
+          const timer = setTimeout(() => {
+            const held = typeof gate === "function" ? gate(startNumber) : gate;
+            if (held === undefined) resolve();
+            else void held.then(() => resolve(), () => resolve());
+          }, wait);
           // The client went away: stop "transcribing", as the upstream call would be cancelled.
           res.on("close", () => {
             if (res.writableEnded) return;
@@ -333,4 +342,36 @@ export function fakeOmniRoute(options: FakeOmniRouteOptions = {}): FakeOmniRoute
     },
   };
   return fake;
+}
+
+/**
+ * Holds on individual requests: request number `n` (1-based, in the order they
+ * start "transcribing") is answered only after `release(n)`. Requests nobody
+ * released can all be let go with `releaseAll()` (also for requests that start
+ * later), so a failing test never leaves one hanging.
+ */
+export function holdRequests() {
+  const holds = new Map<number, { promise: Promise<void>; release: () => void }>();
+  let all = false;
+  const holdOf = (n: number) => {
+    let hold = holds.get(n);
+    if (hold === undefined) {
+      let release: () => void = () => {};
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      hold = { promise, release };
+      holds.set(n, hold);
+      if (all) release();
+    }
+    return hold;
+  };
+  return {
+    gate: (n: number): Promise<void> => holdOf(n).promise,
+    release: (n: number): void => holdOf(n).release(),
+    releaseAll(): void {
+      all = true;
+      for (const hold of holds.values()) hold.release();
+    },
+  };
 }

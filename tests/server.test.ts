@@ -3,8 +3,9 @@ import os from "node:os";
 import path from "node:path";
 
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import type { FetchLike } from "../src/complete.js";
 import { resolveGatewayConfig } from "../src/config.js";
 import { createGatewayServicesPlugin, SETTINGS, type GatewayServicesDeps } from "../src/server.js";
 import {
@@ -13,7 +14,8 @@ import {
   startFakeGateway,
   type FakeGateway,
 } from "./helpers/fake-gateway.js";
-import { fakeAudio, fakeOmniRoute, fakeRecording, inspectAudio, wavWithWords } from "./helpers/fake-omniroute.js";
+import { fakeAudio, fakeOmniRoute, fakeRecording, holdRequests, inspectAudio, wavWithWords } from "./helpers/fake-omniroute.js";
+import { eventually, track, useFakeTime, useRealTime, watchTimers, whileRunning } from "./helpers/fake-time.js";
 import { PROMPT_MS } from "./helpers/perf.js";
 
 const SECRET = "sk-server-test-secret";
@@ -25,6 +27,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  useRealTime();
   await gateway?.close();
   gateway = undefined;
   await rm(home, { recursive: true, force: true });
@@ -279,16 +282,24 @@ describe("time budget at service entry", () => {
   });
 
   it("gives up at the deadline while the configuration is still being read", async () => {
+    // Time is moved by hand. The deadline is the 400 ms budget less the 250 ms safety margin.
     const { harness } = await load(
       { baseUrl: "https://gateway.example.com/v1", apiKey: SECRET },
       {},
-      { resolveConfig: slowResolveFactory(), textBudgetMs: 400 },
+      { resolveConfig: slowResolveFactory(), textBudgetMs: 400, now: () => Date.now() },
     );
     const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+    useFakeTime();
+    const timers = watchTimers();
     // The read takes 30 s: only the deadline can end this call.
-    await expect(service.complete!("x", { signal: new AbortController().signal })).rejects.toThrow(
-      /timed out while reading its configuration/u,
-    );
+    const call = track(service.complete!("x", { signal: new AbortController().signal }));
+    await eventually(() => timers.count(150) === 1, "the call to wait for its configuration (150 ms left)");
+    await vi.advanceTimersByTimeAsync(149);
+    expect(call.outcome().done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const outcome = await call.settled;
+    expect(outcome).toMatchObject({ ok: false });
+    expect(String((outcome as { error: Error }).error.message)).toMatch(/timed out while reading its configuration/u);
     await harness.lifecycle.dispose();
   });
 });
@@ -518,24 +529,49 @@ describe("voice review regressions", () => {
   });
 
   it("follows a maxConcurrency change for chunks already queued", async () => {
-    // The gateway holds both uploads until the setting has changed.
-    let changed: () => void = () => {};
-    const gate = new Promise<void>((resolve) => {
-      changed = resolve;
-    });
-    const omni = fakeOmniRoute({ apiKey: SECRET, delayMs: 0, gate });
+    // Every upload is held at the gateway until the test lets it go, one at a time.
+    const holds = holdRequests();
+    const omni = fakeOmniRoute({ apiKey: SECRET, delayMs: 0, gate: holds.gate });
     gateway = await startFakeGateway(omni.handler);
-    const { harness } = await load({ baseUrl: gateway.baseUrl, apiKey: SECRET }, {}, { audio: fakeAudio() });
+    // Count the requests the plugin sends and the replies it has fully received.
+    let sent = 0;
+    let received = 0;
+    const fetchImpl: FetchLike = async (input, init) => {
+      sent += 1;
+      const response = await fetch(input, init);
+      await response.clone().text();
+      received += 1;
+      return response;
+    };
+    const { harness } = await load({ baseUrl: gateway.baseUrl, apiKey: SECRET }, {}, { audio: fakeAudio(), fetchImpl });
     const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
-    const pending = service.transcribe!(fakeRecording(500, "a b c d e"), { signal: new AbortController().signal, hint: null });
+    const dictation = track(
+      service.transcribe!(fakeRecording(500, "a b c d e"), { signal: new AbortController().signal, hint: null }),
+    );
     try {
-      await omni.until(() => omni.started === 2, "two chunks in flight");
+      await whileRunning(dictation, omni.until(() => omni.started === 2, "two chunks in flight"));
       await harness.behavior.setSettings({ maxConcurrency: "1" });
+      // Upload 1 finishes while upload 2 is held: with a limit of 1 the plugin must not send chunk 3.
+      holds.release(1);
+      await whileRunning(dictation, eventually(() => received === 1, "the first reply"));
+      for (let turn = 0; turn < 3; turn += 1) await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(sent).toBe(2);
+      expect(omni.started).toBe(2);
+      holds.release(2);
+      // Every later upload runs alone, each held until it has been seen alone.
+      for (const n of [3, 4, 5]) {
+        await whileRunning(dictation, omni.until(() => omni.started === n, `upload ${n} to start`));
+        expect(omni.inFlight).toBe(1);
+        expect(sent).toBe(n);
+        holds.release(n);
+      }
     } finally {
-      changed();
-      await pending.catch(() => {});
+      holds.releaseAll();
+      await dictation.settled;
     }
-    expect(await pending).toBe("a b c d e");
+    const outcome = await dictation.settled;
+    if (!outcome.ok) throw outcome.error;
+    expect(outcome.value).toBe("a b c d e");
     expect(omni.startedInFlight).toEqual([1, 2, 1, 1, 1]);
     await harness.lifecycle.dispose();
   });
