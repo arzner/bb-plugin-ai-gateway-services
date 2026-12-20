@@ -47,21 +47,35 @@ for (const line of map.mappings.split(";")) {
 }
 
 /**
- * The npm package a source path belongs to: the segment after the last path
- * segment that is exactly `node_modules` (a nested dependency is its own
- * package), with its scope for `@scope/name`. Null outside node_modules.
+ * The npm package a source path belongs to. Segments are read left to right:
+ * a segment that is exactly `node_modules` is followed by a package name (one
+ * segment, two for `@scope/name`), consumed whole, so a package named
+ * `node_modules` (`@demo/node_modules`) is not taken for a nested
+ * `node_modules` directory; the last package found wins (a nested dependency
+ * is its own package). Null outside node_modules.
  */
 function packageOf(path) {
   const segments = path.split(/[\\/]/u);
-  for (let i = segments.length - 2; i >= 0; i -= 1) {
-    if (segments[i] !== "node_modules") continue;
+  let found = null;
+  let i = 0;
+  while (i < segments.length) {
+    if (segments[i] !== "node_modules") {
+      i += 1;
+      continue;
+    }
     const first = segments[i + 1];
-    if (!first) return null;
-    if (!first.startsWith("@")) return first;
-    const second = segments[i + 2];
-    return second ? `${first}/${second}` : null;
+    if (!first) return found;
+    if (first.startsWith("@")) {
+      const second = segments[i + 2];
+      if (!second) return found;
+      found = `${first}/${second}`;
+      i += 3;
+    } else {
+      found = first;
+      i += 2;
+    }
   }
-  return null;
+  return found;
 }
 
 const packages = new Map();

@@ -39,6 +39,8 @@ describe("bundle inventory", () => {
     ["a nested scoped package", "node_modules/zod/node_modules/@x/y/index.js", "@x/y"],
     ["a directory whose name ends in node_modules", "node_modules/foo-node_modules/zod/file.js", "foo-node_modules"],
     ["a scope named @node_modules", "node_modules/@node_modules/zod/index.js", "@node_modules/zod"],
+    ["a scoped package named node_modules", "../node_modules/@demo/node_modules/zod/index.js", "@demo/node_modules"],
+    ["a dependency nested in a package named node_modules", "node_modules/node_modules/node_modules/zod/a.js", "zod"],
     ["node_modules inside another name deeper down", "node_modules/not-listed/lib/my_node_modules/zod/file.js", "not-listed"],
   ])("attributes %s to the right package", (_name, source, expected) => {
     expect(inventory([source])).toEqual([expected]);
