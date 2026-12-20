@@ -167,6 +167,26 @@ export async function stopChildren(): Promise<void> {
   }
 }
 
+/** The live check's private cache directory (bb-app downloads, npm's HOME and cache). */
+function cacheDir(): string {
+  return join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), CACHE_NAME);
+}
+
+/** Environment for npm: allow-listed, with its own HOME and npm cache in the private cache (no real ~/.npmrc). */
+export function npmEnv(): Record<string, string> {
+  const cache = cacheDir();
+  const npmHome = join(cache, "npm-home");
+  mkdirSync(npmHome, { recursive: true, mode: 0o700 });
+  return {
+    ...allowListed(process.env),
+    HOME: npmHome,
+    npm_config_cache: join(cache, "npm-cache"),
+    npm_config_update_notifier: "false",
+    npm_config_fund: "false",
+    npm_config_audit: "false",
+  };
+}
+
 /**
  * The unpacked `bb-app` package of `version`: --bb-app, the global install
  * when it matches, or a private cache. npm runs with the allow-listed
@@ -175,17 +195,8 @@ export async function stopChildren(): Promise<void> {
  */
 export async function findBbApp(version: string, explicit: string | undefined, log: (line: string) => void): Promise<string> {
   if (explicit !== undefined) return resolve(explicit);
-  const cache = join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), CACHE_NAME);
-  const npmHome = join(cache, "npm-home");
-  mkdirSync(npmHome, { recursive: true, mode: 0o700 });
-  const env = {
-    ...allowListed(process.env),
-    HOME: npmHome,
-    npm_config_cache: join(cache, "npm-cache"),
-    npm_config_update_notifier: "false",
-    npm_config_fund: "false",
-    npm_config_audit: "false",
-  };
+  const cache = cacheDir();
+  const env = npmEnv();
   const root = await run("npm", ["root", "-g"], env, 60_000);
   if (root.code === 0) {
     const global = join(root.stdout.trim(), "bb-app");

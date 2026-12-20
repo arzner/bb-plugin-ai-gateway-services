@@ -33,7 +33,8 @@ import { checkChunks, longRecordings, parseTranscript, shortRecordings, writeRec
 import { BUDGET_MS, BUDGET_SHARE, overBudget, Redactor, renderReport, writeReport, type Area, type Check } from "./livecheck/report.js";
 import { collectOutputs, scanFiles, type Exemption } from "./livecheck/leaks.js";
 import { keepOrStop, KEPT_MARKER, keptProjectName, stillServing } from "./livecheck/kept-bb.js";
-import { checkPort, DEFAULT_PORT, stopChildren, ThrowawayBb, which, type CliResult } from "./livecheck/throwaway-bb.js";
+import { prepareGitInstallCopy } from "./livecheck/git-install.js";
+import { checkPort, DEFAULT_PORT, npmEnv, stopChildren, ThrowawayBb, which, type CliResult } from "./livecheck/throwaway-bb.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ID = "ai-gateway-services";
@@ -201,15 +202,18 @@ async function waitForServiceStatus(ready: boolean, reason?: RegExp, timeoutMs =
 }
 
 async function installPlugin(): Promise<void> {
-  await check("Setup", "Plugin installed from this checkout", "bb plugin install <checkout>", async () => {
-    const result = await cli(["plugin", "install", ROOT, "--yes"], 300_000);
+  await check("Setup", "Plugin installed from a git-install copy of HEAD", "git archive HEAD, npm install --omit=dev --omit=optional --ignore-scripts, bb plugin install <copy>", async () => {
+    // Prepared like `bb plugin install git:...` does, so a dependency missing from a git install fails here (issue #17).
+    const copy = await prepareGitInstallCopy({ root: ROOT, dest: join(work!, "plugin"), env: npmEnv() });
+    if (copy.uncommitted) notes.push("the checkout has uncommitted changes; the live check installed HEAD without them");
+    const result = await cli(["plugin", "install", copy.dir, "--yes"], 300_000);
     assert(result.code === 0, `install failed: ${errorText(result)}`);
     const listed = await cliJson<{ plugins?: Array<{ id: string; version: string; status: string }> } | Array<{ id: string; version: string; status: string }>>(["plugin", "list"]);
     const plugins = Array.isArray(listed) ? listed : (listed.plugins ?? []);
     const entry = plugins.find((plugin) => plugin.id === PLUGIN_ID);
     assert(entry !== undefined, "the plugin is not listed");
     assert(entry.version === pkg.version, `version ${entry.version}, expected ${pkg.version}`);
-    return { ok: true, details: `${PLUGIN_ID}@${entry.version}, status ${entry.status}` };
+    return { ok: true, details: `${PLUGIN_ID}@${entry.version} from ${copy.commit.slice(0, 12)}, status ${entry.status}` };
   });
   await check("Setup", "ai-gateway selected for voice, thread titles and commit messages", "bb settings ai-services set <task> ai-gateway", async () => {
     let view: AiServicesView | null = null;

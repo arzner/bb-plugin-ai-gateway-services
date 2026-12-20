@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-ai-gateway-services",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Route BB's voice input, thread titles and commit messages through an AI gateway with least-privilege virtual API keys.",
   "type": "module",
   "license": "MIT",
@@ -56,7 +56,12 @@
     "@get-bb/plugin-sdk": "0.6.255",
     "@ts-audio/aac": "0.3.0",
     "@ts-audio/core": "0.3.0",
+    "@ts-audio/flac": "0.3.0",
     "@ts-audio/mp3": "0.3.0",
+    "@ts-audio/ogg": "0.3.0",
+    "@ts-audio/opus": "0.3.0",
+    "@ts-audio/vorbis": "0.3.0",
+    "@ts-audio/wav": "0.3.0",
     "opus-decoder": "0.7.12",
     "toml": "^5.0.1",
     "zod": "^4.6.7"

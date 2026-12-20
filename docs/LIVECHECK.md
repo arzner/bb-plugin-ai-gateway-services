@@ -1,7 +1,8 @@
 # Live check
 
 `npm run livecheck` checks the plugin inside a running bb: it installs the
-plugin from this checkout into a throwaway bb, selects the `ai-gateway`
+plugin into a throwaway bb the way `bb plugin install git:...` prepares it
+(see [Install like a git install](#install-like-a-git-install)), selects the `ai-gateway`
 service for all three tasks and makes bb run voice input, thread titles and
 commit messages through it. Unit tests (`npm test`) prove the plugin's parts;
 the live check proves the plugin works in bb, through bb's own code paths and
@@ -82,17 +83,42 @@ The live check never touches the bb you work in.
   it with a fake bb-app and a fake npm: no process is left in any of these
   cases.
 
+## Install like a git install
+
+A git install (`bb plugin install git:...`, bb 0.52.0) clones the
+repository, deletes `.npmrc`, `.yarnrc` and `.yarnrc.yml`, runs
+`npm install --ignore-scripts --omit=dev --omit=optional --no-audit --no-fund`
+and builds the bundle from what that installed. A checkout with a full
+`node_modules` hides a package that only arrives as an optional dependency
+(issue #17), so the live check never installs the checkout itself.
+`tools/livecheck/git-install.ts` prepares the copy instead:
+
+1. `git archive HEAD`, unpacked into `<run>/plugin`: the committed tree only,
+   no `node_modules`, no `dist`, no uncommitted change.
+2. `.npmrc`, `.yarnrc` and `.yarnrc.yml` removed.
+3. `npm install --prefix <run>/plugin` with bb's flags, with the same
+   allow-listed environment and private npm HOME and cache as the bb-app
+   download.
+
+The throwaway bb then installs that directory (`bb plugin install <copy>`),
+so its bundle build fails exactly where a git install would. Commit your
+changes before a run: uncommitted changes are not in the copy, and the
+report lists that under "Notes". With `--keep`, the copy stays in the run
+directory next to the kept bb. `tests/livecheck/git-install.test.ts` proves
+the preparation, including that the real npm leaves out an optional-only
+package.
+
 ## What it checks
 
 | Area | Checks |
 | --- | --- |
-| Setup | `bb plugin install <checkout>`; `bb settings ai-services set voice\|thread-title\|commit-message ai-gateway --plugin ai-gateway-services`; a demo git project with a `project-checkout` environment. |
+| Setup | `bb plugin install <copy>` of a git-install copy of `HEAD`; `bb settings ai-services set voice\|thread-title\|commit-message ai-gateway --plugin ai-gateway-services`; a demo git project with a `project-checkout` environment. |
 | Credentials | Mock: `~/.config/bb/omniroute-runtime.env` with mode `0600` is used (`status` and a transcription with its key); mode `0644` and a symlink to a `0600` file are refused, and both `status` and the error of `bb voice transcribe` say why; then the secret settings `baseUrl` + `apiKey` (`bb plugin config ... set`), stored as `{ set: true }`. Live: the two server variables. |
 | CLI | `bb ai-gateway-services status [--json]` and `test --task all --json`. |
 | Voice | `bb voice transcribe <file> --type <mime>`: every short fixture of `tests/fixtures` (WebM/Opus, WebM/PCM, MP4/Opus, Ogg/Opus, fragmented MP4/AAC, M4A/AAC, ADTS AAC, MP3, WAV) is sent whole; Ogg/Vorbis is refused before any request with a clear message. 5-minute recordings in WebM/Opus, Ogg/Opus, fragmented MP4/AAC, M4A/AAC, WAV, MP3 and ADTS AAC, built in memory from the fixtures' packets on a known schedule of pauses: every chunk is a WAV of at most 110 s, the chunks cover the whole recording, every cut is in a pause, and the transcript is in order although the mock answers the first chunk last. Live: four short formats, and one 5-minute WebM/Opus recording with `--long-voice`. |
 | Text | `bb settings ai-services test thread-title\|commit-message` (bb's sample prompts and bb's own duration); the title bb gives a new thread (`bb thread spawn` without `--title`); the message of a real commit (`bb environment commit`), checked in `git log`. Mock: also with the first text model hanging, so the second one answers. The gateway must see `stream: false`, `store: false` and `reasoning.effort: "none"`. |
 | Resilience | Mock: a `413` on a whole recording (split and retried as WAV), `429` with `Retry-After: 1` (retried after a second), `503 busy` while another client holds a slot during a 5-minute recording (retried), a gateway without FFmpeg (`503 Codex transcription requires FFmpeg` for WebM, Ogg and MP4; the plugin must send WAV instead and not retry that answer; issue #11), and never more than 2 transcription requests open at once. |
-| Keys | After bb has stopped (so its shutdown output counts) and before anything is deleted: no key, as is, JSON-escaped, URL-encoded (also strict RFC 3986) or form-encoded (`+` for a space, `%7E`), in upper- or lower-case hex, in any file of the run (data directory, temporary HOME, bb's logs, the demo repository, the recordings), any CLI output (status, settings, `bb plugin config`, `bb plugin logs`, ...), the gateway's request log, or the report. A directory or file that cannot be read, or a collection command that fails, fails the check: it never calls unread data clean. The one exception, in mock mode only, is exactly bb's store file for the secret setting, `<data>/plugins/ai-gateway-services/secrets/apiKey`: a regular file (not a symlink) with mode exactly `0600` that may hold the settings key and nothing else. Live mode exempts nothing and refuses a key shorter than 8 characters, which the scan could not find reliably. |
+| Keys | After bb has stopped (so its shutdown output counts) and before anything is deleted: no key, as is, JSON-escaped, URL-encoded (also strict RFC 3986) or form-encoded (`+` for a space, `%7E`), in upper- or lower-case hex, in any file of the run (data directory, temporary HOME, bb's logs, the plugin copy, the demo repository, the recordings), any CLI output (status, settings, `bb plugin config`, `bb plugin logs`, ...), the gateway's request log, or the report. A directory or file that cannot be read, or a collection command that fails, fails the check: it never calls unread data clean. The one exception, in mock mode only, is exactly bb's store file for the secret setting, `<data>/plugins/ai-gateway-services/secrets/apiKey`: a regular file (not a symlink) with mode exactly `0600` that may hold the settings key and nothing else. Live mode exempts nothing and refuses a key shorter than 8 characters, which the scan could not find reliably. |
 
 The new thread for the title check uses the `pi` provider with an explicit
 model: bb names the thread while it prepares it. The check refuses to run when

@@ -135,7 +135,7 @@ export function renderReport(input: ReportInput): { markdown: string; json: Reco
       (input.problems.length > 0 ? `, ${input.problems.length} could not be checked` : "") +
       ` in ${formatMs(Date.now() - input.startedAt)}.`,
     "",
-    `Plugin ${input.pluginVersion} installed from this checkout into a throwaway bb ${input.bbVersion} ` +
+    `Plugin ${input.pluginVersion} installed into a throwaway bb ${input.bbVersion} the way a git install prepares it (\`git archive HEAD\`, \`npm install --omit=dev --omit=optional --ignore-scripts\`) ` +
       "(its own ports, data directory and HOME, no BB_* variables), with `ai-gateway` selected for voice, thread titles and commit messages " +
       "(`bb settings ai-services set`). " +
       (input.mode === "mock"
