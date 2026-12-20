@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { FetchLike } from "../src/complete.js";
+import { interimRecordingAudio } from "../src/recording.js";
 import {
+  classifyPromptRejection,
   defaultFileName,
   GatewayTranscriptionError,
   isCodexTranscribeModel,
@@ -12,6 +14,7 @@ import {
   VOICE_TASK_BUDGET_MS,
   type RecordingAudio,
   type TranscriberOptions,
+  uploadIdentity,
   type TranscriptionTarget,
 } from "../src/transcribe.js";
 import { hang, sendJson, startFakeGateway, type FakeGateway } from "./helpers/fake-gateway.js";
@@ -21,6 +24,7 @@ import {
   fakeOmniRoute,
   fakeRecording,
   inspectAudio,
+  wavWithWords,
   type FakeOmniRouteOptions,
 } from "./helpers/fake-omniroute.js";
 
@@ -37,18 +41,24 @@ afterEach(async () => {
 async function setup(
   omniOptions: FakeOmniRouteOptions = {},
   transcriberOptions: Partial<TranscriberOptions> = {},
-  target: Partial<TranscriptionTarget> = {},
+  target: Partial<TranscriptionTarget> & { maxConcurrency?: number } = {},
 ) {
   const omni = fakeOmniRoute({ apiKey: SECRET, ...omniOptions });
   gateway = await startFakeGateway(omni.handler);
   const audio = (transcriberOptions.audio ?? fakeAudio()) as ReturnType<typeof fakeAudio>;
-  const transcriber = new Transcriber({ retryDelaysMs: FAST_RETRIES, random: () => 0, ...transcriberOptions, audio });
+  const { maxConcurrency, ...targetFields } = target;
+  const transcriber = new Transcriber({
+    retryDelaysMs: FAST_RETRIES,
+    random: () => 0,
+    ...(maxConcurrency !== undefined ? { maxConcurrency } : {}),
+    ...transcriberOptions,
+    audio,
+  });
   const fullTarget: TranscriptionTarget = {
     baseUrl: gateway.baseUrl,
     apiKey: SECRET,
     voiceModel: "codex/transcribe",
-    maxConcurrency: 2,
-    ...target,
+    ...targetFields,
   };
   return { omni, gateway, audio, transcriber, target: fullTarget };
 }
@@ -135,7 +145,7 @@ describe("request shape", () => {
     const { transcriber, target, gateway } = await setup();
     const blob = new Blob([await fakeRecording(5, "blob").arrayBuffer()], { type: "audio/mp4" });
     expect((await transcriber.transcribe(target, blob, { signal: signal() })).text).toBe("blob");
-    expect((gateway.requests[0]!.form!.get("file") as File).name).toBe("recording.mp4");
+    expect((gateway.requests[0]!.form!.get("file") as File).name).toBe("recording.m4a");
     expect(defaultFileName("audio/ogg;codecs=opus")).toBe("recording.ogg");
     expect(defaultFileName(null)).toBe("recording.webm");
   });
@@ -191,7 +201,7 @@ describe("long recordings", () => {
     const recording = fakeRecording(100, "x");
     const gatewayAudio = fakeRecording(130, "x");
     const audio: RecordingAudio = {
-      plan: () => ({ path: "unsupported", durationSeconds: 100, canSplit: false, reason: "unsupported-codec", message: "the audio codec is not supported" }),
+      plan: () => ({ path: "unsupported", durationSeconds: 100, canSplit: false, container: null, reason: "unsupported-codec", message: "the audio codec is not supported" }),
       split: () => Promise.reject(new Error("unreachable")),
     };
     const lying = new Transcriber({ audio, retryDelaysMs: FAST_RETRIES });
@@ -248,7 +258,7 @@ describe("long recordings", () => {
 
   it("reports a split failure with the decoder's message", async () => {
     const audio: RecordingAudio = {
-      plan: () => ({ path: "chunked", durationSeconds: 300, canSplit: true, reason: "long" }),
+      plan: () => ({ path: "chunked", durationSeconds: 300, canSplit: true, container: null, reason: "long" }),
       split: () => Promise.reject(new Error("The recording is damaged.")),
     };
     const { transcriber, target } = await setup({}, { audio });
@@ -275,7 +285,7 @@ describe("long recordings", () => {
     const failing = new Transcriber({ audio: fakeAudio(), fetchImpl, retryDelaysMs: FAST_RETRIES });
     const startedAt = Date.now();
     const error = await failing
-      .transcribe({ ...target, maxConcurrency: 2 }, fakeRecording(300, words(9)), { signal: signal() })
+      .transcribe(target, fakeRecording(300, words(9)), { signal: signal() })
       .catch((caught: unknown) => caught);
     expect((error as Error).message).toBe("AI Gateway could not transcribe the recording: chunk 2/3: HTTP 500 (internal)");
     expect(Date.now() - startedAt).toBeLessThan(1500);
@@ -342,7 +352,7 @@ describe("concurrency", () => {
     };
     const transcriber = new Transcriber({ audio: fakeAudio(), fetchImpl, retryDelaysMs: FAST_RETRIES });
     const result = await transcriber.transcribe(
-      { baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe", maxConcurrency: 2 },
+      { baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe" },
       fakeRecording(10, "recovered"),
       { signal: signal() },
     );
@@ -385,7 +395,7 @@ describe("terminal failures and secrets", () => {
     const transcriber = new Transcriber({ audio: fakeAudio(), retryDelaysMs: FAST_RETRIES });
     const error = await transcriber
       .transcribe(
-        { baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe", maxConcurrency: 2 },
+        { baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe" },
         fakeRecording(10, "x"),
         { signal: signal() },
       )
@@ -401,7 +411,7 @@ describe("terminal failures and secrets", () => {
     gateway = await startFakeGateway((_req, res) => sendJson(res, 200, { text: `the key is ${SECRET}` }));
     const transcriber = new Transcriber({ audio: fakeAudio() });
     const result = await transcriber.transcribe(
-      { baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe", maxConcurrency: 2 },
+      { baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe" },
       fakeRecording(10, "x"),
       { signal: signal() },
     );
@@ -418,7 +428,7 @@ describe("terminal failures and secrets", () => {
       const transcriber = new Transcriber({ audio: fakeAudio() });
       await expect(
         transcriber.transcribe(
-          { baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe", maxConcurrency: 2 },
+          { baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe" },
           fakeRecording(10, "x"),
           { signal: signal() },
         ),
@@ -434,7 +444,7 @@ describe("terminal failures and secrets", () => {
     const transcriber = new Transcriber({ audio: fakeAudio() });
     await expect(
       transcriber.transcribe(
-        { baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe", maxConcurrency: 2 },
+        { baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe" },
         fakeRecording(10, "x"),
         { signal: signal() },
       ),
@@ -484,7 +494,7 @@ describe("abort and deadline", () => {
     const startedAt = Date.now();
     const error = await transcriber
       .transcribe(
-        { baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe", maxConcurrency: 2 },
+        { baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe" },
         fakeRecording(10, "x"),
         { signal: signal() },
       )
@@ -535,30 +545,268 @@ describe("helpers", () => {
     expect(() => parseTranscript("<html>", "application/json")).toThrow("invalid JSON reply");
   });
 
-  it("the semaphore is FIFO, follows the limit per acquire and drops aborted waiters", async () => {
-    const semaphore = new Semaphore();
+  it("the semaphore is FIFO, drops aborted waiters and has one live limit", async () => {
+    const semaphore = new Semaphore(2);
     const order: string[] = [];
-    const a = await semaphore.acquire(2, signal());
-    const b = await semaphore.acquire(2, signal());
+    const a = await semaphore.acquire(signal());
+    const b = await semaphore.acquire(signal());
     const controller = new AbortController();
-    const aborted = semaphore.acquire(2, controller.signal).catch((reason: unknown) => order.push(`aborted:${String(reason)}`));
-    const c = semaphore.acquire(2, signal()).then((release) => {
+    const aborted = semaphore.acquire(controller.signal).catch((reason: unknown) => order.push(`aborted:${String(reason)}`));
+    const c = semaphore.acquire(signal()).then((release) => {
       order.push("c");
+      return release;
+    });
+    const d = semaphore.acquire(signal()).then((release) => {
+      order.push("d");
       return release;
     });
     controller.abort("stop");
     await aborted;
+    // Lowered while c and d wait: releasing one of two in flight admits nobody.
+    semaphore.setLimit(1);
     a();
     a();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(order).toEqual(["aborted:stop"]);
+    b();
     const releaseC = await c;
     expect(order).toEqual(["aborted:stop", "c"]);
-    expect(semaphore.inFlight).toBe(2);
-    b();
+    expect(semaphore.inFlight).toBe(1);
     releaseC();
+    (await d)();
+    expect(order).toEqual(["aborted:stop", "c", "d"]);
     expect(semaphore.inFlight).toBe(0);
   });
 
   it("the fake gateway reads durations back", () => {
     expect(inspectAudio(new Uint8Array(Buffer.from("FAKEAUDIO 12\nhello")))).toEqual({ seconds: 12, words: "hello" });
+  });
+});
+
+describe("review regressions", () => {
+  const prefix = SECRET.slice(0, 6);
+
+  it("redacts the key from a 200 reply with an error envelope before shortening it", async () => {
+    gateway = await startFakeGateway((_req, res) =>
+      sendJson(res, 200, { error: { message: `${"q".repeat(190)} key ${SECRET} rejected` } }),
+    );
+    const transcriber = new Transcriber({ audio: fakeAudio() });
+    const error = await transcriber
+      .transcribe({ baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe" }, fakeRecording(10, "x"), {
+        signal: signal(),
+      })
+      .catch((caught: unknown) => caught);
+    expect((error as Error).message).toMatch(/^AI Gateway could not transcribe the recording: error in reply \(q+ key \*\*\* r…\)$/u);
+    expect(JSON.stringify((error as GatewayTranscriptionError).attempts)).not.toContain(prefix);
+  });
+
+  it("applies a lowered maxConcurrency to chunks already queued", async () => {
+    const { transcriber, target, omni } = await setup({ delayMs: 200 });
+    const pending = transcriber.transcribe(target, fakeRecording(500, words(10)), { signal: signal() });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(omni.startedInFlight).toEqual([1, 2]);
+    transcriber.setMaxConcurrency(1);
+    expect((await pending).text).toBe(words(10));
+    // The two uploads in flight drained; every later one ran alone.
+    expect(omni.startedInFlight).toEqual([1, 2, 1, 1, 1]);
+  });
+
+  it("stops the dictation on a 403 status line even when its body stalls", async () => {
+    const omni = fakeOmniRoute({ delayMs: 300 });
+    let first = true;
+    gateway = await startFakeGateway((req, res) => {
+      if (first) {
+        first = false;
+        // Once chunk 2 is surely in flight; the body never ends.
+        setTimeout(() => {
+          res.writeHead(403, { "content-type": "application/json" });
+          res.write('{"error":{"message":"forbidden');
+        }, 200);
+        return;
+      }
+      return omni.handler(req, res);
+    });
+    const transcriber = new Transcriber({ audio: fakeAudio(), errorBodyTimeoutMs: 400, retryDelaysMs: FAST_RETRIES });
+    const startedAt = Date.now();
+    const error = await transcriber
+      .transcribe({ baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe" }, fakeRecording(400, words(8)), {
+        signal: signal(),
+      })
+      .catch((caught: unknown) => caught);
+    expect((error as Error).message).toMatch(
+      /^AI Gateway could not transcribe the recording: chunk 1\/4: HTTP 403 \(.*forbidden\); check the API key and its access to codex\/transcribe$/u,
+    );
+    expect(Date.now() - startedAt).toBeLessThan(1500);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    // Chunk 2 was cancelled in flight; chunks 3 and 4 never left the queue.
+    expect(gateway.requests.map((request) => (request.form!.get("file") as File).name)).toEqual(["chunk-001.wav", "chunk-002.wav"]);
+    expect(omni.aborted).toBe(1);
+    expect(omni.statuses).toEqual([]);
+    expect(transcriber.semaphore.inFlight).toBe(0);
+  });
+
+  it("reports a 401 whose body runs into the deadline as a 401, with the attempt", async () => {
+    gateway = await startFakeGateway((_req, res) => {
+      setTimeout(() => {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.write('{"error":');
+      }, 700);
+    });
+    const transcriber = new Transcriber({
+      audio: fakeAudio(),
+      budgetMs: 1500,
+      safetyMarginMs: 250,
+      minRequestMs: 100,
+      errorBodyTimeoutMs: 5000,
+    });
+    const error = await transcriber
+      .transcribe({ baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe" }, fakeRecording(10, "x"), {
+        signal: signal(),
+      })
+      .catch((caught: unknown) => caught);
+    expect((error as Error).message).toMatch(/^AI Gateway could not transcribe the recording: HTTP 401/u);
+    expect((error as GatewayTranscriptionError).attempts).toMatchObject([{ part: "recording", ok: false, status: 401 }]);
+  });
+
+  it("cancels queued chunks before a terminal failure frees its slot", async () => {
+    const { transcriber, target, gateway } = await setup(
+      { inject: [{ status: 500, body: { error: { message: "internal" } } }] },
+      {},
+      { maxConcurrency: 1 },
+    );
+    await expect(transcriber.transcribe(target, fakeRecording(400, words(8)), { signal: signal() })).rejects.toThrow(
+      "AI Gateway could not transcribe the recording: chunk 1/4: HTTP 500 (internal)",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(gateway.requests).toHaveLength(1);
+  });
+
+  it("rechecks the time left after waiting for a slot", async () => {
+    const { transcriber, target, gateway } = await setup(
+      { delayMs: (audio) => (audio.words.startsWith("w1 ") ? 1300 : 10) },
+      { budgetMs: 2000, safetyMarginMs: 250, minRequestMs: 600 },
+      { maxConcurrency: 1 },
+    );
+    await expect(transcriber.transcribe(target, fakeRecording(200, words(4)), { signal: signal() })).rejects.toThrow(
+      "AI Gateway could not transcribe the recording: chunk 2/2: no time left for a request",
+    );
+    expect(gateway.requests).toHaveLength(1);
+  });
+
+  it("bounds reading the recording by the caller's signal and the deadline", async () => {
+    const slowFile = () => {
+      const file = fakeRecording(10, "x");
+      Object.defineProperty(file, "arrayBuffer", {
+        value: () => new Promise<ArrayBuffer>((resolve) => setTimeout(() => resolve(new ArrayBuffer(8)), 3000)),
+      });
+      return file;
+    };
+    const audio = fakeAudio();
+    const { transcriber, target } = await setup({}, { audio });
+    const controller = new AbortController();
+    setTimeout(() => controller.abort("cancelled"), 10);
+    let startedAt = Date.now();
+    await expect(transcriber.transcribe(target, slowFile(), { signal: controller.signal })).rejects.toBe("cancelled");
+    expect(Date.now() - startedAt).toBeLessThan(150);
+
+    const short = new Transcriber({ audio, budgetMs: 600, safetyMarginMs: 100 });
+    startedAt = Date.now();
+    await expect(short.transcribe(target, slowFile(), { signal: signal() })).rejects.toThrow(/^AI Gateway voice transcription timed out/u);
+    expect(Date.now() - startedAt).toBeLessThan(700);
+    expect(audio.planCalls).toBe(0);
+  });
+
+  it("rejects HTML and error envelopes and keeps text/plain literal", async () => {
+    let reply: (res: import("node:http").ServerResponse) => void = () => {};
+    gateway = await startFakeGateway((_req, res) => reply(res));
+    const transcriber = new Transcriber({ audio: fakeAudio() });
+    const run = () =>
+      transcriber.transcribe({ baseUrl: gateway!.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe" }, fakeRecording(10, "x"), {
+        signal: signal(),
+      });
+    reply = (res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end("<html><body>Sign in</body></html>");
+    };
+    await expect(run()).rejects.toThrow(
+      "AI Gateway could not transcribe the recording: unexpected text/html reply; check that baseUrl is the gateway's API root",
+    );
+    reply = (res) => {
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.end("42");
+    };
+    expect((await run()).text).toBe("42");
+    reply = (res) => sendJson(res, 200, { text: "partial", error: { message: "upstream failed" } });
+    await expect(run()).rejects.toThrow("error in reply (upstream failed)");
+  });
+
+  it("checks the prompt cache at dispatch: one rejected prompt for four queued chunks", async () => {
+    const { transcriber, target, omni, gateway } = await setup(
+      { rejectPrompt: true },
+      {},
+      { voiceModel: "whisper-1", maxConcurrency: 1 },
+    );
+    const result = await transcriber.transcribe(target, fakeRecording(400, words(8)), { signal: signal(), hint: "names" });
+    expect(result.text).toBe(words(8));
+    expect(omni.statuses).toEqual([400, 200, 200, 200, 200]);
+    expect(gateway.requests.map((request) => request.form!.has("prompt"))).toEqual([true, false, false, false, false]);
+  });
+
+  it("drops a rejected hint for one dictation only", async () => {
+    const { transcriber, target, gateway } = await setup(
+      { inject: [{ status: 400, body: { error: { message: "prompt is too long" } } }] },
+      {},
+      { voiceModel: "whisper-1", maxConcurrency: 1 },
+    );
+    const first = await transcriber.transcribe(target, fakeRecording(200, words(4)), { signal: signal(), hint: "x".repeat(50) });
+    expect(first.text).toBe(words(4));
+    expect(gateway.requests.map((request) => request.form!.has("prompt"))).toEqual([true, false, false]);
+    const second = await transcriber.transcribe(target, fakeRecording(10, "next"), { signal: signal(), hint: "short" });
+    expect(second.text).toBe("next [prompt: short]");
+  });
+
+  it("corrects a MIME type and extension that contradict the detected container", async () => {
+    const { transcriber, target, gateway } = await setup();
+    const wav = wavWithWords(3, "from wav");
+    for (const name of ["speech.wav", "recording.webm"]) {
+      await transcriber.transcribe(target, new File([wav as Uint8Array<ArrayBuffer>], name, { type: "audio/webm" }), { signal: signal() });
+    }
+    const files = gateway.requests.map((request) => request.form!.get("file") as File);
+    expect(files.map((file) => [file.name, file.type])).toEqual([
+      ["speech.wav", "audio/wav"],
+      ["recording.wav", "audio/wav"],
+    ]);
+    expect(uploadIdentity("note.WAV", "audio/x-wav", "wav")).toEqual({ name: "note.WAV", type: "audio/x-wav" });
+    expect(uploadIdentity("a.webm", "audio/webm;codecs=opus", "webm")).toEqual({ name: "a.webm", type: "audio/webm;codecs=opus" });
+    expect(uploadIdentity("voice.m4a", "audio/webm", "mp4")).toEqual({ name: "voice.m4a", type: "audio/mp4" });
+    expect(uploadIdentity("noext", "audio/webm", "ogg")).toEqual({ name: "noext.ogg", type: "audio/ogg" });
+    expect(uploadIdentity(null, null, null)).toEqual({ name: "recording.webm", type: null });
+    expect(uploadIdentity("x.flac", "audio/flac", null)).toEqual({ name: "x.flac", type: "audio/flac" });
+  });
+
+  it("does not upload a WAV whose header is inconsistent with its size", async () => {
+    const { gateway } = await setup();
+    const transcriber = new Transcriber({ audio: interimRecordingAudio });
+    const target = { baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe" };
+    // 200 s of audio whose stale byte rate claims 50 s.
+    const staleRate = wavWithWords(200, "x");
+    new DataView(staleRate.buffer).setUint32(28, 16000 * 2 * 4, true);
+    // 200 s of audio whose stale data size claims 60 s.
+    const staleSize = wavWithWords(200, "x");
+    new DataView(staleSize.buffer).setUint32(40, 60 * 32000, true);
+    for (const bytes of [staleRate, staleSize]) {
+      await expect(
+        transcriber.transcribe(target, new File([bytes as Uint8Array<ArrayBuffer>], "a.wav", { type: "audio/wav" }), { signal: signal() }),
+      ).rejects.toThrow(/cannot read this recording/u);
+    }
+    expect(gateway.requests).toHaveLength(0);
+  });
+
+  it("classifies prompt rejections", () => {
+    expect(classifyPromptRejection('{"error":{"message":"Unrecognized request argument supplied: prompt"}}')).toBe("unsupported");
+    expect(classifyPromptRejection('{"error":{"message":"bad","code":"unknown_parameter","param":"prompt"}}')).toBe("unsupported");
+    expect(classifyPromptRejection('{"error":{"message":"prompt is not supported for this model"}}')).toBe("unsupported");
+    expect(classifyPromptRejection('{"error":{"message":"prompt is too long"}}')).toBe("hint");
+    expect(classifyPromptRejection('{"error":{"message":"Could not decode audio"}}')).toBe("none");
   });
 });

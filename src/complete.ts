@@ -130,14 +130,14 @@ const structuredErrorSchema = z.looseObject({
   param: z.string().nullish(),
 });
 
-interface ParsedErrorBody {
+export interface ParsedErrorBody {
   /** Error message (or the raw body when it is not a known JSON shape). */
   message: string;
   code?: string;
   param?: string;
 }
 
-function parseErrorBody(body: string): ParsedErrorBody {
+export function parseErrorBody(body: string): ParsedErrorBody {
   try {
     const parsed = structuredErrorSchema.safeParse(JSON.parse(body));
     if (parsed.success) {

@@ -5,10 +5,10 @@ import {
   ERROR_BODY_TIMEOUT_MS,
   errorDetail,
   networkMessage,
+  parseErrorBody,
   readErrorBody,
   redactSecret,
   throwIfAborted,
-  waitWithin,
   type FetchLike,
 } from "./complete.js";
 
@@ -16,7 +16,7 @@ import {
 export const VOICE_TASK_BUDGET_MS = 70000;
 /** Finish this long before BB's deadline so our own error reaches BB. */
 export const VOICE_SAFETY_MARGIN_MS = 500;
-/** Do not start or retry a request with less time left than this. */
+/** Do not dispatch a request (first try or retry) with less time left than this. */
 export const MIN_REQUEST_MS = 1000;
 /**
  * Backoff before retry 1..4 on `429`, `502`, `503`, `504` and network errors
@@ -24,11 +24,12 @@ export const MIN_REQUEST_MS = 1000;
  */
 export const RETRY_DELAYS_MS: readonly number[] = [750, 1500, 3000, 6000];
 /**
- * A recording whose container states a duration up to this long goes to the
+ * A recording whose validated duration is at most this long goes to the
  * gateway whole even when the plugin cannot decode it: it cannot reach the
  * gateway's 120 s limit (OmniRoute `codex/transcribe`).
  */
 export const PROVABLY_SHORT_SECONDS = 105;
+export const DEFAULT_TRANSCRIBE_CONCURRENCY = 2;
 
 const MAX_TRANSCRIPT_BYTES = 1024 * 1024;
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
@@ -49,16 +50,24 @@ export function isCodexTranscribeModel(model: string): boolean {
 // interface, so the transfer logic is tested on its own.
 // ---------------------------------------------------------------------------
 
+export type AudioContainer = "webm" | "ogg" | "mp4" | "wav" | "mp3" | "adts";
+
 export interface RecordingPlan {
   /**
    * `fast`: send the recording whole. `chunked`: decode and split it first.
    * `unsupported`: the plugin cannot read it.
    */
   path: "fast" | "chunked" | "unsupported";
-  /** Duration stated by the container, `null` when unknown. */
+  /**
+   * Duration validated against the container structure (consistent header
+   * fields and sizes), `null` when unknown or not trustworthy. Only a
+   * validated duration lets an undecodable recording go whole.
+   */
   durationSeconds: number | null;
   /** Whether `split` can decode and split this recording. */
   canSplit: boolean;
+  /** Container detected from the bytes (they decide over BB's MIME type), `null` when unknown. */
+  container: AudioContainer | null;
   /** Short reason for logs and the CLI (`short`, `long`, `small-file`, ...). */
   reason: string;
   /** User-facing reason when the recording cannot be read. */
@@ -86,6 +95,53 @@ export interface RecordingAudio {
 }
 
 // ---------------------------------------------------------------------------
+// Upload name and MIME type
+// ---------------------------------------------------------------------------
+
+const CONTAINER_TYPES: Record<AudioContainer, { mimeType: string; aliases: readonly string[]; extensions: readonly string[] }> = {
+  webm: { mimeType: "audio/webm", aliases: ["audio/webm", "video/webm"], extensions: ["webm"] },
+  ogg: { mimeType: "audio/ogg", aliases: ["audio/ogg", "application/ogg", "audio/opus", "video/ogg"], extensions: ["ogg", "oga", "opus"] },
+  mp4: { mimeType: "audio/mp4", aliases: ["audio/mp4", "audio/x-m4a", "audio/m4a", "video/mp4"], extensions: ["m4a", "mp4"] },
+  wav: { mimeType: "audio/wav", aliases: ["audio/wav", "audio/wave", "audio/x-wav", "audio/vnd.wave"], extensions: ["wav", "wave"] },
+  mp3: { mimeType: "audio/mpeg", aliases: ["audio/mpeg", "audio/mp3", "audio/x-mp3", "audio/mpeg3"], extensions: ["mp3"] },
+  adts: { mimeType: "audio/aac", aliases: ["audio/aac", "audio/x-aac", "audio/aacp"], extensions: ["aac"] },
+};
+
+function mediaType(value: string | null): string {
+  return value?.split(";")[0]?.trim().toLowerCase() ?? "";
+}
+
+/** A file name whose extension matches the MIME type; gateways often look at it. */
+export function defaultFileName(mimeType: string | null): string {
+  const type = mediaType(mimeType);
+  for (const info of Object.values(CONTAINER_TYPES)) {
+    if (info.aliases.includes(type)) return `recording.${info.extensions[0]!}`;
+  }
+  return "recording.webm";
+}
+
+/**
+ * Name and MIME type to upload. The detected container decides: a MIME type
+ * or extension that contradicts it (BB 0.52 labels `bb voice transcribe
+ * speech.wav` as `audio/webm`) is corrected, a matching one is kept as-is
+ * (including parameters such as `codecs=opus`).
+ */
+export function uploadIdentity(
+  fileName: string | null,
+  mimeType: string | null,
+  container: AudioContainer | null,
+): { name: string; type: string | null } {
+  if (container === null) return { name: fileName || defaultFileName(mimeType), type: mimeType };
+  const info = CONTAINER_TYPES[container];
+  const type = mimeType !== null && info.aliases.includes(mediaType(mimeType)) ? mimeType : info.mimeType;
+  if (!fileName) return { name: `recording.${info.extensions[0]!}`, type };
+  const dot = fileName.lastIndexOf(".");
+  const extension = dot > 0 ? fileName.slice(dot + 1).toLowerCase() : "";
+  if (info.extensions.includes(extension)) return { name: fileName, type };
+  return { name: `${dot > 0 ? fileName.slice(0, dot) : fileName}.${info.extensions[0]!}`, type };
+}
+
+// ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
 
@@ -93,7 +149,6 @@ export interface TranscriptionTarget {
   baseUrl: string;
   apiKey: string;
   voiceModel: string;
-  maxConcurrency: number;
 }
 
 export interface TranscribeCallOptions {
@@ -147,6 +202,8 @@ export interface TranscriberOptions {
   audio: RecordingAudio;
   fetchImpl?: FetchLike;
   now?: () => number;
+  /** Requests in flight across all transcriptions; see `setMaxConcurrency`. */
+  maxConcurrency?: number;
   /** Total time for one `transcribe` call; defaults to BB's 70000 ms budget. */
   budgetMs?: number;
   safetyMarginMs?: number;
@@ -161,78 +218,113 @@ export interface TranscriberOptions {
 // Semaphore
 // ---------------------------------------------------------------------------
 
-interface Waiter {
-  limit: number;
-  grant: () => void;
-}
-
 /**
  * FIFO semaphore shared by every transcription of the plugin, so parallel
- * dictations together never exceed the gateway's in-flight limit. The limit
- * is passed per acquire because it follows the `maxConcurrency` setting.
+ * dictations together never exceed the gateway's in-flight limit. There is
+ * one current limit for every grant; lowering it lets requests in flight
+ * finish and admits nobody until the count is below the new limit.
  */
 export class Semaphore {
   private active = 0;
-  private readonly waiters: Waiter[] = [];
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(private limit: number) {
+    this.limit = Math.max(1, limit);
+  }
 
   get inFlight(): number {
     return this.active;
   }
 
-  acquire(limit: number, signal: AbortSignal): Promise<() => void> {
-    throwIfAborted(signal);
+  get currentLimit(): number {
+    return this.limit;
+  }
+
+  setLimit(limit: number): void {
+    this.limit = Math.max(1, limit);
+    this.pump();
+  }
+
+  acquire(signal: AbortSignal): Promise<() => void> {
+    if (signal.aborted) return Promise.reject(abortReason(signal));
     return new Promise((resolve, reject) => {
-      const waiter: Waiter = {
-        limit: Math.max(1, limit),
-        grant: () => {
-          signal.removeEventListener("abort", onAbort);
-          this.active += 1;
-          let released = false;
-          resolve(() => {
-            if (released) return;
-            released = true;
-            this.active -= 1;
-            this.pump();
-          });
-        },
+      const grant = () => {
+        signal.removeEventListener("abort", onAbort);
+        this.active += 1;
+        let released = false;
+        resolve(() => {
+          if (released) return;
+          released = true;
+          this.active -= 1;
+          this.pump();
+        });
       };
       const onAbort = () => {
-        const index = this.waiters.indexOf(waiter);
+        const index = this.waiters.indexOf(grant);
         if (index !== -1) this.waiters.splice(index, 1);
         reject(abortReason(signal));
-        this.pump();
       };
       signal.addEventListener("abort", onAbort, { once: true });
-      this.waiters.push(waiter);
+      this.waiters.push(grant);
       this.pump();
     });
   }
 
   private pump(): void {
-    while (this.waiters.length > 0 && this.active < this.waiters[0]!.limit) {
-      this.waiters.shift()!.grant();
-    }
+    while (this.waiters.length > 0 && this.active < this.limit) this.waiters.shift()!();
   }
 }
 
 // ---------------------------------------------------------------------------
-// Request failures
+// Failures
 // ---------------------------------------------------------------------------
+
+type PromptRejection =
+  /** Not a rejection of `prompt`. */
+  | "none"
+  /** The gateway does not take a `prompt` field at all: remembered. */
+  | "unsupported"
+  /** Something about this hint (too long, ...): this dictation goes without it. */
+  | "hint";
+
+interface FailureOptions {
+  status?: number;
+  part?: string;
+  /** Worth another try after a pause (`429`, `502`..`504`, network). */
+  retryable?: boolean;
+  /** `Retry-After` in milliseconds. */
+  retryAfterMs?: number;
+  prompt?: PromptRejection;
+  /** `401`/`403`: stops the whole dictation at once. */
+  auth?: boolean;
+}
 
 class RequestFailure extends Error {
-  constructor(
-    message: string,
-    readonly status?: number,
-    /** Worth another try after a pause (`429`, `502`..`504`, network). */
-    readonly retryable = false,
-    /** `Retry-After` in milliseconds. */
-    readonly retryAfterMs?: number,
-    /** A `400` that rejects the `prompt` field. */
-    readonly rejectsPrompt = false,
-  ) {
+  readonly status: number | undefined;
+  readonly part: string | undefined;
+  readonly retryable: boolean;
+  readonly retryAfterMs: number | undefined;
+  readonly prompt: PromptRejection;
+  readonly auth: boolean;
+
+  constructor(message: string, options: FailureOptions = {}) {
     super(message);
+    this.status = options.status;
+    this.part = options.part;
+    this.retryable = options.retryable ?? false;
+    this.retryAfterMs = options.retryAfterMs;
+    this.prompt = options.prompt ?? "none";
+    this.auth = options.auth ?? false;
+  }
+
+  /** The message with the part it concerns, for the user. */
+  describe(): string {
+    return this.part !== undefined && this.part !== "recording" ? `${this.part}: ${this.message}` : this.message;
   }
 }
+
+/** A chunk stopped because another chunk of the same dictation failed. */
+class Cancelled extends Error {}
 
 /** The run's own deadline (not the caller's abort). */
 class DeadlineReached extends Error {}
@@ -247,23 +339,45 @@ export function parseRetryAfter(value: string | null, now: number = Date.now()):
   return Math.max(0, date - now);
 }
 
+const PROMPT_PARAMETER_CODES = new Set(["unsupported_parameter", "unknown_parameter", "unrecognized_parameter", "extra_forbidden"]);
+const PROMPT_UNSUPPORTED_MESSAGE =
+  /\b(?:unrecognized|unknown|unsupported|unexpected|extra|invalid) (?:request )?(?:argument|parameter|field|key|input)s?\b[^.]{0,60}\bprompt\b|\bprompt\b[^.]{0,40}\b(?:not (?:supported|allowed|permitted|accepted|recognized)|unsupported|unrecognized|unknown)\b/iu;
+
+/** How a `400` body that may concern the `prompt` field is to be read. */
+export function classifyPromptRejection(body: string): PromptRejection {
+  if (!/\bprompt\b/iu.test(body)) return "none";
+  const parsed = parseErrorBody(body);
+  if (parsed.code !== undefined && PROMPT_PARAMETER_CODES.has(parsed.code.toLowerCase())) {
+    if (parsed.param === undefined || parsed.param === "prompt") return "unsupported";
+  }
+  return PROMPT_UNSUPPORTED_MESSAGE.test(parsed.message) || PROMPT_UNSUPPORTED_MESSAGE.test(body) ? "unsupported" : "hint";
+}
+
 const transcriptSchema = z.looseObject({ text: z.string() });
 
-/** Text of an OpenAI-compatible transcription reply (`json`, or plain `text`). */
-export function parseTranscript(body: string, contentType: string): string {
+/**
+ * Text of an OpenAI-compatible transcription reply, by media type: JSON
+ * (`{ "text": ... }`, an `error` envelope always fails) or `text/plain`
+ * taken literally. Other types (an HTML sign-in page) are rejected. The key
+ * is redacted from error detail before it is shortened.
+ */
+export function parseTranscript(body: string, contentType: string, secret = ""): string {
+  const type = mediaType(contentType);
+  if (type === "text/plain") return body;
+  if (type !== "" && type !== "application/json" && !type.endsWith("+json")) {
+    throw new RequestFailure(`unexpected ${type} reply; check that baseUrl is the gateway's API root`);
+  }
   let value: unknown;
   try {
     value = JSON.parse(body);
   } catch {
-    if (!contentType.includes("json") && body.trim() !== "") return body;
     throw new RequestFailure("invalid JSON reply");
+  }
+  if (typeof value === "object" && value !== null && "error" in value && (value as { error: unknown }).error != null) {
+    throw new RequestFailure(`error in reply${errorDetail(body, secret)}`);
   }
   const parsed = transcriptSchema.safeParse(value);
   if (parsed.success) return parsed.data.text;
-  if (typeof value === "object" && value !== null && "error" in value) {
-    throw new RequestFailure(`error in reply${errorDetail(body)}`);
-  }
-  if (typeof value === "string") return value;
   throw new RequestFailure("reply has no text");
 }
 
@@ -277,8 +391,42 @@ interface Run {
   signal: AbortSignal;
   deadline: number;
   hint: string | null;
+  /** The hint was rejected for this dictation (not remembered beyond it). */
+  hintDropped: boolean;
   attempts: TranscriptionAttempt[];
+  /** A `401`/`403`: reported instead of a later timeout. */
+  fatal?: RequestFailure;
 }
+
+/** The chunks of one dictation: the first terminal failure cancels the rest. */
+class ChunkGroup {
+  private readonly controller = new AbortController();
+  failure: RequestFailure | undefined;
+
+  get signal(): AbortSignal {
+    return this.controller.signal;
+  }
+
+  fail(failure: RequestFailure): void {
+    if (this.failure !== undefined) return;
+    this.failure = failure;
+    this.controller.abort(new Cancelled());
+  }
+
+  /** Replace the failure with a more detailed version of itself. */
+  refine(previous: RequestFailure, next: RequestFailure): void {
+    if (this.failure === previous) this.failure = next;
+  }
+}
+
+interface Upload {
+  /** Called once a slot is granted, so nothing is copied while queued. */
+  blob: () => Blob;
+  name: string;
+  part: string;
+}
+
+type Decision = { kind: "retry"; delayMs: number } | { kind: "again" } | { kind: "fail"; failure: RequestFailure };
 
 /**
  * Voice transcription through `POST {baseUrl}/audio/transcriptions`.
@@ -298,9 +446,9 @@ export class Transcriber {
   private readonly retryDelaysMs: readonly number[];
   private readonly errorBodyTimeoutMs: number;
   private readonly random: () => number;
-  readonly semaphore = new Semaphore();
-  /** Gateway + model pairs that rejected the `prompt` field. */
-  private readonly promptRejected = new Set<string>();
+  readonly semaphore: Semaphore;
+  /** Gateway + model pairs that do not take a `prompt` field. */
+  private readonly promptUnsupported = new Set<string>();
 
   constructor(options: TranscriberOptions) {
     this.audio = options.audio;
@@ -312,6 +460,12 @@ export class Transcriber {
     this.retryDelaysMs = options.retryDelaysMs ?? RETRY_DELAYS_MS;
     this.errorBodyTimeoutMs = options.errorBodyTimeoutMs ?? ERROR_BODY_TIMEOUT_MS;
     this.random = options.random ?? Math.random;
+    this.semaphore = new Semaphore(options.maxConcurrency ?? DEFAULT_TRANSCRIBE_CONCURRENCY);
+  }
+
+  /** Follow the `maxConcurrency` setting; applies to every queued request at once. */
+  setMaxConcurrency(limit: number): void {
+    this.semaphore.setLimit(limit);
   }
 
   /** The time by which a call that started at `startedAt` must have answered. */
@@ -335,6 +489,7 @@ export class Transcriber {
       signal: AbortSignal.any([signal, deadlineController.signal]),
       deadline,
       hint: options.hint?.trim() ? options.hint.trim() : null,
+      hintDropped: false,
       attempts: [],
     };
     const finish = (text: string, path: TranscriptionResult["path"], reason: string, chunks: number, audioSeconds: number | null) => ({
@@ -349,22 +504,26 @@ export class Transcriber {
     });
 
     try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
+      // Bounded by the caller and the deadline; nothing is planned after a cancellation.
+      const bytes = new Uint8Array(await untilAborted(() => file.arrayBuffer(), run.signal));
+      throwIfAborted(run.signal);
       const mimeType = file.type === "" ? null : file.type;
-      const fileName = file instanceof File && file.name !== "" ? file.name : defaultFileName(mimeType);
       if (bytes.byteLength === 0) throw this.fail(run, "The recording is empty.");
 
       let plan: RecordingPlan;
       try {
         plan = this.audio.plan(bytes, mimeType);
       } catch (error) {
-        plan = { path: "unsupported", durationSeconds: null, canSplit: false, reason: "unreadable", message: errorMessage(error) };
+        plan = { path: "unsupported", durationSeconds: null, canSplit: false, container: null, reason: "unreadable", message: errorMessage(error) };
       }
       const provablyShort = plan.durationSeconds !== null && plan.durationSeconds <= PROVABLY_SHORT_SECONDS;
 
       if ((plan.path === "fast" && (plan.canSplit || provablyShort)) || (!plan.canSplit && provablyShort)) {
+        const identity = uploadIdentity(file instanceof File ? file.name : null, mimeType, plan.container);
+        // The original File is sent; a corrected type is a slice, which copies nothing.
+        const upload = identity.type === mimeType ? file : file.slice(0, file.size, identity.type ?? "");
         try {
-          const text = await this.send(run, new Blob([bytes], mimeType === null ? {} : { type: mimeType }), fileName, "recording");
+          const text = await this.send(run, null, { blob: () => upload, name: identity.name, part: "recording" });
           return finish(text.trim(), "whole", plan.reason, 1, plan.durationSeconds);
         } catch (error) {
           if (!(error instanceof RequestFailure) || error.status !== 413) throw error;
@@ -388,6 +547,8 @@ export class Transcriber {
       return finish(chunked.text, "chunked", plan.reason, chunked.sent, chunked.seconds);
     } catch (error) {
       if (signal.aborted) throw abortReason(signal);
+      // An authentication failure decides even when its body ran into the deadline.
+      if (run.fatal !== undefined) throw this.gatewayError(run, run.fatal);
       if (deadlineController.signal.aborted) {
         throw new GatewayTranscriptionError(
           `AI Gateway voice transcription timed out after ${Math.round((this.now() - startedAt) / 1000)} s${lastFailure(run.attempts)}.`,
@@ -395,16 +556,18 @@ export class Transcriber {
         );
       }
       if (error instanceof GatewayTranscriptionError) throw error;
-      if (error instanceof RequestFailure) {
-        throw new GatewayTranscriptionError(
-          `AI Gateway could not transcribe the recording: ${redactSecret(error.message, target.apiKey)}`,
-          run.attempts,
-        );
-      }
+      if (error instanceof RequestFailure) throw this.gatewayError(run, error);
       throw error;
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  private gatewayError(run: Run, failure: RequestFailure): GatewayTranscriptionError {
+    return new GatewayTranscriptionError(
+      `AI Gateway could not transcribe the recording: ${redactSecret(failure.describe(), run.target.apiKey)}`,
+      run.attempts,
+    );
   }
 
   private fail(run: Run, message: string): GatewayTranscriptionError {
@@ -419,12 +582,7 @@ export class Transcriber {
   ): Promise<{ text: string; sent: number; seconds: number }> {
     let chunks: RecordingChunk[];
     try {
-      chunks = await waitWithin(
-        () => this.audio.split(bytes, { mimeType, signal: run.signal }),
-        run.signal,
-        run.deadline - this.now(),
-        "AI Gateway Services ran out of time while splitting the recording.",
-      );
+      chunks = await untilAborted(() => this.audio.split(bytes, { mimeType, signal: run.signal }), run.signal);
     } catch (error) {
       if (run.signal.aborted) throw error;
       throw this.fail(run, `AI Gateway Services could not split the recording: ${errorMessage(error)}`);
@@ -433,145 +591,206 @@ export class Transcriber {
     const audible = chunks.filter((chunk) => chunk.silent !== true);
     if (audible.length === 0) return { text: "", sent: 0, seconds };
 
-    // The first failure stops the other chunks.
-    const failed = new AbortController();
-    const chunkRun: Run = { ...run, signal: AbortSignal.any([run.signal, failed.signal]) };
-    const texts = await Promise.all(
-      audible.map(async (chunk, index) => {
-        const part = `chunk ${index + 1}/${audible.length}`;
-        try {
-          return await this.send(chunkRun, new Blob([chunk.wav as Uint8Array<ArrayBuffer>], { type: "audio/wav" }), chunk.name, part);
-        } catch (error) {
-          // Stopped because another chunk failed (or the run was aborted): that error decides.
-          if (chunkRun.signal.aborted) throw error;
-          const labelled =
-            error instanceof RequestFailure
-              ? new RequestFailure(`${part}: ${error.message}`, error.status)
-              : error;
-          failed.abort(labelled);
-          throw labelled;
-        }
-      }),
+    const group = new ChunkGroup();
+    const settled = await Promise.allSettled(
+      audible.map((chunk, index) =>
+        this.send(run, group, {
+          blob: () => new Blob([chunk.wav as Uint8Array<ArrayBuffer>], { type: "audio/wav" }),
+          name: chunk.name,
+          part: `chunk ${index + 1}/${audible.length}`,
+        }),
+      ),
     );
-    return {
-      text: texts
-        .map((text) => text.trim())
-        .filter((text) => text !== "")
-        .join(" "),
-      sent: audible.length,
-      seconds,
-    };
+    // The first terminal failure in time decides; the others were cancelled by it.
+    if (group.failure !== undefined) throw group.failure;
+    throwIfAborted(run.signal);
+    const texts = settled.map((result) => {
+      if (result.status === "rejected") throw result.reason;
+      return result.value.trim();
+    });
+    return { text: texts.filter((text) => text !== "").join(" "), sent: audible.length, seconds };
   }
 
   /** One file to the gateway, with retries; resolves with its transcript. */
-  private async send(run: Run, blob: Blob, fileName: string, part: string): Promise<string> {
+  private async send(run: Run, group: ChunkGroup | null, upload: Upload): Promise<string> {
     const { target } = run;
-    const promptKey = `${target.baseUrl}\n${target.voiceModel}`;
-    let withPrompt =
-      run.hint !== null && !isCodexTranscribeModel(target.voiceModel) && !this.promptRejected.has(promptKey);
+    const signal = group === null ? run.signal : AbortSignal.any([run.signal, group.signal]);
+    const stopped = () => (run.signal.aborted ? abortReason(run.signal) : new Cancelled());
     let retries = 0;
     for (;;) {
-      if (run.deadline - this.now() < this.minRequestMs) {
-        throw new RequestFailure(`${part}: no time left for a request`);
-      }
-      const release = await this.semaphore.acquire(target.maxConcurrency, run.signal);
-      const attemptStart = this.now();
-      let failure: RequestFailure;
+      let release: () => void;
       try {
-        const text = await this.request(run, blob, fileName, withPrompt);
-        run.attempts.push({ part, ok: true, status: 200, withPrompt, durationMs: this.now() - attemptStart });
+        release = await this.semaphore.acquire(signal);
+      } catch {
+        throw stopped();
+      }
+      let decision: Decision;
+      let withPrompt = false;
+      const attemptStart = this.now();
+      try {
+        // Admission can take long: check cancellation and the time left right before dispatch.
+        if (signal.aborted) throw stopped();
+        if (run.deadline - this.now() < this.minRequestMs) {
+          throw new RequestFailure("no time left for a request", { part: upload.part });
+        }
+        withPrompt = this.promptAllowed(run);
+        const text = await this.request(run, group, upload, withPrompt);
+        run.attempts.push({ part: upload.part, ok: true, status: 200, withPrompt, durationMs: this.now() - attemptStart });
         return text;
       } catch (error) {
+        if (error instanceof RequestFailure) {
+          run.attempts.push({
+            part: upload.part,
+            ok: false,
+            ...(error.status !== undefined ? { status: error.status } : {}),
+            message: redactSecret(error.message, target.apiKey),
+            withPrompt,
+            durationMs: this.now() - attemptStart,
+          });
+        }
         if (run.signal.aborted) throw abortReason(run.signal);
-        failure =
-          error instanceof RequestFailure
-            ? error
-            : new RequestFailure(networkMessage(error), undefined, true);
-        run.attempts.push({
-          part,
-          ok: false,
-          ...(failure.status !== undefined ? { status: failure.status } : {}),
-          message: redactSecret(failure.message, target.apiKey),
-          withPrompt,
-          durationMs: this.now() - attemptStart,
-        });
+        // Cancelled by a sibling's failure, or an unexpected error.
+        if (!(error instanceof RequestFailure)) throw error;
+        // `request` already cancelled the siblings on the status line.
+        if (error.auth) throw error;
+        if (group?.signal.aborted) throw new Cancelled();
+        decision = this.decide(run, error, withPrompt, retries);
+        // Cancel the siblings before `release()` can hand this slot to one of them.
+        if (decision.kind === "fail") {
+          group?.fail(decision.failure);
+          throw decision.failure;
+        }
       } finally {
         release();
       }
-
-      if (withPrompt && failure.rejectsPrompt) {
-        // An unfamiliar gateway does not take `prompt`: once more without it.
-        this.promptRejected.add(promptKey);
-        withPrompt = false;
-        continue;
+      if (decision.kind === "retry") {
+        retries += 1;
+        try {
+          await sleep(decision.delayMs, signal);
+        } catch {
+          throw stopped();
+        }
       }
-      if (!failure.retryable || retries >= this.retryDelaysMs.length) throw failure;
-      const base = this.retryDelaysMs[retries]!;
-      const backoff = base + base * 0.25 * this.random();
-      const delay = Math.max(backoff, failure.retryAfterMs ?? 0);
-      if (this.now() + delay + this.minRequestMs > run.deadline) {
-        const wait =
-          failure.retryAfterMs !== undefined && failure.retryAfterMs >= backoff
-            ? `the gateway asked to retry after ${Math.ceil(failure.retryAfterMs / 1000)} s`
-            : "no time left to retry";
-        throw new RequestFailure(`${failure.message}; ${wait}`, failure.status);
-      }
-      retries += 1;
-      await sleep(delay, run.signal);
     }
   }
 
-  private async request(run: Run, blob: Blob, fileName: string, withPrompt: boolean): Promise<string> {
-    const { target } = run;
-    const form = new FormData();
-    form.append("file", blob, fileName);
-    form.append("model", target.voiceModel);
-    form.append("response_format", "json");
-    if (withPrompt && run.hint !== null) form.append("prompt", run.hint);
+  private promptAllowed(run: Run): boolean {
+    return (
+      run.hint !== null &&
+      !run.hintDropped &&
+      !isCodexTranscribeModel(run.target.voiceModel) &&
+      !this.promptUnsupported.has(promptKey(run.target))
+    );
+  }
 
-    const response = await this.fetchImpl(`${target.baseUrl}/audio/transcriptions`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${target.apiKey}`, accept: "application/json" },
-      body: form,
-      signal: run.signal,
-      // Never replay the key to another location; report the redirect instead.
-      redirect: "manual",
-    });
-    if (response.status >= 300 && response.status < 400) {
-      await response.body?.cancel().catch(() => {});
-      throw new RequestFailure(`HTTP ${response.status} redirect; set baseUrl to the gateway's final URL`, response.status);
+  private decide(run: Run, failure: RequestFailure, withPrompt: boolean, retries: number): Decision {
+    if (withPrompt && failure.prompt !== "none") {
+      // Once more without the hint: for good when the gateway has no `prompt`
+      // field, for this dictation only when it rejected this hint.
+      if (failure.prompt === "unsupported") this.promptUnsupported.add(promptKey(run.target));
+      else run.hintDropped = true;
+      return { kind: "again" };
     }
-    if (!response.ok) {
-      const body = await readErrorBody(response, target.apiKey, this.errorBodyTimeoutMs);
+    if (!failure.retryable || retries >= this.retryDelaysMs.length) return { kind: "fail", failure };
+    const base = this.retryDelaysMs[retries]!;
+    const backoff = base + base * 0.25 * this.random();
+    const delayMs = Math.max(backoff, failure.retryAfterMs ?? 0);
+    if (this.now() + delayMs + this.minRequestMs > run.deadline) {
+      const wait =
+        failure.retryAfterMs !== undefined && failure.retryAfterMs >= backoff
+          ? `the gateway asked to retry after ${Math.ceil(failure.retryAfterMs / 1000)} s`
+          : "no time left to retry";
+      return {
+        kind: "fail",
+        failure: new RequestFailure(`${failure.message}; ${wait}`, {
+          ...(failure.status !== undefined ? { status: failure.status } : {}),
+          ...(failure.part !== undefined ? { part: failure.part } : {}),
+        }),
+      };
+    }
+    return { kind: "retry", delayMs };
+  }
+
+  private async request(run: Run, group: ChunkGroup | null, upload: Upload, withPrompt: boolean): Promise<string> {
+    const { target } = run;
+    const { part } = upload;
+    // Own controller: an authentication failure detaches it from the group
+    // it cancels, so its own (bounded) error body can still be read.
+    const own = new AbortController();
+    const onRunAbort = () => own.abort(abortReason(run.signal));
+    const onGroupAbort = () => own.abort(new Cancelled());
+    if (run.signal.aborted) onRunAbort();
+    else run.signal.addEventListener("abort", onRunAbort, { once: true });
+    group?.signal.addEventListener("abort", onGroupAbort, { once: true });
+    try {
+      const form = new FormData();
+      form.append("file", upload.blob(), upload.name);
+      form.append("model", target.voiceModel);
+      form.append("response_format", "json");
+      if (withPrompt && run.hint !== null) form.append("prompt", run.hint);
+
+      const response = await this.fetchImpl(`${target.baseUrl}/audio/transcriptions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${target.apiKey}`, accept: "application/json" },
+        body: form,
+        signal: own.signal,
+        // Never replay the key to another location; report the redirect instead.
+        redirect: "manual",
+      });
       const status = response.status;
-      const detail = errorDetail(body, target.apiKey);
+      if (status >= 300 && status < 400) {
+        await response.body?.cancel().catch(() => {});
+        throw new RequestFailure(`HTTP ${status} redirect; set baseUrl to the gateway's final URL`, { status, part });
+      }
       if (AUTH_STATUSES.has(status)) {
-        throw new RequestFailure(`HTTP ${status}${detail}; check the API key and its access to ${target.voiceModel}`, status);
+        // Terminal on the status line: stop the other chunks before reading the body.
+        const hint = `check the API key and its access to ${target.voiceModel}`;
+        const early = new RequestFailure(`HTTP ${status}; ${hint}`, { status, part, auth: true });
+        run.fatal ??= early;
+        group?.signal.removeEventListener("abort", onGroupAbort);
+        group?.fail(early);
+        const body = await readErrorBody(response, target.apiKey, this.errorBodyTimeoutMs);
+        const detailed = new RequestFailure(`HTTP ${status}${errorDetail(body, target.apiKey)}; ${hint}`, { status, part, auth: true });
+        if (run.fatal === early) run.fatal = detailed;
+        group?.refine(early, detailed);
+        throw detailed;
       }
-      const retryAfter = parseRetryAfter(response.headers.get("retry-after"), this.now());
-      throw new RequestFailure(
-        `HTTP ${status}${detail}`,
-        status,
-        RETRYABLE_STATUSES.has(status),
-        retryAfter,
-        status === 400 && withPrompt && /\bprompt\b/iu.test(body),
-      );
-    }
-    let body: string;
-    try {
-      body = await readBody(response, MAX_TRANSCRIPT_BYTES);
-    } catch (error) {
-      if (error instanceof RequestFailure || run.signal.aborted) throw error;
-      // The reply broke off: the same request may work again.
-      throw new RequestFailure(`reply was interrupted: ${networkMessage(error)}`, response.status, true);
-    }
-    try {
-      return parseTranscript(body, response.headers.get("content-type") ?? "");
-    } catch (error) {
-      if (error instanceof RequestFailure) {
-        throw new RequestFailure(redactSecret(error.message, target.apiKey), response.status);
+      if (!response.ok) {
+        const body = await readErrorBody(response, target.apiKey, this.errorBodyTimeoutMs);
+        const retryAfterMs = parseRetryAfter(response.headers.get("retry-after"), this.now());
+        throw new RequestFailure(`HTTP ${status}${errorDetail(body, target.apiKey)}`, {
+          status,
+          part,
+          retryable: RETRYABLE_STATUSES.has(status),
+          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+          prompt: status === 400 && withPrompt ? classifyPromptRejection(body) : "none",
+        });
       }
-      throw error;
+      let body: string;
+      try {
+        body = await readBody(response, MAX_TRANSCRIPT_BYTES);
+      } catch (error) {
+        if (error instanceof RequestFailure) throw new RequestFailure(error.message, { status, part });
+        if (own.signal.aborted) throw error;
+        // The reply broke off: the same request may work again.
+        throw new RequestFailure(`reply was interrupted: ${networkMessage(error)}`, { status, part, retryable: true });
+      }
+      try {
+        return parseTranscript(body, response.headers.get("content-type") ?? "", target.apiKey);
+      } catch (error) {
+        if (error instanceof RequestFailure) {
+          throw new RequestFailure(redactSecret(error.message, target.apiKey), { status, part });
+        }
+        throw error;
+      }
+    } catch (error) {
+      if (error instanceof RequestFailure) throw error;
+      if (own.signal.aborted && !run.signal.aborted) throw new Cancelled();
+      if (run.signal.aborted) throw abortReason(run.signal);
+      throw new RequestFailure(networkMessage(error), { part, retryable: true });
+    } finally {
+      run.signal.removeEventListener("abort", onRunAbort);
+      group?.signal.removeEventListener("abort", onGroupAbort);
     }
   }
 }
@@ -579,6 +798,10 @@ export class Transcriber {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+function promptKey(target: TranscriptionTarget): string {
+  return `${target.baseUrl}\n${target.voiceModel}`;
+}
 
 async function readBody(response: Response, maxBytes: number): Promise<string> {
   if (response.body === null) return "";
@@ -598,8 +821,39 @@ async function readBody(response: Response, maxBytes: number): Promise<string> {
   return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
+/**
+ * Wait for `start()`, but reject with the signal's reason as soon as it
+ * aborts. An aborted signal never starts the work; a late result is ignored.
+ */
+function untilAborted<T>(start: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(abortReason(signal));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortReason(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    const done = () => signal.removeEventListener("abort", onAbort);
+    let promise: Promise<T>;
+    try {
+      promise = start();
+    } catch (error) {
+      done();
+      reject(error);
+      return;
+    }
+    promise.then(
+      (value) => {
+        done();
+        resolve(value);
+      },
+      (error: unknown) => {
+        done();
+        reject(error);
+      },
+    );
+  });
+}
+
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  throwIfAborted(signal);
+  if (signal.aborted) return Promise.reject(abortReason(signal));
   return new Promise((resolve, reject) => {
     const onAbort = () => {
       clearTimeout(timer);
@@ -611,23 +865,6 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
     }, ms);
     signal.addEventListener("abort", onAbort, { once: true });
   });
-}
-
-const EXTENSIONS: Record<string, string> = {
-  "audio/webm": "webm",
-  "audio/ogg": "ogg",
-  "audio/mp4": "mp4",
-  "audio/x-m4a": "m4a",
-  "audio/mpeg": "mp3",
-  "audio/wav": "wav",
-  "audio/wave": "wav",
-  "audio/x-wav": "wav",
-};
-
-/** A file name whose extension matches the MIME type; gateways often look at it. */
-export function defaultFileName(mimeType: string | null): string {
-  const essence = mimeType?.split(";")[0]?.trim().toLowerCase() ?? "";
-  return `recording.${EXTENSIONS[essence] ?? "webm"}`;
 }
 
 function errorMessage(error: unknown): string {

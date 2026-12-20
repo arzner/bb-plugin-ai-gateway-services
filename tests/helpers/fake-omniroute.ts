@@ -76,6 +76,7 @@ export interface FakeAudioOptions {
 }
 
 export interface FakeAudio extends RecordingAudio {
+  planCalls: number;
   splitCalls: number;
 }
 
@@ -86,30 +87,35 @@ export interface FakeAudio extends RecordingAudio {
 export function fakeAudio(options: FakeAudioOptions = {}): FakeAudio {
   const { durationKnown = true, canSplit = true, chunkSeconds = 100, silentChunks = [], splitDelayMs = 0 } = options;
   const audio: FakeAudio = {
+    planCalls: 0,
     splitCalls: 0,
     plan(bytes): RecordingPlan {
+      audio.planCalls += 1;
       let seconds: number;
       try {
         seconds = inspectAudio(bytes).seconds;
       } catch {
-        return { path: "unsupported", durationSeconds: null, canSplit: false, reason: "unreadable", message: "unknown format" };
+        return { path: "unsupported", durationSeconds: null, canSplit: false, container: null, reason: "unreadable", message: "unknown format" };
       }
+      // Fake recordings have no known container; real WAV bytes are WAV.
+      const container = new TextDecoder().decode(bytes.subarray(0, 4)) === "RIFF" ? "wav" : null;
       if (!canSplit) {
         return {
           path: "unsupported",
           durationSeconds: durationKnown ? seconds : null,
           canSplit: false,
+          container,
           reason: "unsupported-codec",
           message: "the audio codec is not supported",
         };
       }
       if (!durationKnown) {
         const small = bytes.byteLength <= 380 * 1024;
-        return { path: small ? "fast" : "chunked", durationSeconds: null, canSplit, reason: small ? "small-file" : "large-file" };
+        return { path: small ? "fast" : "chunked", durationSeconds: null, canSplit, container, reason: small ? "small-file" : "large-file" };
       }
       return seconds <= 105
-        ? { path: "fast", durationSeconds: seconds, canSplit, reason: "short" }
-        : { path: "chunked", durationSeconds: seconds, canSplit, reason: "long" };
+        ? { path: "fast", durationSeconds: seconds, canSplit, container, reason: "short" }
+        : { path: "chunked", durationSeconds: seconds, canSplit, container, reason: "long" };
     },
     async split(bytes, { signal }) {
       audio.splitCalls += 1;
@@ -172,6 +178,8 @@ export interface FakeOmniRoute {
   handler: GatewayHandler;
   /** Highest number of requests in flight at once. */
   maxInFlight: number;
+  /** Requests in flight (including itself) when each request started transcribing. */
+  startedInFlight: number[];
   inFlight: number;
   /** Status of every answered request, in order. */
   statuses: number[];
@@ -186,6 +194,7 @@ export function fakeOmniRoute(options: FakeOmniRouteOptions = {}): FakeOmniRoute
   const { busyLimit = 2, delayMs = 20, rejectPrompt = false, inject = [], apiKey } = options;
   const fake: FakeOmniRoute = {
     maxInFlight: 0,
+    startedInFlight: [],
     inFlight: 0,
     statuses: [],
     aborted: 0,
@@ -234,6 +243,7 @@ export function fakeOmniRoute(options: FakeOmniRouteOptions = {}): FakeOmniRoute
       if (codex && fake.inFlight >= busyLimit) return reply(503, { error: { message: "Codex transcription is busy" } });
       fake.inFlight += 1;
       fake.maxInFlight = Math.max(fake.maxInFlight, fake.inFlight);
+      fake.startedInFlight.push(fake.inFlight);
       let closed = false;
       try {
         const wait = typeof delayMs === "function" ? delayMs(audio) : delayMs;

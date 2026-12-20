@@ -13,7 +13,7 @@ import {
   startFakeGateway,
   type FakeGateway,
 } from "./helpers/fake-gateway.js";
-import { fakeAudio, fakeOmniRoute, fakeRecording, inspectAudio } from "./helpers/fake-omniroute.js";
+import { fakeAudio, fakeOmniRoute, fakeRecording, inspectAudio, wavWithWords } from "./helpers/fake-omniroute.js";
 
 const SECRET = "sk-server-test-secret";
 let home: string;
@@ -485,3 +485,68 @@ describe("CLI voice test", () => {
     await harness.lifecycle.dispose();
   });
 });
+
+describe("voice review regressions", () => {
+  it("keeps the key out of a 200 error envelope in the banner, logs and CLI", async () => {
+    gateway = await startFakeGateway((_req, res) =>
+      sendJson(res, 200, { error: { message: `${"q".repeat(190)} key ${SECRET} rejected` } }),
+    );
+    const { harness } = await load({ baseUrl: gateway.baseUrl, apiKey: SECRET });
+    const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+    const prefix = SECRET.slice(0, 6);
+    const error = await service
+      .transcribe!(new File([sampleWav()], "speech.wav", { type: "audio/wav" }), { signal: new AbortController().signal, hint: null })
+      .catch((caught: unknown) => caught);
+    expect((error as Error).message).toContain("error in reply");
+    expect((error as Error).message).not.toContain(prefix);
+    const text = await harness.behavior.runCli(["test", "--task", "voice"]);
+    const json = await harness.behavior.runCli(["test", "--task", "all", "--json"]);
+    for (const output of [text.stdout, text.stderr, json.stdout, json.stderr]) expect(output).not.toContain(prefix);
+    expect(text.stderr).toContain("error in reply");
+    expect(JSON.stringify(harness.inspection.logEntries)).not.toContain(prefix);
+    await harness.lifecycle.dispose();
+  });
+
+  it("follows a maxConcurrency change for chunks already queued", async () => {
+    const omni = fakeOmniRoute({ apiKey: SECRET, delayMs: 200 });
+    gateway = await startFakeGateway(omni.handler);
+    const { harness } = await load({ baseUrl: gateway.baseUrl, apiKey: SECRET }, {}, { audio: fakeAudio() });
+    const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+    const pending = service.transcribe!(fakeRecording(500, "a b c d e"), { signal: new AbortController().signal, hint: null });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await harness.behavior.setSettings({ maxConcurrency: "1" });
+    expect(await pending).toBe("a b c d e");
+    expect(omni.startedInFlight).toEqual([1, 2, 1, 1, 1]);
+    await harness.lifecycle.dispose();
+  });
+
+  it("uploads a WAV that BB labelled audio/webm as audio/wav", async () => {
+    const omni = fakeOmniRoute({ apiKey: SECRET });
+    gateway = await startFakeGateway(omni.handler);
+    const { harness } = await load({ baseUrl: gateway.baseUrl, apiKey: SECRET });
+    const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
+    await service.transcribe!(new File([sampleWav()], "speech.wav", { type: "audio/webm" }), {
+      signal: new AbortController().signal,
+      hint: null,
+    });
+    const file = gateway.requests[0]!.form!.get("file") as File;
+    expect([file.name, file.type]).toEqual(["speech.wav", "audio/wav"]);
+    await harness.lifecycle.dispose();
+  });
+
+  it("fails test --task voice on an HTML page instead of a transcript", async () => {
+    gateway = await startFakeGateway((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end("<html>Sign in</html>");
+    });
+    const { harness } = await load({ baseUrl: gateway.baseUrl, apiKey: SECRET });
+    const result = await harness.behavior.runCli(["test", "--task", "voice"]);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain("unexpected text/html reply");
+    await harness.lifecycle.dispose();
+  });
+});
+
+function sampleWav(): Uint8Array<ArrayBuffer> {
+  return wavWithWords(2, "") as Uint8Array<ArrayBuffer>;
+}

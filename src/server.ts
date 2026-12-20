@@ -23,6 +23,7 @@ import {
   DEFAULT_VOICE_MODEL,
   describeConfig,
   MAX_CONCURRENCY_OPTIONS,
+  maxConcurrencySchema,
   resolveGatewayConfig,
   TEXT_WIRE_APIS,
   textModelsSettingSchema,
@@ -114,12 +115,28 @@ export interface GatewayServicesDeps extends ResolveOptions {
 
 export const TEST_TASKS = ["complete", "voice", "all"] as const;
 
+/** The `maxConcurrency` setting; an invalid value (also a configuration error) counts as 1. */
+function maxConcurrencyOf(settings: { maxConcurrency?: string | undefined }): 1 | 2 {
+  const parsed = maxConcurrencySchema.safeParse(settings.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY);
+  return parsed.success ? parsed.data : 1;
+}
+
 export function createGatewayServicesPlugin(deps: GatewayServicesDeps = {}) {
   return async function plugin(bb: BbPluginApi): Promise<void> {
     const settings = bb.settings.define(SETTINGS);
     let currentSettings = await settings.get();
+    const transcriber = new Transcriber({
+      audio: deps.audio ?? interimRecordingAudio,
+      maxConcurrency: maxConcurrencyOf(currentSettings),
+      ...(deps.fetchImpl !== undefined ? { fetchImpl: deps.fetchImpl } : {}),
+      ...(deps.now !== undefined ? { now: deps.now } : {}),
+      ...(deps.voiceBudgetMs !== undefined ? { budgetMs: deps.voiceBudgetMs } : {}),
+      ...(deps.voiceRetryDelaysMs !== undefined ? { retryDelaysMs: deps.voiceRetryDelaysMs } : {}),
+    });
     settings.onChange((next) => {
       currentSettings = next;
+      // One live limit for every queued and future request, across dictations.
+      transcriber.setMaxConcurrency(maxConcurrencyOf(next));
     });
 
     const resolveOptions: ResolveOptions = {
@@ -133,13 +150,6 @@ export function createGatewayServicesPlugin(deps: GatewayServicesDeps = {}) {
       ...(deps.fetchImpl !== undefined ? { fetchImpl: deps.fetchImpl } : {}),
       ...(deps.now !== undefined ? { now: deps.now } : {}),
       ...(deps.textBudgetMs !== undefined ? { budgetMs: deps.textBudgetMs } : {}),
-    });
-    const transcriber = new Transcriber({
-      audio: deps.audio ?? interimRecordingAudio,
-      ...(deps.fetchImpl !== undefined ? { fetchImpl: deps.fetchImpl } : {}),
-      ...(deps.now !== undefined ? { now: deps.now } : {}),
-      ...(deps.voiceBudgetMs !== undefined ? { budgetMs: deps.voiceBudgetMs } : {}),
-      ...(deps.voiceRetryDelaysMs !== undefined ? { retryDelaysMs: deps.voiceRetryDelaysMs } : {}),
     });
 
     const initial = await resolve();
@@ -191,7 +201,6 @@ export function createGatewayServicesPlugin(deps: GatewayServicesDeps = {}) {
           baseUrl: config.baseUrl!,
           apiKey: config.apiKey!,
           voiceModel: config.voiceModel,
-          maxConcurrency: config.maxConcurrency,
         },
         file,
         { signal, hint, startedAt },

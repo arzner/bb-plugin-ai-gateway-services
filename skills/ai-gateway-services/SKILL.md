@@ -35,7 +35,8 @@ bb settings ai-services set voice ai-gateway
 - `voiceModel` (default `codex/transcribe`). `codex/*` and `cx/*` transcribe
   models get only `file`, `model` and `response_format=json` (OmniRoute
   rejects anything else); other models also get BB's vocabulary hint as
-  `prompt`, dropped automatically if the gateway rejects it.
+  `prompt`, dropped automatically if the gateway rejects it (remembered only
+  when the gateway has no `prompt` field at all).
 - `textModels` (default `codex/gpt-6-luna, codex/gpt-5.6-luna`):
   comma-separated, tried in order.
 - `textWireApi`: `auto` (default; `/responses`, then `/chat/completions` for the
@@ -99,5 +100,6 @@ bb ai-gateway-services test --task all [--json]
   with backoff (honoring `Retry-After`) while time remains; `401`/`403` stop
   at once. "cannot read this recording": the plugin cannot decode the
   format, so it cannot prove the recording is under the gateway's 120 s limit
-  or split it, and does not send it. `test --task voice` returns an empty
+  or split it, and does not send it. "unexpected text/html reply": `baseUrl`
+  points at a web page (often a sign-in page), not the gateway's API root. `test --task voice` returns an empty
   transcript for its chime; that is a pass.
