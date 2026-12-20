@@ -121,6 +121,7 @@ Read `report.md` first: each failed row says what was expected. Then:
 - In CI, the `livecheck` artifact holds the report and the log tail.
 
 The live mode found that a gateway without FFmpeg refuses compressed audio
-(`503 Codex transcription requires FFmpeg`): issue #11. The mock scenario
-"Gateway without FFmpeg" checks the plugin's handling of it and fails until
-that fix is merged.
+(`503 Codex transcription requires FFmpeg`), issue #11. The mock scenario
+"Gateway without FFmpeg" keeps the plugin's WAV fallback for it working; in
+live mode, the first compressed recording on such a gateway may get that `503`
+once before the plugin sends WAV.

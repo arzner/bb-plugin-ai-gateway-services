@@ -16,7 +16,11 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: npm test
+      - name: Tests (speed bounds strict on the runner)
+        run: npm test
+        env:
+          # Tight perfLimit() bounds (tests/helpers/perf.ts); AGENTS.md, "Test determinism".
+          BB_PERF_STRICT: "1"
       - run: npm run typecheck
       - name: Install the bb CLI the plugin targets
         run: npm install -g "bb-app@$(node -p "require('./package.json').engines.bb.replace(/^\D*/, '')")" --no-audit --no-fund
