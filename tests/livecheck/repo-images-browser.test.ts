@@ -73,6 +73,8 @@ describe.skipIf(!existsSync(CHROME))("Chrome behind the guard proxy", () => {
   let targetPort = 0;
   let otherPort = 0;
   let otherConnections = 0;
+  /** Every path the target served, in order. */
+  const targetPaths: string[] = [];
   let proxy: GuardProxy;
   let home: string;
   let browser: import("playwright-core").Browser;
@@ -85,6 +87,7 @@ describe.skipIf(!existsSync(CHROME))("Chrome behind the guard proxy", () => {
     other.on("upgrade", (req, socket: Socket) => acceptWebSocket(req, socket));
     otherPort = await listen(other);
     target = createServer((req, res) => {
+      targetPaths.push(req.url ?? "");
       if (req.url === "/sw.js") {
         res.writeHead(200, { "content-type": "text/javascript" });
         res.end(`self.addEventListener("install", (event) => event.waitUntil(fetch("http://127.0.0.1:${otherPort}/from-worker", { mode: "no-cors" }).catch(() => {})));`);
@@ -119,6 +122,9 @@ describe.skipIf(!existsSync(CHROME))("Chrome behind the guard proxy", () => {
       const results = (await (await tab.waitForFunction(() => (window as unknown as { done?: unknown }).done)).jsonValue()) as Record<string, string>;
       expect(results).toMatchObject({ own: "open", otherWs: "error", otherLocalhostWs: "error", otherFetch: "error" });
       expect(blocked.has(`http://127.0.0.1:${otherPort}`)).toBe(true);
+      // Service workers are blocked here: none was fetched, and none installed.
+      expect(targetPaths).not.toContain("/sw.js");
+      expect(["installed", "activating", "activated"]).not.toContain(results.worker);
     } finally {
       await context.close();
     }

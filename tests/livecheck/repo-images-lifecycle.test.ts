@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { KEPT_MARKER, keptProjectName, writeKeptMarker } from "../../tools/livecheck/kept-bb.js";
+import { proxyVariables, remoteBrowserVariables } from "../../tools/repo-images/checks.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -111,25 +112,48 @@ function fakeKeptBb(): { marker: string; runTmp: string } {
   return { marker, runTmp };
 }
 
+/** This process's environment without remote-browser and proxy variables: only a test that is about them sets them. */
+function baselineEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value === undefined || remoteBrowserVariables({ [name]: value }).length > 0 || proxyVariables({ [name]: value }).length > 0) continue;
+    env[name] = value;
+  }
+  return env;
+}
+
 function runRepoImages(args: string[], env: Record<string, string>) {
   const child = spawn(process.execPath, ["--import", path.join(ROOT, "tools", "register-ts.mjs"), path.join(ROOT, "tools", "repo-images.ts"), ...args], {
     cwd: ROOT,
-    env: { ...process.env, ...env },
+    env: { ...baselineEnv(), ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stdout = "";
   let stderr = "";
   child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
   child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
-  const exited = new Promise<number | null>((resolve) => child.on("exit", (code, signal) => resolve(code ?? (signal === null ? null : -1))));
-  return { child, exited, output: () => ({ stdout, stderr }) };
+  let exitCode: number | null | undefined;
+  const exited = new Promise<number | null>((resolve) =>
+    child.on("exit", (code, signal) => {
+      exitCode = code ?? (signal === null ? null : -1);
+      resolve(exitCode);
+    }),
+  );
+  /** Resolves once `predicate` holds; fails as soon as the script exits first. */
+  const until = async (predicate: () => boolean): Promise<void> => {
+    while (!predicate()) {
+      if (exitCode !== undefined) throw new Error(`repo-images exited (${exitCode}) first: ${stderr.trim().split("\n").slice(-3).join(" ")}`);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+  return { child, exited, until, output: () => ({ stdout, stderr }) };
 }
 
 describe("repo-images lifecycle", () => {
   it("on SIGINT during a bb CLI call stops the CLI and its child and deletes its temporary directory", async () => {
     const { marker, runTmp } = fakeKeptBb();
     const run = runRepoImages(["--marker", marker, "--shots", path.join(dir, "shots"), "--docs", path.join(dir, "docs")], { TMPDIR: runTmp });
-    await until(() => cliPids() !== null);
+    await run.until(() => cliPids() !== null);
     const [cli, child] = cliPids()!;
     expect(alive(cli!) && alive(child!)).toBe(true);
     expect(readdirSync(runTmp).filter((name) => name.startsWith("bb-aigws-repo-images-"))).toHaveLength(1);
@@ -141,9 +165,13 @@ describe("repo-images lifecycle", () => {
     expect(run.output().stdout).toContain("SIGINT: stopping");
   });
 
-  it.each(["SELENIUM_REMOTE_URL", "PW_TEST_CONNECT_WS_ENDPOINT"])("refuses to run with %s set, before it talks to any bb", async (name) => {
+  it.each([
+    ["SELENIUM_REMOTE_URL", "http://127.0.0.1:1/wd/hub"],
+    ["PW_TEST_CONNECT_WS_ENDPOINT", "ws://127.0.0.1:1/"],
+    ["NODE_USE_ENV_PROXY", "1"],
+  ])("refuses to run with %s set, before it talks to any bb", async (name, value) => {
     const { marker, runTmp } = fakeKeptBb();
-    const run = runRepoImages(["--marker", marker], { TMPDIR: runTmp, [name]: "http://127.0.0.1:1/wd/hub" });
+    const run = runRepoImages(["--marker", marker], { TMPDIR: runTmp, [name]: value });
     expect(await run.exited).toBe(1);
     expect(run.output().stderr).toContain(`refusing to run with ${name} set`);
     expect(requests).toBe(0);

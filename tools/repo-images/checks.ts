@@ -91,3 +91,13 @@ export function remoteBrowserVariables(env: NodeJS.ProcessEnv): string[] {
     .filter((name) => REMOTE_BROWSER_ENV.test(name) && env[name] !== undefined)
     .sort();
 }
+
+/** Proxy variables of Node's env proxy (Node 24) and of the tools it starts, in any case. */
+export const PROXY_ENV = /^(NODE_USE_ENV_PROXY|HTTPS?_PROXY|ALL_PROXY|NO_PROXY)$/iu;
+
+/** The names of proxy variables that are set in `env`. */
+export function proxyVariables(env: NodeJS.ProcessEnv): string[] {
+  return Object.keys(env)
+    .filter((name) => PROXY_ENV.test(name) && env[name] !== undefined)
+    .sort();
+}

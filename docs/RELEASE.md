@@ -49,13 +49,14 @@ npm run repo-images           # captures all six images from it
 `--chrome <path>` / `CHROME_PATH`) through `playwright-core`, a development
 dependency only.
 
-- **Which bb.** Once the throwaway bb has started and holds its demo project,
-  `--keep` writes `livecheck-report/kept-bb.json` (mode `0600`, written to a
+- **Which bb.** Once the throwaway bb has started, holds its demo project and
+  is still serving when the live check ends (launcher running, the pid in
+  `bb-app-runtime.json` alive, the server answering), `--keep` writes `livecheck-report/kept-bb.json` (mode `0600`, written to a
   new file and renamed into place, never through an existing file or
   symlink): the bb's port, its work and data directories and a random nonce,
   which is also in the name of the demo project (`livecheck-demo-<nonce>`). A
-  run that fails before that (a busy port, a start timeout) stops its bb and
-  leaves an earlier marker as it was. The script reads the marker (a regular
+  run that fails before that (a busy port, a start timeout, a bb that died)
+  stops its bb and leaves an earlier marker as it was. The script reads the marker (a regular
   file owned by you, mode `0600`), checks that the data directory's
   `bb-app-runtime.json` names the same port with a running pid, and refuses
   ports 38885-38887. Before anything that writes, the bb must list exactly
@@ -74,8 +75,11 @@ dependency only.
 - **Isolation.** The bb CLI and Chrome run with an allow-listed environment
   and the run's own empty HOME. The script refuses to run when a variable
   would make Playwright use a remote browser (`SELENIUM_REMOTE_URL`,
-  `PW_TEST_CONNECT_*`, `PLAYWRIGHT_SERVICE_*`, ...), and removes them before
-  it loads Playwright. The run owns its cleanup and its signals (Playwright's
+  `PW_TEST_CONNECT_*`, `PLAYWRIGHT_SERVICE_*`, ...) or `NODE_USE_ENV_PROXY`,
+  and removes them, and `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and
+  `NO_PROXY` (any case), before it loads Playwright or makes a request. Its
+  own connections use explicit direct agents, never the global agent or
+  `fetch()`. The run owns its cleanup and its signals (Playwright's
   own handlers are off): helper processes (killed by process group, also on
   a timeout), Chrome, the proxy, the demo gateway and the temporary directory
   end on every exit path, `SIGINT`, `SIGTERM` and `SIGHUP` included.

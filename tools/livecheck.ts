@@ -32,7 +32,7 @@ import { NO_FFMPEG_MESSAGE, startGateway, type Gateway, type GatewayRequest } fr
 import { checkChunks, longRecordings, parseTranscript, shortRecordings, writeRecording, type Recording } from "./livecheck/recordings.js";
 import { BUDGET_MS, BUDGET_SHARE, overBudget, Redactor, renderReport, writeReport, type Area, type Check } from "./livecheck/report.js";
 import { collectOutputs, scanFiles, type Exemption } from "./livecheck/leaks.js";
-import { KEPT_MARKER, keptProjectName, writeKeptMarker } from "./livecheck/kept-bb.js";
+import { KEPT_MARKER, keptProjectName, stillServing, writeKeptMarker } from "./livecheck/kept-bb.js";
 import { checkPort, DEFAULT_PORT, stopChildren, ThrowawayBb, which, type CliResult } from "./livecheck/throwaway-bb.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -815,11 +815,25 @@ async function runLive(): Promise<void> {
 // ---------------------------------------------------------------------------
 
 /**
- * --keep keeps bb only once it started and holds the demo project; a run that
- * fails before (a busy port, a start timeout) stops it as usual and leaves an
- * earlier marker as it was.
+ * --keep keeps bb (and writes its marker) only once it started, holds the
+ * demo project and is still serving at the end; otherwise bb is stopped as
+ * usual and an earlier marker is left as it was. Decided once.
  */
-const keepRunning = () => values.keep && mode === "mock" && demoProjectCreated;
+let keepVerdict: Promise<boolean> | null = null;
+function keepRunning(): Promise<boolean> {
+  keepVerdict ??= (async () => {
+    if (!values.keep || mode !== "mock" || bb === null) return false;
+    if (!demoProjectCreated) {
+      log("--keep: bb has no demo project (the run failed before), so it is stopped and no marker is written");
+      return false;
+    }
+    const reason = await stillServing(bb);
+    if (reason === null) return true;
+    log(`--keep: bb is not serving any more (${reason}), so it is stopped and the marker is left as it was`);
+    return false;
+  })();
+  return keepVerdict;
+}
 let exiting = false;
 
 /**
@@ -836,7 +850,7 @@ async function teardown(): Promise<boolean> {
     clean = false;
   }
   if (bb !== null) {
-    if (keepRunning()) {
+    if (await keepRunning()) {
       log(`bb is still running on ${bb.base} (data in ${bb.work}); the mock gateway ends with this run`);
       try {
         mkdirSync(values.out, { recursive: true });
@@ -860,7 +874,6 @@ async function teardown(): Promise<boolean> {
       // A clean environment: BB_CLI would re-exec into the working bb's CLI.
       log(`stop it with: env -i PATH="$PATH" HOME=${bb.home} ${process.execPath} ${join(bb.app, "dist", "bb-app.js")} stop --data-dir ${bb.dataDir}`);
     } else {
-      if (values.keep && mode === "mock") log("--keep: bb has no demo project (the run failed before), so it is stopped and no marker is written");
       let stopped = false;
       try {
         stopped = await bb.stop();
@@ -914,7 +927,7 @@ try {
   const owned = bb as ThrowawayBb | null;
   if (owned !== null && !exiting) {
     // bb stops first and keeps its files: the scan sees its shutdown output too.
-    if (keepRunning()) notes.push("--keep: bb is still running, so its shutdown output was not scanned");
+    if (await keepRunning()) notes.push("--keep: bb is still running, so its shutdown output was not scanned");
     else await owned.stop();
     try {
       scanForLeaks();

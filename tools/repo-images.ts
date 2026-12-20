@@ -54,7 +54,7 @@ import type { Browser, BrowserContext, Page } from "playwright-core";
 
 import { dataDirIdentity, holdsHost, holdsKeptProject, KEPT_MARKER, ownDirectory, readKeptMarker, type KeptMarker } from "./livecheck/kept-bb.js";
 import { allowListed, portInUse, run, stopChildren } from "./livecheck/throwaway-bb.js";
-import { checkBase, demoWav, findPrivate, privateValues, remoteBrowserVariables } from "./repo-images/checks.js";
+import { checkBase, demoWav, findPrivate, privateValues, proxyVariables, remoteBrowserVariables } from "./repo-images/checks.js";
 import { DEMO_REPLIES, startDemoGateway, type DemoGateway } from "./repo-images/demo-gateway.js";
 import { preflight, startGuardProxy, type GuardProxy } from "./repo-images/guard-proxy.js";
 
@@ -89,6 +89,16 @@ if (remote.length > 0) {
   console.error(`[repo-images] refusing to run with ${remote.join(", ")} set: Playwright would use a remote browser`);
   process.exit(1);
 }
+// NODE_USE_ENV_PROXY takes effect when Node starts, so removing it now would
+// not undo it: refused. Proxy variables are removed before any network call;
+// our own connections use explicit direct agents anyway.
+if (process.env.NODE_USE_ENV_PROXY !== undefined) {
+  console.error("[repo-images] refusing to run with NODE_USE_ENV_PROXY set: Node would send its requests through a proxy");
+  process.exit(1);
+}
+const proxied = proxyVariables(process.env);
+for (const name of proxied) delete process.env[name];
+if (proxied.length > 0) log(`ignoring ${proxied.join(", ")}: repo-images talks only to the local bb, directly`);
 const shown = (path: string) => (path.startsWith(ROOT + "/") ? path.slice(ROOT.length + 1) : path);
 
 // Everything the run starts; cleanup() ends all of it, on every exit path.

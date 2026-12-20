@@ -1,11 +1,13 @@
 // tools/repo-images.ts: the bb it may talk to (the --keep marker, the guard
 // proxy, the preflight), the text preflight, the demo recording and gateway.
 
+import { spawn, spawnSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { connect, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
@@ -17,10 +19,11 @@ import {
   keptProjectName,
   parseKeptMarker,
   readKeptMarker,
+  stillServing,
   writeKeptMarker,
   type KeptMarker,
 } from "../../tools/livecheck/kept-bb.js";
-import { checkBase, demoWav, findPrivate, privateValues, REFUSED_PORTS, remoteBrowserVariables } from "../../tools/repo-images/checks.js";
+import { checkBase, demoWav, findPrivate, privateValues, proxyVariables, REFUSED_PORTS, remoteBrowserVariables } from "../../tools/repo-images/checks.js";
 import { DEMO_REPLIES, promptKind, startDemoGateway } from "../../tools/repo-images/demo-gateway.js";
 import { preflight, startGuardProxy } from "../../tools/repo-images/guard-proxy.js";
 
@@ -178,7 +181,8 @@ describe("guard proxy and preflight", () => {
       expect(followed.status).toBe(502);
       expect(await followed.text()).toMatch(/redirects are refused/u);
       expect(elsewhere.hits()).toBe(0);
-      const live = await fetch(`${proxy.origin}/live`);
+      // The literal protected port: never followed, even by accident.
+      const live = await fetch(`${proxy.origin}/live`, { redirect: "manual" });
       expect(live.status).toBe(502);
       expect(live.headers.get("location")).toBeNull();
       expect(proxy.refused).toEqual(["GET /settings: 302", "GET /live: 302"]);
@@ -229,6 +233,74 @@ describe("guard proxy and preflight", () => {
       expect(await preflight(`http://127.0.0.1:${plain.port}`)).toBe(200);
     } finally {
       await plain.close();
+    }
+  });
+});
+
+describe("Node's env proxy", () => {
+  const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+  it("names the proxy variables in any case", () => {
+    expect(proxyVariables({ NODE_USE_ENV_PROXY: "1", http_proxy: "x", HTTPS_PROXY: "y", all_proxy: "z", No_Proxy: "w", PATH: "/usr/bin" })).toEqual([
+      "HTTPS_PROXY",
+      "NODE_USE_ENV_PROXY",
+      "No_Proxy",
+      "all_proxy",
+      "http_proxy",
+    ]);
+  });
+
+  /** Runs tests/helpers/env-proxy-child.ts with NODE_USE_ENV_PROXY=1 and HTTP_PROXY=<listener>. */
+  function child(mode: "control" | "guard", targetPort: number, proxyPort: number): Promise<Record<string, unknown>> {
+    const env: Record<string, string> = {};
+    for (const [name, value] of Object.entries(process.env)) if (value !== undefined && proxyVariables({ [name]: value }).length === 0) env[name] = value;
+    Object.assign(env, { NODE_USE_ENV_PROXY: "1", HTTP_PROXY: `http://127.0.0.1:${proxyPort}`, http_proxy: `http://127.0.0.1:${proxyPort}` });
+    const run = spawn(process.execPath, ["--import", path.join(ROOT, "tools", "register-ts.mjs"), path.join(ROOT, "tests", "helpers", "env-proxy-child.ts"), mode, String(targetPort)], {
+      cwd: ROOT,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    run.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
+    run.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
+    return new Promise((resolve, reject) =>
+      run.on("exit", (code) => (code === 0 ? resolve(JSON.parse(stdout.trim().split("\n").at(-1) ?? "{}") as Record<string, unknown>) : reject(new Error(`child exited ${code}: ${stderr}`)))),
+    );
+  }
+
+  it("never carries the preflight or the guard's upstream: the env proxy gets 0 connections", async () => {
+    const listener = createServer((_req, res) => {
+      res.writeHead(502);
+      res.end("env proxy");
+    });
+    let proxyConnections = 0;
+    listener.on("connection", () => (proxyConnections += 1));
+    listener.on("connect", (_req, socket: Socket) => socket.end("HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n"));
+    await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", () => resolve()));
+    const paths: string[] = [];
+    const target = createServer((req, res) => {
+      paths.push(req.url ?? "");
+      res.end("bb");
+    });
+    await new Promise<void>((resolve) => target.listen(0, "127.0.0.1", () => resolve()));
+    const proxyPort = (listener.address() as AddressInfo).port;
+    const targetPort = (target.address() as AddressInfo).port;
+    try {
+      // The control proves the env proxy is active in such a Node: a global fetch() goes there.
+      // (undici tunnels through the proxy with CONNECT, which the listener refuses: the fetch fails.)
+      await child("control", targetPort, proxyPort);
+      expect(proxyConnections).toBeGreaterThan(0);
+      expect(paths).toEqual([]);
+      proxyConnections = 0;
+      expect(await child("guard", targetPort, proxyPort)).toEqual({ preflight: 200, viaGuard: 200 });
+      expect(proxyConnections).toBe(0);
+      expect(paths).toEqual(["/", "/via-guard"]);
+    } finally {
+      for (const server of [listener, target]) {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
     }
   });
 });
@@ -304,5 +376,28 @@ describe("the --keep marker", () => {
     expect(() => dataDirIdentity(m.dataDir, "http://127.0.0.1:39906")).toThrow(/not http:\/\/127\.0\.0\.1:39906/u);
     await writeFile(path.join(m.dataDir, "bb-app-runtime.json"), JSON.stringify({ serverUrl: "http://127.0.0.1:38886", pid: process.pid }));
     expect(() => dataDirIdentity(m.dataDir, m.base)).toThrow(/38886/u);
+  });
+
+  it("keeps bb only while it is still serving: launcher running, runtime pid alive, server answering", async () => {
+    const m = marker(dir);
+    await mkdir(m.dataDir);
+    await writeFile(path.join(m.dataDir, "host-id"), "host_abc123\n");
+    const http = createServer((_req, res) => res.end("bb"));
+    await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", () => resolve()));
+    const base = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+    const runtime = (pid: number) => writeFile(path.join(m.dataDir, "bb-app-runtime.json"), JSON.stringify({ serverUrl: base, pid }));
+    try {
+      await runtime(process.pid);
+      expect(await stillServing({ base, dataDir: m.dataDir, launcherExited: null })).toBeNull();
+      expect(await stillServing({ base, dataDir: m.dataDir, launcherExited: "code 1" })).toMatch(/launcher exited \(code 1\)/u);
+      const gone = spawnSync(process.execPath, ["-e", ""]).pid;
+      await runtime(gone);
+      expect(await stillServing({ base, dataDir: m.dataDir, launcherExited: null })).toMatch(/is not running/u);
+      await runtime(process.pid);
+    } finally {
+      http.closeAllConnections();
+      await new Promise<void>((resolve) => http.close(() => resolve()));
+    }
+    expect(await stillServing({ base, dataDir: m.dataDir, launcherExited: null })).toMatch(/does not answer/u);
   });
 });

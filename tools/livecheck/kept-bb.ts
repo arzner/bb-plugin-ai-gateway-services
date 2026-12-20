@@ -6,6 +6,7 @@
 
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { Agent, request } from "node:http";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 
 import { z } from "zod";
@@ -125,6 +126,36 @@ export function dataDirIdentity(dataDir: string, base: string): { hostId: string
   const hostId = read("host-id").trim();
   if (!/^host_[0-9a-z]+$/u.test(hostId)) throw new Error("the data directory's host-id is not a bb host id");
   return { hostId, pid: runtime.pid };
+}
+
+/** True when `origin` answers `GET /` at all (any status), over a direct connection. */
+export function answers(origin: string, timeoutMs = 5000): Promise<boolean> {
+  const url = new URL(origin);
+  const agent = new Agent({ keepAlive: false });
+  return new Promise<boolean>((resolve) => {
+    const req = request({ host: url.hostname, port: url.port, path: "/", method: "GET", agent, timeout: timeoutMs }, (answer) => {
+      answer.resume();
+      resolve(true);
+    });
+    req.on("timeout", () => req.destroy());
+    req.on("error", () => resolve(false));
+    req.end();
+  }).finally(() => agent.destroy());
+}
+
+/**
+ * Why a bb that --keep would leave running is not serving any more, or null
+ * when it is: its launcher is still running, its data directory's
+ * `bb-app-runtime.json` names its base with a live pid, and it answers.
+ */
+export async function stillServing(bb: { base: string; dataDir: string; launcherExited: string | null }, timeoutMs = 5000): Promise<string | null> {
+  if (bb.launcherExited !== null) return `the bb launcher exited (${bb.launcherExited})`;
+  try {
+    dataDirIdentity(bb.dataDir, bb.base);
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+  return (await answers(bb.base, timeoutMs)) ? null : `${bb.base} does not answer`;
 }
 
 /** True when the machines a bb returned (`bb machine list --json`) include `hostId`. */
