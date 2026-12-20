@@ -1,6 +1,6 @@
-import { randomInt } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { randomBytes, randomInt } from "node:crypto";
+import { closeSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 
 import { portBindable, touchesLivePorts } from "../../tools/livecheck/throwaway-bb.js";
@@ -37,40 +37,131 @@ export function pairCandidate(ephemeral: [number, number] = ephemeralRange(), ra
   throw new Error(`no port outside the ephemeral range ${low}-${high} after ${MAX_ATTEMPTS} attempts`);
 }
 
+/** The environment variable that names the reservation directory (set in vitest.config.ts). */
+export const PORTS_DIR_ENV = "AIGWS_TEST_PORTS_DIR";
+
 /**
- * Where reservations live: the run's temporary directory, shared by all
- * workers of one vitest run (the SDK's global setup points TMPDIR at it and
- * removes it after the run).
+ * Where reservations live: one directory per user under the machine's
+ * temporary directory, shared by every vitest invocation of that user (the
+ * repro runs several at once). Inside vitest, TMPDIR points at a per-run
+ * sandbox, so vitest.config.ts resolves the path before the sandbox exists
+ * and hands it to the workers in PORTS_DIR_ENV.
  */
-export function reservationDir(): string {
-  return join(tmpdir(), "aigws-test-ports");
+export function reservationDir(source: NodeJS.ProcessEnv = process.env): string {
+  return source[PORTS_DIR_ENV] ?? join(tmpdir(), `aigws-test-ports-${userInfo().uid}`);
+}
+
+/** Creates `dir` (0700) or accepts it only as this user's private directory: no symlink, nobody else's, no group or world access. */
+function privateDir(dir: string): void {
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  const stat = lstatSync(dir);
+  const uid = process.getuid?.();
+  if (!stat.isDirectory() || (uid !== undefined && stat.uid !== uid) || (stat.mode & 0o077) !== 0) {
+    throw new Error(`${dir} is not a private directory of this user (a symlink, someone else's, or group/world accessible)`);
+  }
+}
+
+function running(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** A lock's owner pid and inode, or null when the lock is gone. */
+function lockOwner(file: string): { pid: number; ino: number } | null {
+  let fd: number;
+  try {
+    fd = openSync(file, "r");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  try {
+    return { ino: fstatSync(fd).ino, pid: Number(readFileSync(fd, "utf8")) };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Takes away a lock whose owner is dead: renamed aside atomically, so of
+ * several reclaimers only one moves it. One that moved a lock another
+ * reclaimer had just created (the inode differs from the stale one it
+ * read) links it back. True when the lock is gone and may be taken.
+ */
+function reclaimStale(file: string): boolean {
+  const owner = lockOwner(file);
+  if (owner === null) return true;
+  if (running(owner.pid)) return false;
+  const aside = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.stale`;
+  try {
+    renameSync(file, aside);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw error;
+  }
+  const moved = statSync(aside).ino;
+  if (moved !== owner.ino) {
+    try {
+      linkSync(aside, file);
+    } catch {}
+    rmSync(aside, { force: true });
+    return false;
+  }
+  rmSync(aside, { force: true });
+  return true;
+}
+
+/**
+ * Creates `file` holding this process's pid, complete from the first moment
+ * (written aside, then hard-linked into place: link fails when the lock
+ * exists). A lock of a dead process is reclaimed once.
+ */
+function lock(file: string): boolean {
+  const temp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  writeFileSync(temp, String(process.pid), { mode: 0o600, flag: "wx" });
+  try {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        linkSync(temp, file);
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+      if (!reclaimStale(file)) return false;
+    }
+    return false;
+  } finally {
+    rmSync(temp, { force: true });
+  }
 }
 
 /** Lock files this process holds, by pair port. */
 const held = new Map<number, string[]>();
 
 /**
- * Reserve both ports of a pair with one lock file each, created with O_EXCL:
- * exactly one caller of the run gets a port, and overlapping pairs
- * (port + 1 of one is the port of another) exclude each other. No stale
- * locks are reclaimed: a worker that dies keeps its ports for the rest of
- * the run, and the run's directory goes with it.
+ * Reserve both ports of a pair with one lock file each: exactly one process
+ * of this user gets a port, and overlapping pairs (port + 1 of one is the
+ * port of another) exclude each other. A process that dies without
+ * releasing leaves its locks; the next one to pick such a port reclaims it.
  */
 function reserve(port: number, dir: string): boolean {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  privateDir(dir);
   const files: string[] = [];
   for (const candidate of [port, port + 1]) {
     const file = join(dir, `${candidate}.lock`);
-    let fd: number;
-    try {
-      fd = openSync(file, "wx", 0o600);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    if (!lock(file)) {
       for (const own of files) rmSync(own, { force: true });
       return false;
     }
-    writeSync(fd, String(process.pid));
-    closeSync(fd);
     files.push(file);
   }
   held.set(port, files);
@@ -81,7 +172,10 @@ function reserve(port: number, dir: string): boolean {
 export function releasePortPair(port?: number): void {
   for (const [pair, files] of [...held]) {
     if (port !== undefined && pair !== port) continue;
-    for (const file of files) rmSync(file, { force: true });
+    for (const file of files) {
+      // Only a lock that is still this process's.
+      if (lockOwner(file)?.pid === process.pid) rmSync(file, { force: true });
+    }
     held.delete(pair);
   }
 }
@@ -95,9 +189,10 @@ process.once("exit", () => releasePortPair());
  * Picked outside the ephemeral range: a port the kernel may hand out can be
  * taken at any moment by some process's outgoing connection, and a listen on
  * it then fails with EADDRINUSE, although nothing listens there. Reserved
- * with lock files first, so concurrent workers of one run never get
- * overlapping pairs; then both ports are checked by binding them (a listener
- * of anything else, also of another run), not by connecting. A pair that
+ * with lock files first (`reservationDir()`), so no two test processes of
+ * this user get overlapping pairs, whichever vitest run they belong to; then
+ * both ports are checked by binding them (a listener of anything else), not
+ * by connecting. A pair that
  * touches the working bb's ports (38885-38887) is skipped before anything is
  * done with it. Gives up after MAX_ATTEMPTS candidates.
  */

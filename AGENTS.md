@@ -100,8 +100,10 @@ test proves.
   use a long X and `PROMPT_MS`.
 - A fake that listens on fixed ports takes them from `freePortPair()` in
   `tests/helpers/ports.ts` (outside the kernel's ephemeral range, reserved
-  against the other workers of the run, checked by binding; release with
-  `releasePortPair()`), never from `listen(0)` followed by a close.
+  with pid lock files shared by all of this user's vitest runs, checked by
+  binding; release with `releasePortPair()`), never from `listen(0)`
+  followed by a close. A start that still loses a port race is retried once
+  on a new pair (`onFreshPair()` in `tests/livecheck/lifecycle.test.ts`).
 - `testTimeout` and `hookTimeout` (60 s) only detect hangs.
 
 ## Never touch the bb you work in

@@ -145,6 +145,32 @@ async function until(predicate: () => boolean | Promise<boolean>, signal?: Abort
   while (signal?.aborted !== true && !(await predicate())) await new Promise((resolve) => setTimeout(resolve, 20));
 }
 
+/**
+ * A start of a fake bb that lost a port to another process after its pair was checked: bb's
+ * preflight refused it, or the fake's listen failed (the launcher then exits during the start).
+ */
+class LostPortRace extends Error {}
+const LOST_PORT_RACE = /is in use|EADDRINUSE|bb exited during start/u;
+
+/** bb.log of a throwaway bb: the fakes' processes write their errors there. */
+function bbLog(bb: ThrowawayBb): string {
+  return existsSync(bb.logPath) ? readFileSync(bb.logPath, "utf8").trim() : "";
+}
+
+/** Runs `start` on a freshly reserved pair; once more on a new pair when it lost a port race. */
+async function onFreshPair<T>(start: (port: number) => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    const port = await freePortPair();
+    try {
+      return await start(port);
+    } catch (error) {
+      if (!(error instanceof LostPortRace) || attempt > 1) throw error;
+      releasePortPair(port);
+      rmSync(path.join(fakeApp, "state.json"), { force: true });
+    }
+  }
+}
+
 async function nothingLeft(state: FakeState, port: number): Promise<void> {
   await until(() => !alive(state.launcher) && !alive(state.child));
   expect(await portInUse(port)).toBe(false);
@@ -162,7 +188,14 @@ function runLivecheck(args: string[], env: Record<string, string> = {}) {
   child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
   child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
   const exited = new Promise<number | null>((resolve) => child.on("exit", (code, signal) => resolve(code ?? (signal === null ? null : -1))));
-  return { child, exited, output: () => ({ stdout, stderr }) };
+  const output = () => ({ stdout, stderr });
+  /** Waits for the end; a run that lost a port race at the start throws LostPortRace. */
+  const finished = async (): Promise<number | null> => {
+    const code = await exited;
+    if (code === 1 && LOST_PORT_RACE.test(stdout + stderr)) throw new LostPortRace(`the live check lost a port race: ${JSON.stringify(output())}`);
+    return code;
+  };
+  return { child, exited, finished, output };
 }
 
 /** A fake npm: `root -g` names an empty directory, `install` starts a child and waits, recording both pids. */
@@ -185,13 +218,26 @@ function fakeNpm(): { bin: string; pids: () => number[] | null } {
 
 describe("the throwaway bb's lifecycle", () => {
   it("stops the whole process group after a startup timeout and deletes its files", async () => {
-    const port = await freePortPair();
     const saved = { BB_CLI: process.env.BB_CLI, OMNIROUTE_API_KEY: process.env.OMNIROUTE_API_KEY };
     process.env.BB_CLI = "/nonexistent/bb";
     process.env.OMNIROUTE_API_KEY = "sk-must-not-reach-bb";
-    const bb = await ThrowawayBb.prepare({ port, version: "0.0.0-fake", appDir: fakeApp, startTimeoutMs: 1500, log: () => {} });
+    let bb: ThrowawayBb;
+    let port: number;
     try {
-      await expect(bb.launch()).rejects.toThrow(/did not answer/u);
+      ({ bb, port } = await onFreshPair(async (port) => {
+        const bb = await ThrowawayBb.prepare({ port, version: "0.0.0-fake", appDir: fakeApp, startTimeoutMs: 1500, log: () => {} });
+        const failure = await bb.launch().then(
+          () => new Error("bb answered"),
+          (error: Error) => error,
+        );
+        if (LOST_PORT_RACE.test(`${failure.message}\n${bbLog(bb)}`)) {
+          await bb.stop();
+          bb.remove();
+          throw new LostPortRace(failure.message);
+        }
+        expect(failure.message).toMatch(/did not answer/u);
+        return { bb, port };
+      }));
       await until(() => readState() !== null);
     } finally {
       for (const [key, value] of Object.entries(saved)) {
@@ -242,20 +288,22 @@ describe("the throwaway bb's lifecycle", () => {
   });
 
   it("stops bb and deletes its files on SIGTERM while waiting for bb to answer", async () => {
-    const port = await freePortPair();
-    const run = runLivecheck(["--bb-app", fakeApp, "--port", String(port), "--start-timeout", "60", "--out", path.join(dir, "out")]);
-    // Until the host daemon port is really bound; a live check that ends first fails the test at once.
-    const raced = new AbortController();
-    try {
-      await Promise.race([
-        until(() => readState()?.hostDaemonBound === true && run.output().stdout.includes("starting on"), raced.signal),
-        run.exited.then((code) => {
-          if (!raced.signal.aborted) throw new Error(`the live check ended (${code}) before bb started: ${JSON.stringify(run.output())}`);
-        }),
-      ]);
-    } finally {
-      raced.abort();
-    }
+    const { run, port } = await onFreshPair(async (port) => {
+      const run = runLivecheck(["--bb-app", fakeApp, "--port", String(port), "--start-timeout", "60", "--out", path.join(dir, "out")]);
+      // Until the host daemon port is really bound; a live check that ends first fails the test at once.
+      const raced = new AbortController();
+      try {
+        await Promise.race([
+          until(() => readState()?.hostDaemonBound === true && run.output().stdout.includes("starting on"), raced.signal),
+          run.finished().then((code) => {
+            if (!raced.signal.aborted) throw new Error(`the live check ended (${code}) before bb started: ${JSON.stringify(run.output())}`);
+          }),
+        ]);
+      } finally {
+        raced.abort();
+      }
+      return { run, port };
+    });
     expect(await portInUse(port + 1)).toBe(true);
     const state = readState()!;
     run.child.kill("SIGTERM");
@@ -315,11 +363,13 @@ describe("the throwaway bb's lifecycle", () => {
   });
 
   it("still stops bb and fails when the start times out and the report cannot be written", async () => {
-    const port = await freePortPair();
     const out = path.join(dir, "not-a-directory");
     writeFileSync(out, "");
-    const run = runLivecheck(["--bb-app", fakeApp, "--port", String(port), "--start-timeout", "2", "--out", out]);
-    expect(await run.exited).toBe(1);
+    const { run, port, code } = await onFreshPair(async (port) => {
+      const run = runLivecheck(["--bb-app", fakeApp, "--port", String(port), "--start-timeout", "2", "--out", out]);
+      return { run, port, code: await run.finished() };
+    });
+    expect(code).toBe(1);
     expect(run.output().stderr).toContain("could not write the report");
     const state = readState()!;
     await nothingLeft(state, port);
@@ -365,10 +415,12 @@ describe("the throwaway bb's lifecycle", () => {
   });
 
   it("--keep with a bb that never answers stops it and writes no marker", async () => {
-    const port = await freePortPair();
     const out = path.join(dir, "out");
-    const run = runLivecheck(["--keep", "--bb-app", fakeApp, "--port", String(port), "--start-timeout", "2", "--out", out]);
-    expect(await run.exited).toBe(1);
+    const { run, port, code } = await onFreshPair(async (port) => {
+      const run = runLivecheck(["--keep", "--bb-app", fakeApp, "--port", String(port), "--start-timeout", "2", "--out", out]);
+      return { run, port, code: await run.finished() };
+    });
+    expect(code).toBe(1);
     expect(run.output().stdout).toContain("--keep: bb has no demo project");
     const state = readState()!;
     await nothingLeft(state, port);
@@ -376,25 +428,20 @@ describe("the throwaway bb's lifecycle", () => {
     expect(existsSync(path.dirname(state.dataDir))).toBe(false);
   });
 
-  /**
-   * A ThrowawayBb of the serving fake, started; its marker as --keep would write it. A start that
-   * fails with EADDRINUSE (another run bound a port after the pair was checked) gets one more pair.
-   */
+  /** A ThrowawayBb of the serving fake, started (on a new pair once, after a lost port race); its marker as --keep would write it. */
   async function servingBb(): Promise<{ bb: ThrowawayBb; port: number; marker: KeptMarker }> {
     writeFileSync(path.join(fakeApp, "dist", "bb-app.js"), SERVING_LAUNCHER);
-    for (let attempt = 1; ; attempt += 1) {
-      const port = await freePortPair();
+    return onFreshPair(async (port) => {
       const bb = await ThrowawayBb.prepare({ port, version: "0.0.0-fake", appDir: fakeApp, startTimeoutMs: 30_000, log: () => {} });
       try {
         await bb.launch();
       } catch (error) {
         // The fake's processes write to bb.log: a crash of the one that serves shows there.
-        const log = existsSync(bb.logPath) ? readFileSync(bb.logPath, "utf8").trim() : "";
+        const log = bbLog(bb);
         await bb.stop();
         bb.remove();
-        releasePortPair(port);
-        if (attempt === 1 && log.includes("EADDRINUSE")) continue;
-        throw new Error(`${(error as Error).message}; bb.log: ${log === "" ? "(empty)" : log}`);
+        const message = `${(error as Error).message}; bb.log: ${log === "" ? "(empty)" : log}`;
+        throw LOST_PORT_RACE.test(message) ? new LostPortRace(message) : new Error(message);
       }
       const nonce = "0a1b2c3d4e5f6789";
       return {
@@ -402,7 +449,7 @@ describe("the throwaway bb's lifecycle", () => {
         port,
         marker: { version: 1, base: bb.base, port, work: bb.work, dataDir: bb.dataDir, home: bb.home, app: fakeApp, nonce, project: { name: keptProjectName(nonce), path: path.join(bb.work, "demo") } },
       };
-    }
+    });
   }
 
   it("does not count a bb as serving when only its launcher died and the server still answers", async () => {
