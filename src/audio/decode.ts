@@ -6,7 +6,8 @@ import { demuxWebm } from "./containers/webm";
 import { AudioDecodeError, corrupt } from "./errors";
 import { containerForMimeType, normalizeMimeType, sniffContainer } from "./format";
 import { Resampler } from "./resample";
-import type { AudioCodec, AudioContainer, DemuxedTrack } from "./track";
+import { checkFormat, Timeline } from "./timeline";
+import { PADDING_TRIM_LIMIT_SECONDS, type AudioCodec, type AudioContainer, type DemuxedTrack } from "./track";
 import { demuxWav } from "./wav";
 
 /** Every decoded recording is 16 kHz mono 16-bit PCM, what speech-to-text gateways take. */
@@ -70,13 +71,26 @@ export function demuxAudio(bytes: Uint8Array, mimeType?: string | null): Demuxed
 }
 
 /** Yield to the event loop at least this often, so a long decode never stalls the BB server. */
-const YIELD_INTERVAL_MS = 15;
+export const YIELD_INTERVAL_MS = 15;
 
 function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-function tooLong(maxSeconds: number): AudioDecodeError {
+/** Runs between slices of synchronous work: yields when the slice is used up, and honours the signal. */
+export class Slicer {
+  private sliceStart = performance.now();
+  constructor(private readonly signal: AbortSignal | undefined) {}
+
+  async maybeYield(): Promise<void> {
+    if (performance.now() - this.sliceStart < YIELD_INTERVAL_MS) return;
+    await yieldToEventLoop();
+    this.signal?.throwIfAborted();
+    this.sliceStart = performance.now();
+  }
+}
+
+export function tooLong(maxSeconds: number): AudioDecodeError {
   const limit =
     maxSeconds < 120 ? `${Math.round(maxSeconds)} seconds` : `${Math.round((maxSeconds / 60) * 10) / 10} minutes`;
   return new AudioDecodeError("too_long", `The recording is longer than ${limit}.`);
@@ -84,46 +98,53 @@ function tooLong(maxSeconds: number): AudioDecodeError {
 
 /**
  * Decodes a recording to 16 kHz mono 16-bit PCM inside the plugin: no ffmpeg,
- * no native addons. Work is split into slices of about 15 ms with the event
- * loop free in between, and `signal` is honoured between slices.
+ * no native addons. Packets are read lazily and every packet counts against
+ * the length limit, so a hostile file cannot make us walk or allocate more
+ * than the limit allows. Work is split into slices of about 15 ms with the
+ * event loop free in between, and `signal` is honoured between slices.
  */
 export async function decodeAudio(bytes: Uint8Array, options: DecodeOptions = {}): Promise<DecodedAudio> {
   const { signal } = options;
   const maxSeconds = options.maxDurationSeconds ?? DEFAULT_MAX_DURATION_SECONDS;
   signal?.throwIfAborted();
   const track = demuxAudio(bytes, options.mimeType);
-  if (track.durationSeconds !== null && track.durationSeconds > maxSeconds + 1) throw tooLong(maxSeconds);
-  if (track.packets.length === 0) throw new AudioDecodeError("empty", "The recording contains no audio.");
+  checkFormat(track.sampleRate, track.channels);
+  if (track.headerDurationSeconds !== null && track.headerDurationSeconds > maxSeconds + 1) throw tooLong(maxSeconds);
 
   const sink = new PcmSink({
     trimStartSeconds: track.trimStartSeconds,
     maxSamples: Math.ceil(maxSeconds * PCM_SAMPLE_RATE),
-    expectedSamples: track.durationSeconds === null ? 0 : Math.ceil(track.durationSeconds * PCM_SAMPLE_RATE) + 4096,
+    expectedSamples:
+      track.headerDurationSeconds === null ? 0 : Math.ceil(track.headerDurationSeconds * PCM_SAMPLE_RATE) + 4096,
     onTooLong: () => tooLong(maxSeconds),
   });
+  sink.writeSilence(track.leadSeconds);
   const decoder = await createPacketDecoder(track);
+  const slicer = new Slicer(signal);
+  const timeline = new Timeline();
   try {
-    let sliceStart = performance.now();
-    const packets = track.packets;
-    for (let i = 0; i < packets.length; i++) {
-      const block = decoder.decode(packets[i]!);
-      if (block) sink.write(block);
-      if (performance.now() - sliceStart >= YIELD_INTERVAL_MS) {
-        await yieldToEventLoop();
-        signal?.throwIfAborted();
-        sliceStart = performance.now();
+    for (const step of track.packets()) {
+      if (step !== null) {
+        const gap = timeline.advance(step);
+        if (timeline.exceeds(maxSeconds + track.trimStartSeconds + 1)) throw tooLong(maxSeconds);
+        if (gap > 0) sink.writeGap(gap);
+        const block = decoder.decode(step.data);
+        if (block) sink.write(block, step.discardStartSeconds ?? 0, step.discardEndSeconds ?? 0);
       }
+      await slicer.maybeYield();
     }
     const tail = decoder.flush();
-    if (tail) sink.write(tail);
-    if (decoder.errors > Math.max(3, packets.length * 0.1)) {
-      throw corrupt(`The recording is damaged: ${decoder.errors} of ${packets.length} audio packets could not be decoded.`);
+    if (tail) sink.write(tail, 0, 0);
+    const packets = timeline.packetCount;
+    if (decoder.errors > Math.max(3, packets * 0.1)) {
+      throw corrupt(`The recording is damaged: ${decoder.errors} of ${packets} audio packets could not be decoded.`);
     }
   } finally {
     decoder.free();
   }
   signal?.throwIfAborted();
-  const samples = sink.finish(track.exactDurationSeconds);
+  if (timeline.packetCount === 0) throw new AudioDecodeError("empty", "The recording contains no audio.");
+  const samples = sink.finish(track.exactDurationSeconds, track.exactIsPadding ?? false);
   if (samples.length === 0) throw new AudioDecodeError("empty", "The recording contains no audio.");
   return {
     samples,
@@ -140,10 +161,14 @@ interface PcmSinkOptions {
   onTooLong: () => Error;
 }
 
+/** Silence is fed in pieces of at most this many input samples, so a long gap allocates little. */
+const SILENCE_PIECE = 16384;
+
 /**
  * Collects decoded blocks as 16 kHz mono Int16: mixes channels down, drops the
- * encoder priming, resamples, and stops once the length limit is passed, so
- * memory stays at 32 KB per second of audio whatever the source format.
+ * encoder priming and per-block discard padding, fills gaps with silence,
+ * resamples, and stops once the length limit would be passed, so memory stays
+ * at 32 KB per second of audio whatever the source format claims.
  */
 export class PcmSink {
   private out: Int16Array;
@@ -159,47 +184,87 @@ export class PcmSink {
     this.out = new Int16Array(initial);
   }
 
-  write(block: DecodedBlock): void {
+  /** Silence at the output rate (before any audio: an MP4 empty edit). */
+  writeSilence(seconds: number): void {
+    const count = Math.round(seconds * PCM_SAMPLE_RATE);
+    if (count <= 0) return;
+    this.ensure(count);
+    this.length += count; // the buffer is zero-filled
+  }
+
+  /** Silence for a gap between packets, at the current input rate so that it stays in order with the audio. */
+  writeGap(seconds: number): void {
+    // Check the limit before allocating anything for the gap.
+    this.ensure(Math.round(seconds * PCM_SAMPLE_RATE));
+    if (!this.resampler) {
+      this.writeSilence(seconds);
+      return;
+    }
+    let remaining = Math.round(seconds * this.rate);
+    while (remaining > 0) {
+      const piece = Math.min(remaining, SILENCE_PIECE);
+      this.append(this.resampler.process(new Float32Array(piece)));
+      remaining -= piece;
+    }
+  }
+
+  write(block: DecodedBlock, discardStartSeconds: number, discardEndSeconds: number): void {
     const channels = block.channels;
     const first = channels[0];
     if (!first || first.length === 0) return;
     if (block.sampleRate !== this.rate) {
+      checkFormat(block.sampleRate, channels.length);
       if (this.rate === 0) this.skip = Math.round(this.options.trimStartSeconds * block.sampleRate);
       else if (this.resampler) this.append(this.resampler.flush());
       this.rate = block.sampleRate;
       this.resampler = block.sampleRate === PCM_SAMPLE_RATE ? null : new Resampler(block.sampleRate, PCM_SAMPLE_RATE);
     }
     let mono = downmix(channels);
+    const dropStart = Math.min(mono.length, Math.round(discardStartSeconds * block.sampleRate));
+    const dropEnd = Math.min(mono.length - dropStart, Math.round(discardEndSeconds * block.sampleRate));
+    if (dropStart > 0 || dropEnd > 0) mono = mono.subarray(dropStart, mono.length - dropEnd);
     if (this.skip > 0) {
       const dropped = Math.min(this.skip, mono.length);
       this.skip -= dropped;
       mono = mono.subarray(dropped);
-      if (mono.length === 0) return;
     }
+    if (mono.length === 0) return;
     this.append(this.resampler ? this.resampler.process(mono) : mono);
   }
 
-  /** The samples so far, cut to `exactDurationSeconds` when the container states it. */
-  finish(exactDurationSeconds?: number): Int16Array {
+  /**
+   * The samples so far, cut to `exactDurationSeconds` when the container
+   * states it. A cut that only removes encoder padding is limited to
+   * PADDING_TRIM_LIMIT_SECONDS; a larger one means the header is wrong.
+   */
+  finish(exactDurationSeconds: number | undefined, exactIsPadding: boolean): Int16Array {
     if (this.resampler) {
       this.append(this.resampler.flush());
       this.resampler = null;
     }
     let length = this.length;
     if (exactDurationSeconds !== undefined) {
-      length = Math.min(length, Math.round(exactDurationSeconds * PCM_SAMPLE_RATE));
+      const exact = Math.round(exactDurationSeconds * PCM_SAMPLE_RATE);
+      if (exact < length && (!exactIsPadding || length - exact <= PADDING_TRIM_LIMIT_SECONDS * PCM_SAMPLE_RATE)) {
+        length = exact;
+      }
     }
     return this.out.slice(0, length);
   }
 
-  private append(block: Float32Array): void {
-    const needed = this.length + block.length;
+  /** Makes room for `count` more samples, or fails when they would pass the length limit. */
+  private ensure(count: number): void {
+    const needed = this.length + count;
     if (needed > this.options.maxSamples) throw this.options.onTooLong();
     if (needed > this.out.length) {
       const grown = new Int16Array(Math.min(this.options.maxSamples, Math.max(needed, this.out.length * 2)));
       grown.set(this.out.subarray(0, this.length));
       this.out = grown;
     }
+  }
+
+  private append(block: Float32Array): void {
+    this.ensure(block.length);
     const out = this.out;
     let k = this.length;
     for (let i = 0; i < block.length; i++) {

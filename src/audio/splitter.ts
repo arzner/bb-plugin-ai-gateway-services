@@ -24,6 +24,9 @@ export interface SplitOptions {
   windowSeconds?: number | undefined;
 }
 
+/** The gateway's 120 s limit, less a margin: no chunk may be longer, whatever the options say. */
+export const SPLIT_MAX_SECONDS = 110;
+
 type ResolvedSplitOptions = { [K in keyof SplitOptions]-?: Exclude<SplitOptions[K], undefined> };
 
 export const SPLIT_DEFAULTS = {
@@ -77,12 +80,8 @@ function percentile(sorted: Float32Array, fraction: number): number {
   return sorted[Math.min(sorted.length - 1, Math.floor(fraction * sorted.length))]!;
 }
 
-/** Measures the recording in RMS windows and derives its silence threshold. */
-export function analyzeSilence(samples: Int16Array, sampleRate = 16000, windowSeconds = 0.05): SilenceAnalysis {
-  const windowSize = Math.max(1, Math.round(sampleRate * windowSeconds));
-  const count = Math.ceil(samples.length / windowSize);
-  const levels = new Float32Array(count);
-  for (let w = 0; w < count; w++) {
+function windowLevels(samples: Int16Array, windowSize: number, levels: Float32Array, from: number, to: number): void {
+  for (let w = from; w < to; w++) {
     const start = w * windowSize;
     const end = Math.min(samples.length, start + windowSize);
     let energy = 0;
@@ -90,6 +89,9 @@ export function analyzeSilence(samples: Int16Array, sampleRate = 16000, windowSe
     const rms = Math.sqrt(energy / (end - start)) / 32768;
     levels[w] = rms > 0 ? Math.max(FLOOR_DB, 20 * Math.log10(rms)) : FLOOR_DB;
   }
+}
+
+function thresholds(levels: Float32Array, windowSize: number, windowSeconds: number): SilenceAnalysis {
   // Digital silence (exact zeros, common at the start of a recording) says nothing about the room.
   const audible = levels.filter((level) => level > DIGITAL_SILENCE_DB);
   const measured = audible.length > 0 ? audible : levels;
@@ -114,6 +116,31 @@ export function analyzeSilence(samples: Int16Array, sampleRate = 16000, windowSe
   return { windowSize, levels, noiseFloorDb, speechLevelDb, thresholdDb };
 }
 
+/** Measures the recording in RMS windows and derives its silence threshold. */
+export function analyzeSilence(samples: Int16Array, sampleRate = 16000, windowSeconds = 0.05): SilenceAnalysis {
+  const windowSize = Math.max(1, Math.round(sampleRate * windowSeconds));
+  const levels = new Float32Array(Math.ceil(samples.length / windowSize));
+  windowLevels(samples, windowSize, levels, 0, levels.length);
+  return thresholds(levels, windowSize, windowSeconds);
+}
+
+/** `analyzeSilence` in slices of 10 s of audio, yielding to the event loop between them. */
+async function analyzeSilenceInSlices(
+  samples: Int16Array,
+  sampleRate: number,
+  windowSeconds: number,
+  between: () => Promise<void>,
+): Promise<SilenceAnalysis> {
+  const windowSize = Math.max(1, Math.round(sampleRate * windowSeconds));
+  const levels = new Float32Array(Math.ceil(samples.length / windowSize));
+  const step = Math.max(1, Math.round(10 / windowSeconds));
+  for (let w = 0; w < levels.length; w += step) {
+    windowLevels(samples, windowSize, levels, w, Math.min(levels.length, w + step));
+    await between();
+  }
+  return thresholds(levels, windowSize, windowSeconds);
+}
+
 interface Cut {
   position: number;
   kind: CutKind;
@@ -122,7 +149,8 @@ interface Cut {
 /**
  * The core of a run of quiet windows [start, end): the stretch around its
  * quietest window that stays within CORE_DB of it. A run can begin or end in
- * soft speech just under the threshold; the core is the pause itself.
+ * soft speech just under the threshold; the cut goes in the middle of the
+ * core, and the core's level ranks the run against other pauses.
  */
 function pauseCore(
   levels: Float32Array,
@@ -168,8 +196,9 @@ function findCut(analysis: SilenceAnalysis, cursor: number, options: ResolvedSpl
       continue;
     }
     if (runStart >= 0) {
-      const candidate = pauseCore(levels, runStart, w, windowSize);
-      if (candidate.length >= minRun) {
+      // The whole quiet run must last 250 ms; its core only ranks it and places the cut.
+      if (w - runStart >= minRun) {
+        const candidate = pauseCore(levels, runStart, w, windowSize);
         candidates.push(candidate);
         if (!best || candidate.level < best.level) best = candidate;
       }
@@ -230,19 +259,14 @@ function resolveOptions(options: SplitOptions): ResolvedSplitOptions {
   if (!(minSeconds > 0 && minSeconds <= targetSeconds && targetSeconds <= maxSeconds)) {
     throw new RangeError("Split options need 0 < minSeconds <= targetSeconds <= maxSeconds.");
   }
+  if (maxSeconds > SPLIT_MAX_SECONDS) throw new RangeError(`maxSeconds may not exceed ${SPLIT_MAX_SECONDS} s.`);
   if (maxSeconds * sampleRate < 2 * windowSeconds * sampleRate) throw new RangeError("maxSeconds is too short.");
   return resolved;
 }
 
-/**
- * Splits 16 kHz mono PCM into contiguous chunks of at most `maxSeconds`
- * (110 s), cut in pauses. The chunks cover every sample exactly once.
- */
-export function splitPcm(samples: Int16Array, options: SplitOptions = {}): PcmChunk[] {
-  const resolved = resolveOptions(options);
+function cutChunks(samples: Int16Array, analysis: SilenceAnalysis, resolved: ResolvedSplitOptions): PcmChunk[] {
   const rate = resolved.sampleRate;
   const maxSamples = Math.floor(resolved.maxSeconds * rate);
-  const analysis = analyzeSilence(samples, rate, resolved.windowSeconds);
   const chunks: PcmChunk[] = [];
   let cursor = 0;
   while (cursor < samples.length) {
@@ -264,6 +288,27 @@ export function splitPcm(samples: Int16Array, options: SplitOptions = {}): PcmCh
     cursor = end;
   }
   return chunks;
+}
+
+/**
+ * Splits 16 kHz mono PCM into contiguous chunks of at most `maxSeconds`
+ * (110 s, also the most it may be set to), cut in pauses. The chunks cover
+ * every sample exactly once.
+ */
+export function splitPcm(samples: Int16Array, options: SplitOptions = {}): PcmChunk[] {
+  const resolved = resolveOptions(options);
+  return cutChunks(samples, analyzeSilence(samples, resolved.sampleRate, resolved.windowSeconds), resolved);
+}
+
+/** `splitPcm` with the silence analysis done in slices; `between` runs between them (yield, check a signal). */
+export async function splitPcmInSlices(
+  samples: Int16Array,
+  options: SplitOptions,
+  between: () => Promise<void>,
+): Promise<PcmChunk[]> {
+  const resolved = resolveOptions(options);
+  const analysis = await analyzeSilenceInSlices(samples, resolved.sampleRate, resolved.windowSeconds, between);
+  return cutChunks(samples, analysis, resolved);
 }
 
 export interface WavChunk {

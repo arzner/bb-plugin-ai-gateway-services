@@ -6,6 +6,7 @@
 // rather than skipped, so their size is never needed, and the IDs of their
 // children never collide with top-level IDs.
 
+import { parseMp3Header } from "@ts-audio/mp3";
 import { ascii } from "../bytes";
 import { AudioDecodeError, corrupt, unsupportedCodec } from "../errors";
 import {
@@ -18,6 +19,8 @@ import {
   type AudioCodec,
   type DemuxedTrack,
   type OpusConfig,
+  type Packet,
+  type PacketStep,
   type PcmFormat,
 } from "../track";
 
@@ -46,7 +49,13 @@ const ID = {
   SimpleBlock: 0xa3,
   BlockGroup: 0xa0,
   Block: 0xa1,
+  DiscardPadding: 0x75a2,
 } as const;
+
+/** More tracks than any recording has; a file with more is not a voice note. */
+const MAX_TRACK_ENTRIES = 64;
+/** Report progress to the consumer after stepping over this many elements. */
+const PROGRESS_INTERVAL = 256;
 
 const TRACK_TYPE_AUDIO = 2;
 
@@ -92,6 +101,13 @@ function readUint(bytes: Uint8Array, start: number, size: number): number {
   let value = 0;
   for (let i = 0; i < size; i++) value = value * 256 + bytes[start + i]!;
   return value;
+}
+
+/** A signed EBML integer of 1 to 8 bytes (exact up to 2^53 in magnitude). */
+function readInt(bytes: Uint8Array, start: number, size: number): number {
+  if (size < 1 || size > 8) return 0;
+  const value = readUint(bytes, start, size);
+  return bytes[start]! & 0x80 ? value - 2 ** (8 * size) : value;
 }
 
 function readFloat(bytes: Uint8Array, start: number, size: number): number {
@@ -174,27 +190,22 @@ function readTrackEntry(bytes: Uint8Array, start: number, end: number): TrackEnt
   return entry;
 }
 
-interface BlockList {
-  frames: Uint8Array[];
-  /** Block timestamps in TimecodeScale units, one per frame (laced frames share their block's). */
-  times: number[];
-}
-
-/** Splits a Block / SimpleBlock body into its frames. Returns null when it is malformed. */
+/** Splits a Block / SimpleBlock of the given track into its frames; null for other tracks or a malformed block. */
 function readBlock(
   bytes: Uint8Array,
   start: number,
   end: number,
-): { track: number; relativeTime: number; frames: Uint8Array[] } | null {
+  trackNumber: number,
+): { relativeTime: number; frames: Uint8Array[] } | null {
   const track = readVint(bytes, start, false);
-  if (!track || start + track.length + 3 > end) return null;
+  if (!track || track.value !== trackNumber || start + track.length + 3 > end) return null;
   let pos = start + track.length;
   const raw = (bytes[pos]! << 8) | bytes[pos + 1]!;
   const relativeTime = raw >= 0x8000 ? raw - 0x10000 : raw;
   const flags = bytes[pos + 2]!;
   pos += 3;
   const lacing = (flags >> 1) & 3;
-  if (lacing === 0) return { track: track.value, relativeTime, frames: [bytes.subarray(pos, end)] };
+  if (lacing === 0) return { relativeTime, frames: [bytes.subarray(pos, end)] };
   if (pos >= end) return null;
   const count = bytes[pos++]! + 1;
   const sizes: number[] = [];
@@ -236,7 +247,7 @@ function readBlock(
   }
   if (pos > end) return null;
   frames.push(bytes.subarray(pos, end));
-  return { track: track.value, relativeTime, frames };
+  return { relativeTime, frames };
 }
 
 function pcmFormatFor(entry: TrackEntry): PcmFormat {
@@ -271,87 +282,54 @@ function codecOf(codecId: string): AudioCodec | null {
   return null;
 }
 
-/** Reads the first decodable audio track of a WebM / Matroska file. */
-export function demuxWebm(bytes: Uint8Array): DemuxedTrack {
-  const first = readElementHeader(bytes, 0);
-  if (!first || first.id !== ID.EBML) {
-    throw new AudioDecodeError("unsupported_format", "The recording is not a WebM file.");
-  }
-
+/** Track entries and the timecode scale, read up to the first Cluster after the Tracks element. */
+function readHeaders(bytes: Uint8Array): { timecodeScale: number; tracks: TrackEntry[] } {
   let timecodeScale = 1_000_000;
-  let infoDuration = 0;
   let tracks: TrackEntry[] | null = null;
-  let clusterTime = 0;
-  const blocks = new Map<number, BlockList>();
-
-  const addBlock = (start: number, end: number) => {
-    const block = readBlock(bytes, start, end);
-    if (!block) return;
-    let list = blocks.get(block.track);
-    if (!list) {
-      list = { frames: [], times: [] };
-      blocks.set(block.track, list);
-    }
-    const time = clusterTime + block.relativeTime;
-    for (const frame of block.frames) {
-      list.frames.push(frame);
-      list.times.push(time);
-    }
-  };
-
   let pos = 0;
   while (pos < bytes.length) {
     const header = readElementHeader(bytes, pos);
     if (!header) break;
     const { id, size, dataStart } = header;
     if (id === ID.Segment || id === ID.Cluster) {
-      // Enter: the children follow, whatever the declared size.
-      if (id === ID.Cluster) clusterTime = 0;
+      if (id === ID.Cluster && tracks) break;
       pos = dataStart;
       continue;
     }
-    if (size < 0) break; // an unknown-size element we cannot step over
+    if (size < 0) break;
     const dataEnd = dataStart + size;
-    if (dataEnd > bytes.length) break; // truncated recording: keep what came before
-    switch (id) {
-      case ID.Info:
-        forEachChild(bytes, dataStart, dataEnd, (cid, s, e) => {
-          if (cid === ID.TimecodeScale) timecodeScale = readUint(bytes, s, e - s) || 1_000_000;
-          else if (cid === ID.Duration) infoDuration = readFloat(bytes, s, e - s);
-        });
-        break;
-      case ID.Tracks:
-        if (!tracks) {
-          const found: TrackEntry[] = [];
-          forEachChild(bytes, dataStart, dataEnd, (cid, s, e) => {
-            if (cid === ID.TrackEntry) found.push(readTrackEntry(bytes, s, e));
-          });
-          tracks = found;
-        }
-        break;
-      case ID.Timecode:
-        clusterTime = readUint(bytes, dataStart, size);
-        break;
-      case ID.SimpleBlock:
-        addBlock(dataStart, dataEnd);
-        break;
-      case ID.BlockGroup:
-        forEachChild(bytes, dataStart, dataEnd, (cid, s, e) => {
-          if (cid === ID.Block) addBlock(s, e);
-        });
-        break;
+    if (dataEnd > bytes.length) break;
+    if (id === ID.Info) {
+      forEachChild(bytes, dataStart, dataEnd, (cid, s, e) => {
+        if (cid === ID.TimecodeScale) timecodeScale = readUint(bytes, s, e - s) || 1_000_000;
+      });
+    } else if (id === ID.Tracks && !tracks) {
+      const found: TrackEntry[] = [];
+      forEachChild(bytes, dataStart, dataEnd, (cid, s, e) => {
+        if (cid !== ID.TrackEntry) return;
+        if (found.length >= MAX_TRACK_ENTRIES) throw corrupt("The WebM file declares too many tracks.");
+        found.push(readTrackEntry(bytes, s, e));
+      });
+      tracks = found;
     }
     pos = dataEnd;
   }
+  return { timecodeScale, tracks: tracks ?? [] };
+}
 
-  const trackList: TrackEntry[] = tracks ?? [];
-  const audio = trackList.filter((t) => t.type === TRACK_TYPE_AUDIO || (t.type === 0 && t.codecId.startsWith("A_")));
+/** Reads the first decodable audio track of a WebM / Matroska file. */
+export function demuxWebm(bytes: Uint8Array): DemuxedTrack {
+  const first = readElementHeader(bytes, 0);
+  if (!first || first.id !== ID.EBML) {
+    throw new AudioDecodeError("unsupported_format", "The recording is not a WebM file.");
+  }
+  const { timecodeScale, tracks } = readHeaders(bytes);
+  const audio = tracks.filter((t) => t.type === TRACK_TYPE_AUDIO || (t.type === 0 && t.codecId.startsWith("A_")));
   if (audio.length === 0) throw corrupt("The WebM file has no audio track.");
   const entry = audio.find((t) => codecOf(t.codecId) !== null);
   if (!entry) throw unsupportedCodec(`The WebM audio codec ${audio[0]?.codecId || "(none)"} is not supported.`);
   if (entry.encoded) throw unsupportedCodec("Compressed or encrypted WebM tracks are not supported.");
   const codec = codecOf(entry.codecId) as AudioCodec;
-  const list = blocks.get(entry.number) ?? { frames: [], times: [] };
 
   let opus: OpusConfig | undefined;
   let pcm: PcmFormat | undefined;
@@ -373,7 +351,10 @@ export function demuxWebm(bytes: Uint8Array): DemuxedTrack {
     throw corrupt("The WebM Vorbis track has no codec headers.");
   }
 
-  const track: DemuxedTrack = {
+  const frameSeconds = frameDuration(codec, sampleRate, channels, pcm, codecPrivate);
+  const secondsPerTick = timecodeScale / 1e9;
+  const trackNumber = entry.number;
+  return {
     container: "webm",
     codec,
     sampleRate,
@@ -381,44 +362,124 @@ export function demuxWebm(bytes: Uint8Array): DemuxedTrack {
     codecPrivate,
     opus,
     pcm,
-    packets: list.frames,
+    packets: () => blockPackets(bytes, trackNumber, secondsPerTick, frameSeconds),
     trimStartSeconds,
-    durationSeconds: null,
+    leadSeconds: 0,
+    headerDurationSeconds: null,
   };
-  track.durationSeconds = webmDuration(track, list, timecodeScale, infoDuration);
-  return track;
 }
 
-function webmDuration(track: DemuxedTrack, list: BlockList, timecodeScale: number, infoDuration: number): number | null {
-  const fromPackets = summedPacketSeconds(track);
-  if (fromPackets !== null) return Math.max(0, fromPackets - track.trimStartSeconds);
-  if (infoDuration > 0) return Math.max(0, (infoDuration * timecodeScale) / 1e9 - track.trimStartSeconds);
-  const n = list.times.length;
-  if (n === 0) return 0;
-  // Vorbis: block timestamps, plus the average spacing for the last block.
-  const span = ((list.times[n - 1]! - list.times[0]!) * timecodeScale) / 1e9;
-  return n > 1 ? span + span / (n - 1) : null;
-}
-
-/** Duration from packet sizes or headers where the codec allows it without decoding. */
-function summedPacketSeconds(track: DemuxedTrack): number | null {
-  switch (track.codec) {
-    case "opus": {
-      let samples = 0;
-      for (const packet of track.packets) samples += opusPacketSamples(packet);
-      return samples / 48000;
-    }
+/** Seconds one frame decodes to, from its bytes; null for Vorbis, whose frames say so only once decoded. */
+function frameDuration(
+  codec: AudioCodec,
+  sampleRate: number,
+  channels: number,
+  pcm: PcmFormat | undefined,
+  codecPrivate: Uint8Array | undefined,
+): (frame: Uint8Array) => number | null {
+  switch (codec) {
+    case "opus":
+      return (frame) => opusPacketSamples(frame) / 48000;
     case "pcm": {
-      const frameBytes = pcmFrameBytes(track.pcm as PcmFormat, track.channels);
-      let bytes = 0;
-      for (const packet of track.packets) bytes += packet.length;
-      return Math.floor(bytes / frameBytes) / track.sampleRate;
+      const frameBytes = pcmFrameBytes(pcm as PcmFormat, channels);
+      return (frame) => frame.length / frameBytes / sampleRate;
     }
     case "aac": {
-      const frame = aacFrameSeconds(track.codecPrivate);
-      return frame === null ? null : track.packets.length * frame;
+      const seconds = aacFrameSeconds(codecPrivate) ?? 1024 / sampleRate;
+      return () => seconds;
     }
-    default:
-      return null;
+    case "mp3":
+      return (frame) => {
+        const header = parseMp3Header(frame, 0);
+        return header ? header.samples / header.sampleRate : 1152 / sampleRate;
+      };
+    case "vorbis":
+      return () => null;
+  }
+}
+
+/**
+ * The selected track's frames, walking the file flatly. Laced frames get
+ * their block's time plus the frames before them; DiscardPadding goes on the
+ * first (negative) or last (positive) frame of its block. Vorbis frames only
+ * learn their length from the next block's time, so a block is held back
+ * until then.
+ */
+function* blockPackets(
+  bytes: Uint8Array,
+  trackNumber: number,
+  secondsPerTick: number,
+  frameSeconds: (frame: Uint8Array) => number | null,
+): Generator<PacketStep, void, undefined> {
+  let held: Packet[] = [];
+  let heldTime = 0;
+  let spacing = 0;
+  let blocks = 0;
+  let firstTime: number | null = null;
+
+  function* emit(frames: Uint8Array[], blockTime: number, discardPaddingNs: number): Generator<PacketStep, void, undefined> {
+    const packets: Packet[] = [];
+    let time: number | null = blockTime;
+    for (const data of frames) {
+      const seconds = frameSeconds(data);
+      packets.push({ data, time, seconds });
+      time = time !== null && seconds !== null ? time + seconds : null;
+    }
+    if (discardPaddingNs > 0) packets[packets.length - 1]!.discardEndSeconds = discardPaddingNs / 1e9;
+    else if (discardPaddingNs < 0) packets[0]!.discardStartSeconds = -discardPaddingNs / 1e9;
+    if (packets[0]!.seconds !== null) {
+      yield* packets;
+      return;
+    }
+    // Vorbis: release the previous block now that its length is known.
+    if (held.length > 0) {
+      const length = Math.max(0, blockTime - heldTime);
+      held[held.length - 1]!.seconds = length;
+      yield* held;
+    }
+    firstTime ??= blockTime;
+    blocks++;
+    spacing = blocks > 1 ? (blockTime - firstTime) / (blocks - 1) : 0;
+    held = packets.map((p) => ({ ...p, time: null, seconds: 0 }));
+    held[0]!.time = blockTime;
+    heldTime = blockTime;
+  }
+
+  let pos = 0;
+  let clusterTime = 0;
+  let steps = 0;
+  while (pos < bytes.length) {
+    const header = readElementHeader(bytes, pos);
+    if (!header) break;
+    const { id, size, dataStart } = header;
+    if (id === ID.Segment || id === ID.Cluster) {
+      if (id === ID.Cluster) clusterTime = 0;
+      pos = dataStart;
+      continue;
+    }
+    if (size < 0) break; // an unknown-size element we cannot step over
+    const dataEnd = dataStart + size;
+    if (dataEnd > bytes.length) break; // truncated recording: keep what came before
+    if (id === ID.Timecode) {
+      clusterTime = readUint(bytes, dataStart, size);
+    } else if (id === ID.SimpleBlock) {
+      const block = readBlock(bytes, dataStart, dataEnd, trackNumber);
+      if (block) yield* emit(block.frames, (clusterTime + block.relativeTime) * secondsPerTick, 0);
+    } else if (id === ID.BlockGroup) {
+      let block: ReturnType<typeof readBlock> = null;
+      let discardPadding = 0;
+      forEachChild(bytes, dataStart, dataEnd, (cid, s, e) => {
+        if (cid === ID.Block) block = readBlock(bytes, s, e, trackNumber);
+        else if (cid === ID.DiscardPadding) discardPadding = readInt(bytes, s, e - s);
+      });
+      const found = block as ReturnType<typeof readBlock>;
+      if (found) yield* emit(found.frames, (clusterTime + found.relativeTime) * secondsPerTick, discardPadding);
+    }
+    pos = dataEnd;
+    if (++steps % PROGRESS_INTERVAL === 0) yield null;
+  }
+  if (held.length > 0) {
+    held[held.length - 1]!.seconds = spacing;
+    yield* held;
   }
 }

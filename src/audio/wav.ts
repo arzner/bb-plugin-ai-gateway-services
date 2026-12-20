@@ -103,7 +103,7 @@ export function wavDurationSeconds(bytes: Uint8Array): number {
 /** About one second of frames per block keeps decoding interruptible without per-sample calls. */
 const WAV_BLOCK_FRAMES = 16384;
 
-/** A WAV file as a PCM track: its sample data split into blocks of whole frames. */
+/** A WAV file as a PCM track: its sample data in blocks of whole frames, produced lazily. */
 export function demuxWav(bytes: Uint8Array): DemuxedTrack {
   const info = parseWavHeader(bytes);
   const pcm: PcmFormat = {
@@ -113,20 +113,22 @@ export function demuxWav(bytes: Uint8Array): DemuxedTrack {
     unsigned8: true,
   };
   const blockBytes = WAV_BLOCK_FRAMES * info.blockAlign;
-  const packets: Uint8Array[] = [];
   const end = info.dataOffset + info.dataBytes;
-  for (let offset = info.dataOffset; offset < end; offset += blockBytes) {
-    packets.push(bytes.subarray(offset, Math.min(end, offset + blockBytes)));
-  }
   return {
     container: "wav",
     codec: "pcm",
     sampleRate: info.sampleRate,
     channels: info.channels,
     pcm,
-    packets,
+    *packets() {
+      for (let offset = info.dataOffset; offset < end; offset += blockBytes) {
+        const data = bytes.subarray(offset, Math.min(end, offset + blockBytes));
+        yield { data, time: null, seconds: data.length / info.blockAlign / info.sampleRate };
+      }
+    },
     trimStartSeconds: 0,
-    durationSeconds: info.durationSeconds,
+    leadSeconds: 0,
+    headerDurationSeconds: info.durationSeconds,
   };
 }
 

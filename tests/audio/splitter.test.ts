@@ -116,6 +116,16 @@ describe("splitPcm", () => {
     expect(first.end / RATE).toBeLessThan(100);
   });
 
+  it("qualifies a pause by its whole length, not by its quietest core", () => {
+    // A 1 s pause whose quietest part is one 50 ms window of digital silence, and a 150 ms dip later.
+    const signal = speechLike(RATE, 200, [[0, 85], [86, 100], [100.15, 200]], 32);
+    signal.fill(0, Math.round(85.5 * RATE), Math.round(85.55 * RATE));
+    const first = splitPcm(toInt16(signal))[0]!;
+    expect(first.cut).toBe("silence");
+    expect(first.end / RATE).toBeGreaterThan(85);
+    expect(first.end / RATE).toBeLessThan(86);
+  });
+
   it("flags chunks that hold nothing but room noise", () => {
     const samples = toInt16(speechLike(RATE, 330, [[1, 100], [260, 329]], 27));
     const chunks = splitPcm(samples);

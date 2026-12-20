@@ -11,6 +11,7 @@ import {
   buildWebm,
   concat,
   fixture,
+  packetData,
   packetPools,
   pausedSchedule,
   pausesOf,
@@ -42,7 +43,7 @@ const CASES: Case[] = [
     tolerance: 0.07,
     build: () => {
       const track = opusTrack();
-      const packets = scheduledPackets(packetPools(track.packets, 0.06), 0.06, SPEECH, DURATION);
+      const packets = scheduledPackets(packetPools(packetData(track), 0.06), 0.06, SPEECH, DURATION);
       const bytes = buildWebm({ codecId: "A_OPUS", codecPrivate: track.codecPrivate, sampleRate: 48000, channels: 1, frameMs: 60, frames: packets });
       return { bytes, mimeType: "audio/webm;codecs=opus" };
     },
@@ -54,7 +55,7 @@ const CASES: Case[] = [
     build: () => {
       const track = demuxAudio(fixture("aac-lc-48k-mono.m4a"));
       const frame = 1024 / 48000;
-      const packets = scheduledPackets(packetPools(track.packets, frame, -frame), frame, SPEECH, DURATION);
+      const packets = scheduledPackets(packetPools(packetData(track), frame, -frame), frame, SPEECH, DURATION);
       const bytes = buildFragmentedMp4({ audioSpecificConfig: track.codecPrivate as Uint8Array, sampleRate: 48000, channels: 1, frames: packets });
       return { bytes, mimeType: "audio/mp4" };
     },
@@ -65,7 +66,7 @@ const CASES: Case[] = [
     tolerance: 0.07,
     build: () => {
       const track = opusTrack();
-      const packets = scheduledPackets(packetPools(track.packets, 0.06), 0.06, SPEECH, DURATION);
+      const packets = scheduledPackets(packetPools(packetData(track), 0.06), 0.06, SPEECH, DURATION);
       const tags = new TextEncoder().encode("OpusTags\x05\0\0\0tests\0\0\0\0");
       const bytes = buildOgg([track.codecPrivate as Uint8Array, tags, ...packets], { finalGranule: packets.length * 2880 });
       return { bytes, mimeType: "audio/ogg;codecs=opus" };
@@ -90,6 +91,17 @@ const CASES: Case[] = [
     },
   },
   {
+    name: "WAV 16 kHz mono 16-bit, 12 minutes (CLI)",
+    scheduled: false,
+    tolerance: 0,
+    expectedSeconds: 720,
+    build: () => {
+      // A 22 MiB file: decoding is trivial, so analysis and wrapping dominate.
+      const samples = Int16Array.from({ length: 16000 * 720 }, (_, i) => (i % 400000 < 380000 ? Math.round(6000 * Math.sin(i / 7)) : 0));
+      return { bytes: encodeWav(samples), mimeType: "audio/wav" };
+    },
+  },
+  {
     name: "MP3 44.1 kHz stereo (CLI)",
     scheduled: false,
     tolerance: 0,
@@ -98,17 +110,20 @@ const CASES: Case[] = [
     build: () => {
       // The 6 s fixture's frames 50 times over (its LAME tag frame once, at the start).
       const track = demuxAudio(fixture("mp3-44k-stereo.mp3"));
-      return { bytes: concat(Array.from({ length: 50 }, () => track.packets).flat()), mimeType: "audio/mpeg" };
+      return { bytes: concat(Array.from({ length: 50 }, () => packetData(track)).flat()), mimeType: "audio/mpeg" };
     },
   },
   {
     name: "Ogg/Vorbis 22.05 kHz stereo (CLI)",
     scheduled: false,
     tolerance: 0,
+    // Only the last page carries a granule, 1.8 s short of the audio: too large a cut to be
+    // encoder padding, so the audio is kept.
+    expectedSeconds: 301.8,
     build: () => {
       const track = demuxAudio(fixture("vorbis-22k-stereo.ogg"));
       const headers = xiphHeaders(track.codecPrivate as Uint8Array);
-      const packets = Array.from({ length: 50 }, () => track.packets).flat();
+      const packets = Array.from({ length: 50 }, () => packetData(track)).flat();
       const finalGranule = 50 * Math.round((track.exactDurationSeconds as number) * 22050);
       return { bytes: buildOgg([...headers, ...packets], { headerPackets: 3, finalGranule }), mimeType: "audio/ogg" };
     },
@@ -132,30 +147,37 @@ describe("5-minute recordings, end to end", () => {
   for (const c of CASES) {
     it(`decodes and splits ${c.name}`, { timeout: 60_000 }, async () => {
       const { bytes, mimeType } = c.build();
-      const plan = planTranscription(bytes, mimeType);
-      expect(plan).toMatchObject({ path: "chunked", reason: "long", canSplit: true });
 
-      // Measure how long the event loop is held while decoding.
+      // How long the event loop is held, from planning through the first timer tick after the last WAV chunk.
       let longestStall = 0;
       let last = performance.now();
+      let onTick: (() => void) | null = null;
       const ticker = setInterval(() => {
         const now = performance.now();
         longestStall = Math.max(longestStall, now - last);
         last = now;
+        onTick?.();
+        onTick = null;
       }, 1);
       const started = performance.now();
       let result: SplitRecording;
+      let plan: Awaited<ReturnType<typeof planTranscription>>;
       try {
+        plan = await planTranscription(bytes, { mimeType });
         result = await splitRecording(bytes, { mimeType });
+        await new Promise<void>((resolve) => (onTick = resolve));
       } finally {
         clearInterval(ticker);
       }
       const elapsed = performance.now() - started;
       timings.push(
         `  ${c.name.padEnd(36)} ${(bytes.length / 1024).toFixed(0).padStart(6)} KiB  ${elapsed.toFixed(0).padStart(5)} ms  ` +
-          `${result.chunks.length} chunks  longest event-loop stall ${longestStall.toFixed(0)} ms`,
+          `${result.chunks.length} chunks  longest event-loop stall ${longestStall.toFixed(0)} ms (planning to last chunk)`,
       );
 
+      expect(plan).toMatchObject({ path: "chunked", canSplit: true });
+      // Without granules on every page the Vorbis stream's length is unknown; its size decides.
+      expect(plan.reason).toBe(c.name.includes("Vorbis") ? "large-file" : "long");
       expect(result.durationSeconds).toBeCloseTo(c.expectedSeconds ?? DURATION, 0);
       expect(result.chunks.length).toBeGreaterThanOrEqual(3);
       let covered = 0;
@@ -176,7 +198,7 @@ describe("5-minute recordings, end to end", () => {
       }
       // Generous bounds for slow CI machines; the printed timings are the real measure.
       expect(elapsed).toBeLessThan(20_000);
-      expect(longestStall).toBeLessThan(250);
+      expect(longestStall).toBeLessThan(100);
     });
   }
 

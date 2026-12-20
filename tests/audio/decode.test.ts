@@ -18,6 +18,7 @@ import {
   referenceLevels,
   speechLike,
   sameSamples,
+  packetData,
   toInt16,
   xiphUnlace,
 } from "./helpers";
@@ -57,12 +58,15 @@ describe("decodeAudio on recorded fixtures", () => {
       expect(decoded.durationSeconds).toBeCloseTo(chrome.durationSeconds, 3);
       expect(Math.abs(decoded.samples.length - chrome.durationSeconds * 16000)).toBeLessThanOrEqual(1);
 
-      // Same loudness in every 20 ms window, without any time shift.
+      // The same loudness in every 20 ms window, without any time shift: within 0.5 dB where
+      // Chrome's level is above -40 dBFS (speech), 1 dB between -60 and -40 dBFS, and 3 dB in
+      // room noise below -60 dBFS (measured: 0.23, 0.07 and 1.24 dB at most).
       const ours = levelsDb(decoded.samples, 320);
       expect(ours.length).toBeGreaterThanOrEqual(chrome.levelsDb.length);
       for (let i = 0; i < chrome.levelsDb.length; i++) {
-        if (chrome.levelsDb[i]! > -40) expect(Math.abs(ours[i]! - chrome.levelsDb[i]!), `window ${i}`).toBeLessThan(0.5);
-        else if (chrome.levelsDb[i]! < -60) expect(ours[i], `window ${i}`).toBeLessThan(-55);
+        const level = chrome.levelsDb[i]!;
+        const tolerance = level > -40 ? 0.5 : level >= -60 ? 1 : 3;
+        expect(Math.abs(ours[i]! - level), `window ${i} at ${level} dBFS`).toBeLessThan(tolerance);
       }
     });
   }
@@ -131,7 +135,7 @@ describe("decodeAudio on unusual input", () => {
     const original = demuxAudio(fixture("vorbis-22k-stereo.ogg"));
     const headers = xiphUnlace(original.codecPrivate as Uint8Array);
     // One lacing value per page: the setup header and every audio packet of 255 bytes or more span pages.
-    const repaged = buildOgg([...headers, ...original.packets], {
+    const repaged = buildOgg([...headers, ...packetData(original)], {
       headerPackets: 3,
       maxSegmentsPerPage: 1,
       finalGranule: Math.round((original.exactDurationSeconds as number) * 22050),

@@ -24,10 +24,12 @@ The encoders were used once, on a development machine, to produce these files;
 they are not dependencies of the plugin.
 
 `reference-levels.json` lets the tests compare the plugin's decoders with
-Chrome's (FFmpeg-based) decoders without committing reference PCM: lengths
-must agree within one sample and loud windows within 0.5 dB, with no time
-shift, which also checks that encoder priming (AAC edit lists, Opus pre-skip,
-the LAME tag) is handled the way browsers handle it.
+Chrome's (FFmpeg-based) decoders without committing reference PCM. Lengths
+must agree within one sample, and the level of every window within 0.5 dB
+where Chrome's is above -40 dBFS, 1 dB between -60 and -40 dBFS and 3 dB in
+room noise below -60 dBFS, with no time shift. That also checks that encoder
+priming (AAC edit lists, Opus pre-skip, the LAME tag) is handled the way
+browsers handle it.
 
 Safari itself cannot run where these fixtures were made. Its `audio/mp4`
 recordings are fragmented MP4 with AAC-LC, which `aac-lc-48k-mono-fragmented.mp4`

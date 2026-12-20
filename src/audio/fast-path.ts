@@ -2,68 +2,117 @@
 //
 // Most dictation is short and goes to the gateway untouched, in one request,
 // with no decoding. Only recordings that may exceed the gateway's 120 s limit
-// are decoded and split. The duration comes from the container (WAV header,
-// Ogg granule, MP4 sample tables, WebM block timing, MP3 frame count) without
-// decoding a single packet; the byte-size heuristic of the specification is
-// the fallback when a container does not reveal its duration.
+// are decoded and split. The length comes from the container: the WAV header,
+// or the packets' own durations (Opus TOC bytes, AAC and MP3 frame counts,
+// PCM block sizes, Ogg granule positions, block timestamps), walked without
+// decoding and only until the fast-path limit is passed. The byte-size rule
+// of the specification is the fallback when packets do not reveal their
+// length. A recording the plugin cannot read gets no fast path: nothing
+// proves it is short, and it could not be split after a gateway 413.
 
-import { demuxAudio } from "./decode";
-import { AudioDecodeError } from "./errors";
+import { demuxAudio, Slicer } from "./decode";
+import { AudioDecodeError, type AudioErrorCode } from "./errors";
+import { checkFormat, playableSeconds, Timeline } from "./timeline";
 import type { AudioCodec, AudioContainer } from "./track";
 
 /** Recordings up to this long go to the gateway in one request. */
 export const FAST_PATH_MAX_SECONDS = 105;
 
 /**
- * When the duration is unknown: a compressed recording this small cannot run
- * much past 120 s at browser bitrates (24 kbps and up). A gateway `413` still
- * sends a recording that slipped through down the chunked path.
+ * When packets do not reveal the length: a compressed recording this small
+ * cannot run much past 120 s at browser bitrates (24 kbps and up). A gateway
+ * `413` still sends a recording that slipped through down the chunked path.
  */
 export const FAST_PATH_MAX_COMPRESSED_BYTES = 380 * 1024;
 
 export type TranscriptionPathReason =
-  /** Duration known and at most FAST_PATH_MAX_SECONDS. */
+  /** Length known and at most FAST_PATH_MAX_SECONDS. */
   | "short"
-  /** Duration known and longer. */
+  /** Length known to exceed FAST_PATH_MAX_SECONDS. */
   | "long"
-  /** Duration unknown, file at most FAST_PATH_MAX_COMPRESSED_BYTES. */
+  /** Length unknown, file at most FAST_PATH_MAX_COMPRESSED_BYTES. */
   | "small-file"
-  /** Duration unknown, file larger. */
+  /** Length unknown, file larger. */
   | "large-file"
-  /** The plugin cannot read the recording; only the gateway can try. */
+  /** The plugin cannot read the recording (see `error`). */
   | "unreadable";
 
 export interface TranscriptionPlan {
-  path: "fast" | "chunked";
+  /**
+   * - `fast`: send the recording as it is, in one request.
+   * - `chunked`: decode and split it with `splitRecording`.
+   * - `unsupported`: the plugin cannot read it; nothing proves it is short, and it could not be split.
+   */
+  path: "fast" | "chunked" | "unsupported";
   reason: TranscriptionPathReason;
+  /** Playable length when the plan walked the whole recording; null when unknown or only known to be long. */
   durationSeconds: number | null;
   container: AudioContainer | null;
   codec: AudioCodec | null;
-  /** The recording can be decoded and split here (false only for "unreadable"). */
+  /** `splitRecording` can decode and split the recording. */
   canSplit: boolean;
+  /** Why the recording is unreadable (path `unsupported`), safe to show to users. */
+  error?: { code: AudioErrorCode; message: string };
+}
+
+export interface PlanOptions {
+  mimeType?: string | null | undefined;
+  signal?: AbortSignal | undefined;
 }
 
 /**
  * Decides whether a recording may go to the gateway as it is (fast path) or
- * must be decoded and split first (chunked path). Cheap: it reads container
- * structures, never audio data.
+ * must be decoded and split first (chunked path). Reads container structures,
+ * never audio data, in slices that keep the event loop free.
  */
-export function planTranscription(bytes: Uint8Array, mimeType?: string | null): TranscriptionPlan {
-  let track;
+export async function planTranscription(bytes: Uint8Array, options: PlanOptions = {}): Promise<TranscriptionPlan> {
+  const { signal } = options;
+  signal?.throwIfAborted();
   try {
-    track = demuxAudio(bytes, mimeType);
+    const track = demuxAudio(bytes, options.mimeType);
+    checkFormat(track.sampleRate, track.channels);
+    const base = { container: track.container, codec: track.codec, canSplit: true };
+    if (track.headerDurationSeconds !== null) {
+      const duration = track.headerDurationSeconds;
+      return duration <= FAST_PATH_MAX_SECONDS
+        ? { ...base, path: "fast", reason: "short", durationSeconds: duration }
+        : { ...base, path: "chunked", reason: "long", durationSeconds: duration };
+    }
+    const timeline = new Timeline();
+    const slicer = new Slicer(signal);
+    const limit = FAST_PATH_MAX_SECONDS + track.trimStartSeconds;
+    let unknown = false;
+    for (const step of track.packets()) {
+      if (step !== null) {
+        if (step.seconds === null) unknown = true;
+        timeline.advance(step);
+        if (!unknown && playableSeconds(track, timeline.position) > FAST_PATH_MAX_SECONDS) {
+          return { ...base, path: "chunked", reason: "long", durationSeconds: null };
+        }
+        if (timeline.exceeds(limit * 10)) break; // countless empty packets: no length to learn
+      }
+      await slicer.maybeYield();
+    }
+    if (timeline.packetCount === 0) throw new AudioDecodeError("empty", "The recording contains no audio.");
+    if (unknown) {
+      return bytes.length <= FAST_PATH_MAX_COMPRESSED_BYTES
+        ? { ...base, path: "fast", reason: "small-file", durationSeconds: null }
+        : { ...base, path: "chunked", reason: "large-file", durationSeconds: null };
+    }
+    const duration = playableSeconds(track, timeline.position);
+    return duration <= FAST_PATH_MAX_SECONDS
+      ? { ...base, path: "fast", reason: "short", durationSeconds: duration }
+      : { ...base, path: "chunked", reason: "long", durationSeconds: duration };
   } catch (error) {
     if (!(error instanceof AudioDecodeError)) throw error;
-    // Unknown or damaged here does not mean unknown to the gateway: let it try.
-    return { path: "fast", reason: "unreadable", durationSeconds: null, container: null, codec: null, canSplit: false };
+    return {
+      path: "unsupported",
+      reason: "unreadable",
+      durationSeconds: null,
+      container: null,
+      codec: null,
+      canSplit: false,
+      error: { code: error.code, message: error.message },
+    };
   }
-  const base = { durationSeconds: track.durationSeconds, container: track.container, codec: track.codec, canSplit: true };
-  if (track.durationSeconds !== null) {
-    return track.durationSeconds <= FAST_PATH_MAX_SECONDS
-      ? { ...base, path: "fast", reason: "short" }
-      : { ...base, path: "chunked", reason: "long" };
-  }
-  return bytes.length <= FAST_PATH_MAX_COMPRESSED_BYTES
-    ? { ...base, path: "fast", reason: "small-file" }
-    : { ...base, path: "chunked", reason: "large-file" };
 }

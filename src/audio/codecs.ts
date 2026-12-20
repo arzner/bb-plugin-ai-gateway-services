@@ -55,6 +55,8 @@ async function createOpusDecoder(config: OpusConfig): Promise<PacketDecoder> {
     preSkip: 0,
   });
   await decoder.ready;
+  // The header's output gain (RFC 7845, section 5.1) applies to every decoded sample.
+  const gain = 10 ** (config.gainDb / 20);
   let errors = 0;
   return {
     decode(packet) {
@@ -62,6 +64,11 @@ async function createOpusDecoder(config: OpusConfig): Promise<PacketDecoder> {
       const result = decoder.decodeFrame(packet);
       errors += result.errors.length;
       if (result.samplesDecoded === 0) return null;
+      if (gain !== 1) {
+        for (const channel of result.channelData) {
+          for (let i = 0; i < channel.length; i++) channel[i]! *= gain;
+        }
+      }
       return { sampleRate: result.sampleRate, channels: result.channelData };
     },
     flush: () => null,

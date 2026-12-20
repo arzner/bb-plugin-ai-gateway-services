@@ -18,10 +18,34 @@ export interface OpusConfig {
   channels: number;
   /** Samples at 48 kHz to drop from the start (encoder priming). */
   preSkip: number;
+  /** Output gain in dB (Q7.8 in the header), applied to the decoded samples. */
+  gainDb: number;
   streamCount: number;
   coupledStreamCount: number;
   channelMapping: number[];
 }
+
+/** One packet of the selected track, as a view into the input (never a copy, unless it spans Ogg pages). */
+export interface Packet {
+  data: Uint8Array;
+  /**
+   * Presentation time of the packet's start in seconds, when the container
+   * states one (WebM blocks, MP4 fragments); used to find real gaps.
+   */
+  time: number | null;
+  /** Seconds of audio the packet decodes to, when known without decoding it. */
+  seconds: number | null;
+  /** Seconds of the decoded packet to drop at its start and end (Matroska DiscardPadding). */
+  discardStartSeconds?: number;
+  discardEndSeconds?: number;
+}
+
+/**
+ * What a demuxer's packet iterator yields: the next packet of the selected
+ * track, or null after it stepped over other data (other tracks, damaged
+ * pages, junk), so that consumers can keep the event loop free and stop.
+ */
+export type PacketStep = Packet | null;
 
 /** One audio track read out of its container, without decoding. */
 export interface DemuxedTrack {
@@ -34,15 +58,29 @@ export interface DemuxedTrack {
   codecPrivate?: Uint8Array | undefined;
   opus?: OpusConfig | undefined;
   pcm?: PcmFormat | undefined;
-  /** Compressed packets (or raw PCM blocks) in decode order. Views into the input, not copies. */
-  packets: Uint8Array[];
+  /**
+   * Walks the track's packets in decode order, lazily: nothing is collected,
+   * so the work a hostile file can cause is bounded by what the caller reads.
+   */
+  packets(): Generator<PacketStep, void, undefined>;
   /** Seconds of encoder priming to drop from the decoded start. */
   trimStartSeconds: number;
-  /** Playable duration from container metadata or packet timing, or null when unknown. */
-  durationSeconds: number | null;
-  /** Authoritative playable duration (Ogg granule position, LAME gapless tag); output is cut to it. */
+  /** Seconds of silence before the first sample (an MP4 empty edit). */
+  leadSeconds: number;
+  /** A length the header states and the plugin trusts without walking packets (WAV). */
+  headerDurationSeconds: number | null;
+  /** The output is cut to this length (MP4 edit list, Ogg end granule, LAME tag). */
   exactDurationSeconds?: number | undefined;
+  /**
+   * The exact duration only removes encoder padding (Ogg, MP3), so it may cut
+   * at most PADDING_TRIM_LIMIT_SECONDS; a larger cut means the header is wrong
+   * and is ignored. MP4 edit lists cut wherever they say.
+   */
+  exactIsPadding?: boolean;
 }
+
+/** Encoder padding is at most a frame or two; a larger "padding" cut would drop real audio. */
+export const PADDING_TRIM_LIMIT_SECONDS = 1;
 
 const SILK_FRAME_SAMPLES = [480, 960, 1920, 2880];
 const CELT_FRAME_SAMPLES = [120, 240, 480, 960];
@@ -73,6 +111,8 @@ export function parseOpusHead(head: Uint8Array): OpusConfig | null {
   }
   const channels = head[9]!;
   const preSkip = head[10]! | (head[11]! << 8);
+  const gain = head[16]! | (head[17]! << 8);
+  const gainDb = (gain >= 0x8000 ? gain - 0x10000 : gain) / 256;
   const family = head[18]!;
   if (channels === 0) return null;
   if (family === 0) {
@@ -80,6 +120,7 @@ export function parseOpusHead(head: Uint8Array): OpusConfig | null {
     return {
       channels,
       preSkip,
+      gainDb,
       streamCount: 1,
       coupledStreamCount: channels === 2 ? 1 : 0,
       channelMapping: channels === 2 ? [0, 1] : [0],
@@ -89,6 +130,7 @@ export function parseOpusHead(head: Uint8Array): OpusConfig | null {
   return {
     channels,
     preSkip,
+    gainDb,
     streamCount: head[19]!,
     coupledStreamCount: head[20]!,
     channelMapping: Array.from(head.subarray(21, 21 + channels)),
@@ -101,6 +143,7 @@ export function defaultOpusConfig(channels: number, preSkip: number): OpusConfig
   return {
     channels: stereo ? 2 : 1,
     preSkip,
+    gainDb: 0,
     streamCount: 1,
     coupledStreamCount: stereo ? 1 : 0,
     channelMapping: stereo ? [0, 1] : [0],

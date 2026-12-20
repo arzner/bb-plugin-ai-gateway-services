@@ -4,9 +4,17 @@
 
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import type { DemuxedTrack } from "../../src/audio";
 
 export function fixture(name: string): Uint8Array {
   return new Uint8Array(readFileSync(fileURLToPath(new URL(`../fixtures/${name}`, import.meta.url))));
+}
+
+/** The data of every packet of a track, in order. */
+export function packetData(track: DemuxedTrack): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  for (const step of track.packets()) if (step) out.push(step.data);
+  return out;
 }
 
 export interface ReferenceLevels {
@@ -276,6 +284,16 @@ function uintBytes(value: number): number[] {
   return out;
 }
 
+function signedBytes(value: number): number[] {
+  const out: number[] = [];
+  let v = BigInt.asUintN(64, BigInt(value));
+  for (let i = 0; i < 8; i++) {
+    out.unshift(Number(v & 255n));
+    v >>= 8n;
+  }
+  return out;
+}
+
 function floatBytes(value: number): Uint8Array {
   const out = new Uint8Array(8);
   new DataView(out.buffer).setFloat64(0, value);
@@ -301,6 +319,12 @@ export interface WebmSpec {
   laced?: "xiph" | "ebml" | "fixed";
   /** Elements to insert after Tracks (for example a large Void). */
   extra?: Uint8Array[];
+  /** Explicit frame times in milliseconds (default: i * frameMs). */
+  timesMs?: number[];
+  /** DiscardPadding in nanoseconds by frame index; such frames are written as BlockGroups. */
+  discardPaddingNs?: Record<number, number>;
+  /** Video TrackEntries before the audio track (track numbers 2, 3, ...), each getting a copy of every block. */
+  decoyTracks?: number;
 }
 
 function vint2(value: number): number[] {
@@ -337,33 +361,46 @@ export function buildWebm(spec: WebmSpec): Uint8Array {
     ebml(0xe1, concat(audio)),
   ];
   if (spec.codecPrivate) entry.push(ebml(0x63a2, spec.codecPrivate));
+  const decoys = Array.from({ length: spec.decoyTracks ?? 0 }, (_, i) =>
+    ebml(0xae, concat([ebml(0xd7, [i + 2]), ebml(0x83, [1]), ebml(0x86, Array.from("V_VP8", (c) => c.charCodeAt(0)))])),
+  );
   const info = [ebml(0x2ad7b1, uintBytes(1_000_000))];
   if (spec.durationMs !== undefined) info.push(ebml(0x4489, floatBytes(spec.durationMs)));
-  const segment: Uint8Array[] = [ebml(0x1549a966, concat(info)), ebml(0x1654ae6b, ebml(0xae, concat(entry))), ...(spec.extra ?? [])];
+  const segment: Uint8Array[] = [
+    ebml(0x1549a966, concat(info)),
+    ebml(0x1654ae6b, concat([...decoys, ebml(0xae, concat(entry))])),
+    ...(spec.extra ?? []),
+  ];
 
-  const clusters: Array<{ time: number; blocks: Uint8Array[] }> = [];
+  const clusters: Array<{ time: number; blocks: Array<{ block: Uint8Array; discard?: number }> }> = [];
   if (spec.laced) {
-    clusters.push({ time: 0, blocks: [lacedBlock(spec.frames, spec.laced)] });
+    clusters.push({ time: 0, blocks: [{ block: lacedBlock(spec.frames, spec.laced) }] });
   } else {
     const clusterMs = spec.clusterMs ?? 1000;
     spec.frames.forEach((frame, i) => {
-      const time = Math.round(i * spec.frameMs);
+      const time = Math.round(spec.timesMs?.[i] ?? i * spec.frameMs);
       let cluster = clusters[clusters.length - 1];
       if (!cluster || time - cluster.time >= clusterMs) {
         cluster = { time, blocks: [] };
         clusters.push(cluster);
       }
       const relative = time - cluster.time;
-      cluster.blocks.push(concat([Uint8Array.of(0x81, relative >> 8, relative & 255, 0x80), frame]));
+      for (let decoy = 0; decoy < (spec.decoyTracks ?? 0); decoy++) {
+        cluster.blocks.push({ block: concat([Uint8Array.of(0x82 + decoy, relative >> 8, relative & 255, 0x80), frame]) });
+      }
+      const discard = spec.discardPaddingNs?.[i];
+      cluster.blocks.push({ block: concat([Uint8Array.of(0x81, relative >> 8, relative & 255, 0x80), frame]), ...(discard === undefined ? {} : { discard }) });
     });
   }
   for (const cluster of clusters) {
     const children = [ebml(0xe7, uintBytes(cluster.time))];
-    for (const block of cluster.blocks) {
-      if (spec.blockGroups) {
+    for (const { block, discard } of cluster.blocks) {
+      if (spec.blockGroups || discard !== undefined) {
         const plain = block.slice();
         plain[3]! &= 0x7f; // Block has no keyframe flag
-        children.push(ebml(0xa0, ebml(0xa1, plain)));
+        const group = [ebml(0xa1, plain)];
+        if (discard !== undefined) group.push(ebml(0x75a2, signedBytes(discard)));
+        children.push(ebml(0xa0, concat(group)));
       } else children.push(ebml(0xa3, block));
     }
     segment.push(
@@ -377,6 +414,69 @@ export function buildWebm(spec: WebmSpec): Uint8Array {
     header,
     spec.knownSizes ? ebml(0x18538067, body) : concat([Uint8Array.from([0x18, 0x53, 0x80, 0x67, ...UNKNOWN_SIZE]), body]),
   ]);
+}
+
+export interface ProgressiveMp4Spec {
+  audioSpecificConfig: Uint8Array;
+  sampleRate: number;
+  channels: number;
+  frames: Uint8Array[];
+  /** Edit list entries; durations in the movie timescale (1000), media times in the media timescale. */
+  edits?: Array<{ duration: number; mediaTime: number; rate?: number }>;
+  /** Replace the sample tables: sizes (constant when `constantSize`), chunk offsets relative to the mdat payload. */
+  tables?: { constantSize?: number; sampleCount?: number; chunkOffsets?: number[]; samplesPerChunk?: number };
+}
+
+/** A progressive M4A with one AAC track: moov first, then one mdat. Tables can be made hostile. */
+export function buildProgressiveMp4(spec: ProgressiveMp4Spec): Uint8Array {
+  const asc = Array.from(spec.audioSpecificConfig);
+  const decSpecific = [0x05, asc.length, ...asc];
+  const decConfig = [0x04, 13 + decSpecific.length, 0x40, 0x15, 0, 0, 0, ...u32(0), ...u32(0), ...decSpecific];
+  const esds = box("esds", u32(0), [0x03, 3 + decConfig.length + 3, ...u16(1), 0, ...decConfig, 0x06, 1, 2]);
+  const mp4a = box("mp4a", [0, 0, 0, 0, 0, 0, ...u16(1)], [0, 0, 0, 0, 0, 0, 0, 0], u16(spec.channels), u16(16), u16(0), u16(0), u32(spec.sampleRate * 65536), esds);
+  const tables = spec.tables ?? {};
+  const count = tables.sampleCount ?? spec.frames.length;
+  const perChunk = tables.samplesPerChunk ?? 1;
+  const build = (mdatPayloadStart: number) => {
+    const sizes = tables.constantSize !== undefined ? [] : spec.frames.flatMap((f) => u32(f.length));
+    const stsz = box("stsz", u32(0), u32(tables.constantSize ?? 0), u32(count), sizes);
+    let offsets = tables.chunkOffsets;
+    if (!offsets) {
+      offsets = [];
+      let offset = 0;
+      for (let i = 0; i < spec.frames.length; i += perChunk) {
+        offsets.push(offset);
+        for (let k = i; k < Math.min(spec.frames.length, i + perChunk); k++) offset += spec.frames[k]!.length;
+      }
+    }
+    const stco = box("stco", u32(0), u32(offsets.length), offsets.flatMap((o) => u32(mdatPayloadStart + o)));
+    const stbl = box(
+      "stbl",
+      box("stsd", u32(0), u32(1), mp4a),
+      box("stts", u32(0), u32(1), u32(count), u32(1024)),
+      box("stsc", u32(0), u32(1), u32(1), u32(perChunk), u32(1)),
+      stsz,
+      stco,
+    );
+    const minf = box("minf", box("smhd", u32(0), u32(0)), box("dinf", box("dref", u32(0), u32(1), box("url ", u32(1)))), stbl);
+    const mdia = box(
+      "mdia",
+      box("mdhd", u32(0), u32(0), u32(0), u32(spec.sampleRate), u32(count * 1024), u32(0)),
+      box("hdlr", u32(0), u32(0), Array.from("soun", (c) => c.charCodeAt(0)), u32(0), u32(0), u32(0), [0]),
+      minf,
+    );
+    const edts = spec.edits
+      ? [box("edts", box("elst", u32(0), u32(spec.edits.length), spec.edits.flatMap((e) => [...u32(e.duration), ...u32(e.mediaTime >>> 0), ...u32(e.rate ?? 0x10000)])))]
+      : [];
+    const trak = box("trak", box("tkhd", u32(3), u32(0), u32(0), u32(1), u32(0), u32(0), new Array(60).fill(0)), ...edts, mdia);
+    const moov = box("moov", box("mvhd", u32(0), u32(0), u32(0), u32(1000), u32(0), new Array(80).fill(0)), trak);
+    const ftyp = box("ftyp", Array.from("M4A ", (c) => c.charCodeAt(0)), u32(0), Array.from("isomM4A ", (c) => c.charCodeAt(0)));
+    return { ftyp, moov };
+  };
+  const first = build(0);
+  const payloadStart = first.ftyp.length + first.moov.length + 8;
+  const { ftyp, moov } = build(payloadStart);
+  return concat([ftyp, moov, box("mdat", concat(spec.frames))]);
 }
 
 // ---------------------------------------------------------------------------
@@ -495,12 +595,18 @@ export interface Mp4Spec {
   channels: number;
   frames: Uint8Array[];
   framesPerFragment?: number;
+  /** MPEG-4 object type in the esds (0x40 AAC, 0x6B MP3). */
+  objectType?: number;
+  /** Default sample duration in trex (0: the file states no durations). */
+  frameTicks?: number;
+  /** A video track whose fragment data precedes the audio in every fragment, with its own trex default size. */
+  videoFirst?: { defaultSize: number };
 }
 
 export function buildFragmentedMp4(spec: Mp4Spec): Uint8Array {
   const asc = Array.from(spec.audioSpecificConfig);
   const decSpecific = [0x05, asc.length, ...asc];
-  const decConfig = [0x04, 13 + decSpecific.length, 0x40, 0x15, 0, 0, 0, ...u32(0), ...u32(0), ...decSpecific];
+  const decConfig = [0x04, 13 + decSpecific.length, spec.objectType ?? 0x40, 0x15, 0, 0, 0, ...u32(0), ...u32(0), ...decSpecific];
   const esDescriptor = [0x03, 3 + decConfig.length + 3, ...u16(1), 0, ...decConfig, 0x06, 1, 2];
   const esds = box("esds", u32(0), esDescriptor);
   const mp4a = box(
@@ -535,17 +641,35 @@ export function buildFragmentedMp4(spec: Mp4Spec): Uint8Array {
     "moov",
     box("mvhd", u32(0), u32(0), u32(0), u32(1000), u32(0), new Array(80).fill(0)),
     trak,
-    box("mvex", box("trex", u32(0), u32(1), u32(1), u32(1024), u32(0), u32(0))),
+    box(
+      "mvex",
+      box("trex", u32(0), u32(1), u32(1), u32(spec.frameTicks ?? 1024), u32(0), u32(0)),
+      ...(spec.videoFirst ? [box("trex", u32(0), u32(2), u32(1), u32(1), u32(spec.videoFirst.defaultSize), u32(0))] : []),
+    ),
   );
   const parts: Uint8Array[] = [box("ftyp", Array.from("iso5", (c) => c.charCodeAt(0)), u32(1), Array.from("iso5mp41", (c) => c.charCodeAt(0))), moov];
   const perFragment = spec.framesPerFragment ?? 47;
   for (let first = 0, sequence = 1; first < spec.frames.length; first += perFragment, sequence++) {
     const frames = spec.frames.slice(first, first + perFragment);
     const sizes = frames.flatMap((f) => u32(f.length));
-    const trunLength = 8 + 4 + 4 + 4 + sizes.length;
-    const tfhd = box("tfhd", u32(0x020000), u32(1));
-    const tfdt = box("tfdt", u32(0x01000000), u32(0), u32(first * 1024));
     const mfhd = box("mfhd", u32(0), u32(sequence));
+    const tfhd = box("tfhd", u32(0x020000), u32(1));
+    const tfdt = box("tfdt", u32(0x01000000), u32(0), u32(first * (spec.frameTicks ?? 1024)));
+    if (spec.videoFirst) {
+      // Video samples of the trex default size come first; the audio trun has no data offset,
+      // so its data follows the video data (computed with the video track's own default).
+      const videoCount = 3;
+      const videoTraf = box("traf", box("tfhd", u32(0), u32(2)), box("trun", u32(0x000001), u32(videoCount), u32(0)));
+      const audioTraf = box("traf", box("tfhd", u32(0), u32(1)), tfdt, box("trun", u32(0x000200), u32(frames.length), sizes));
+      const moofLength = 8 + mfhd.length + videoTraf.length + audioTraf.length;
+      // Patch the video trun's data offset: from the moof start to the mdat payload.
+      const videoTrun = videoTraf.subarray(8 + 16);
+      new DataView(videoTrun.buffer, videoTrun.byteOffset).setUint32(16, moofLength + 8);
+      const video = new Uint8Array(videoCount * spec.videoFirst.defaultSize).fill(0xee);
+      parts.push(box("moof", mfhd, videoTraf, audioTraf), box("mdat", video, concat(frames)));
+      continue;
+    }
+    const trunLength = 8 + 4 + 4 + 4 + sizes.length;
     const trafLength = 8 + tfhd.length + tfdt.length + trunLength;
     const moofLength = 8 + mfhd.length + trafLength;
     const trun = box("trun", u32(0x000201), u32(frames.length), u32(moofLength + 8), sizes);
