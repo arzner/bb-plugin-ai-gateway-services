@@ -91,10 +91,20 @@ test proves.
   `tests/helpers/fake-time.ts`, or an injected `now`) instead of racing the
   real clock. Tests not about a budget pass a budget a loaded machine cannot
   exhaust.
-- Wall-clock bounds that measure speed (decode time, event-loop stall) go
-  through `perfLimit()` in `tests/helpers/perf.ts`: tight only with
-  `BB_PERF_STRICT=1` on a quiet machine, otherwise loose or off. Bounds of the
-  form "must not wait for X" use a long X and `PROMPT_MS`.
+- Bounds that measure speed go through `perfLimit()` in
+  `tests/helpers/perf.ts`: tight only with `BB_PERF_STRICT=1`, otherwise
+  loose or off. Measure work in the thread's CPU time
+  (`process.threadCpuUsage()`), not wall-clock time, where you can: load
+  cannot stretch it, so the tight bound holds on a busy CI machine too (see
+  `tests/audio/pipeline.test.ts`). Bounds of the form "must not wait for X"
+  use a long X and `PROMPT_MS`.
+- A fake that listens on fixed ports takes them from `freePortPair()` in
+  `tests/helpers/ports.ts` (outside the kernel's ephemeral range, reserved
+  with pid lock files shared by all of this user's vitest runs, checked by
+  binding; release with `releasePortPair()`), never from `listen(0)`
+  followed by a close. A lock is never removed by another process, even a
+  dead owner's. A start that still loses a port race is retried once
+  on a new pair (`onFreshPair()` in `tests/livecheck/lifecycle.test.ts`).
 - `testTimeout` and `hookTimeout` (60 s) only detect hangs.
 
 ## Never touch the bb you work in

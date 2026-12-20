@@ -52,7 +52,12 @@ The live check never touches the bb you work in.
   (`39886`/`39887`, `39890`) and `bb-plugin-ai-gateway-usage`
   (`39906`/`39907`). Ports `38886`
   and `38887` (the working bb) are refused, also through `--port`, and a busy
-  port stops the run with a hint to pass `--port`.
+  port stops the run with a hint to pass `--port`. "Busy" is checked by
+  binding both ports, not by connecting. On Linux a connection whose local
+  end holds a port (the kernel may hand out any port of its ephemeral range,
+  which includes `39926` there, to an outgoing connection) accepts nothing,
+  yet would make bb's own listen fail; the bind check catches it. On macOS
+  such a connection does not block the listen, and the check passes.
 - bb itself: `bb-app` of the targeted version is taken from the global npm
   install when the versions match, else downloaded once into
   `~/.cache/bb-plugin-ai-gateway-services/bb-app-<version>`. npm runs with the

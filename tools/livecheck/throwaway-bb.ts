@@ -111,6 +111,26 @@ export function portInUse(port: number): Promise<boolean> {
   });
 }
 
+/**
+ * True when a server could listen on 127.0.0.1:<port> right now. Stricter
+ * than `!portInUse()`: a connection whose local end holds the port (any
+ * outgoing connection the kernel gave that ephemeral port) accepts nothing,
+ * yet makes `listen` fail with EADDRINUSE (on Linux; macOS lets the same
+ * user bind over it). Sends nothing to anyone. EADDRINUSE and EACCES mean
+ * "not bindable"; any other error (EMFILE, ...) is thrown, not taken for a
+ * busy port.
+ */
+export function portBindable(port: number): Promise<boolean> {
+  return new Promise((done, fail) => {
+    const server = net.createServer();
+    server.once("error", (error: NodeJS.ErrnoException) => {
+      if (error.code === "EADDRINUSE" || error.code === "EACCES") done(false);
+      else fail(error);
+    });
+    server.listen({ port, host: "127.0.0.1", exclusive: true }, () => server.close(() => done(true)));
+  });
+}
+
 /** Every process the live check started besides bb (npm, the bb CLI), each in its own process group. */
 const children = new Map<number, Promise<void>>();
 
@@ -300,7 +320,8 @@ export class ThrowawayBb {
   }
 
   async launch(): Promise<void> {
-    if ((await portInUse(this.port)) || (await portInUse(this.port + 1))) {
+    // Not only a listener: a connection holding either port as its local end would make bb's listen fail too.
+    if (!(await portBindable(this.port)) || !(await portBindable(this.port + 1))) {
       throw new Error(`port ${this.port} or ${this.port + 1} is in use (a bb left over from an earlier live check?); stop it or pass another --port`);
     }
     // Key-file checks refuse group- or world-writable ancestors: keep the fake HOME private.
