@@ -5,7 +5,8 @@
 // host daemon port, so only a stop of the whole group frees both.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { chmodSync } from "node:fs";
 
+import { KEPT_MARKER, keptProjectName, writeKeptMarker } from "../../tools/livecheck/kept-bb.js";
 import { findBbApp, portInUse, stopChildren, ThrowawayBb } from "../../tools/livecheck/throwaway-bb.js";
 import { freePortPair } from "../helpers/ports.js";
 
@@ -231,6 +233,56 @@ describe("the throwaway bb's lifecycle", () => {
     expect(run.output().stderr).toContain("could not write the report");
     const state = readState()!;
     await nothingLeft(state, port);
+    expect(existsSync(path.dirname(state.dataDir))).toBe(false);
+  });
+
+  /** A valid marker of an earlier kept run in `out`. */
+  function earlierMarker(out: string): string {
+    mkdirSync(out, { recursive: true });
+    const nonce = "00112233445566aa";
+    const work = path.join(dir, "earlier");
+    const file = path.join(out, KEPT_MARKER);
+    writeKeptMarker(file, {
+      version: 1,
+      base: "http://127.0.0.1:41000",
+      port: 41000,
+      work,
+      dataDir: path.join(work, "data"),
+      home: path.join(work, "home"),
+      app: fakeApp,
+      nonce,
+      project: { name: keptProjectName(nonce), path: path.join(work, "demo") },
+    });
+    return file;
+  }
+
+  it("--keep on a busy port fails and leaves an earlier marker as it was", async () => {
+    const port = await freePortPair();
+    const busy = net.createServer(() => {});
+    await new Promise<void>((resolve) => busy.listen(port, "127.0.0.1", () => resolve()));
+    try {
+      const out = path.join(dir, "out");
+      const marker = earlierMarker(out);
+      const before = readFileSync(marker, "utf8");
+      const run = runLivecheck(["--keep", "--bb-app", fakeApp, "--port", String(port), "--out", out]);
+      expect(await run.exited).toBe(1);
+      expect(run.output().stdout).toMatch(/is in use/u);
+      expect(readFileSync(marker, "utf8")).toBe(before);
+      expect(statSync(marker).mode & 0o777).toBe(0o600);
+    } finally {
+      await new Promise<void>((resolve) => busy.close(() => resolve()));
+    }
+  });
+
+  it("--keep with a bb that never answers stops it and writes no marker", async () => {
+    const port = await freePortPair();
+    const out = path.join(dir, "out");
+    const run = runLivecheck(["--keep", "--bb-app", fakeApp, "--port", String(port), "--start-timeout", "2", "--out", out]);
+    expect(await run.exited).toBe(1);
+    expect(run.output().stdout).toContain("--keep: bb has no demo project");
+    const state = readState()!;
+    await nothingLeft(state, port);
+    expect(existsSync(path.join(out, KEPT_MARKER))).toBe(false);
     expect(existsSync(path.dirname(state.dataDir))).toBe(false);
   });
 });

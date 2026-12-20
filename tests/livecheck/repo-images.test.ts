@@ -1,7 +1,7 @@
 // tools/repo-images.ts: the bb it may talk to (the --keep marker, the guard
 // proxy, the preflight), the text preflight, the demo recording and gateway.
 
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { connect, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -20,7 +20,7 @@ import {
   writeKeptMarker,
   type KeptMarker,
 } from "../../tools/livecheck/kept-bb.js";
-import { checkBase, demoWav, findPrivate, privateValues, REFUSED_PORTS } from "../../tools/repo-images/checks.js";
+import { checkBase, demoWav, findPrivate, privateValues, REFUSED_PORTS, remoteBrowserVariables } from "../../tools/repo-images/checks.js";
 import { DEMO_REPLIES, promptKind, startDemoGateway } from "../../tools/repo-images/demo-gateway.js";
 import { preflight, startGuardProxy } from "../../tools/repo-images/guard-proxy.js";
 
@@ -52,6 +52,22 @@ describe("private values", () => {
   it("finds them case-insensitively", () => {
     expect(findPrivate("On Workstation-7 in /HOME/someone/x", ["workstation-7", "/home/someone", "sk-demo-1234"])).toEqual(["workstation-7", "/home/someone"]);
     expect(findPrivate("https://gateway.example.com/v1 [set]", ["sk-demo-1234", "127.0.0.1:41234"])).toEqual([]);
+  });
+});
+
+describe("remote-browser variables", () => {
+  it("names the ones that would make Playwright use another browser", () => {
+    expect(
+      remoteBrowserVariables({
+        SELENIUM_REMOTE_URL: "http://grid",
+        SELENIUM_REMOTE_CAPABILITIES: "{}",
+        PW_TEST_CONNECT_WS_ENDPOINT: "ws://x",
+        PLAYWRIGHT_SERVICE_URL: "wss://y",
+        PATH: "/usr/bin",
+        CHROME_PATH: "/usr/bin/google-chrome",
+      }),
+    ).toEqual(["PLAYWRIGHT_SERVICE_URL", "PW_TEST_CONNECT_WS_ENDPOINT", "SELENIUM_REMOTE_CAPABILITIES", "SELENIUM_REMOTE_URL"]);
+    expect(remoteBrowserVariables({ PATH: "/usr/bin" })).toEqual([]);
   });
 });
 
@@ -248,6 +264,17 @@ describe("the --keep marker", () => {
     const link = path.join(dir, "link.json");
     await symlink(file, link);
     expect(() => readKeptMarker(link)).toThrow(/not a regular file/u);
+  });
+
+  it("is replaced atomically: a symlink in its place is replaced, never followed, and no temporary file stays", async () => {
+    const elsewhere = path.join(dir, "elsewhere.json");
+    await writeFile(elsewhere, "keep me");
+    const file = path.join(dir, KEPT_MARKER);
+    await symlink(elsewhere, file);
+    writeKeptMarker(file, marker(dir));
+    expect(await readFile(elsewhere, "utf8")).toBe("keep me");
+    expect(readKeptMarker(file)).toEqual(marker(dir));
+    expect((await readdir(dir)).sort()).toEqual(["elsewhere.json", KEPT_MARKER].sort());
   });
 
   it("must agree with itself", () => {

@@ -77,3 +77,17 @@ export function demoWav(seconds = 3, sampleRate = 16_000): Buffer {
   }
   return buffer;
 }
+
+/**
+ * Variables that make Playwright drive a browser somewhere else (a Selenium
+ * grid, a remote endpoint, another Chrome) instead of the local one it
+ * launches with our isolation.
+ */
+export const REMOTE_BROWSER_ENV = /^(SELENIUM_REMOTE_[A-Z0-9_]*|PW_TEST_CONNECT_[A-Z0-9_]*|PW_TEST_REUSE_CONTEXT|PLAYWRIGHT_SERVICE_[A-Z0-9_]*|PLAYWRIGHT_CONNECT_[A-Z0-9_]*|PLAYWRIGHT_WS_ENDPOINT|PW_CHROMIUM_ATTACH_TO_OTHER)$/u;
+
+/** The names of remote-browser variables that are set in `env`. */
+export function remoteBrowserVariables(env: NodeJS.ProcessEnv): string[] {
+  return Object.keys(env)
+    .filter((name) => REMOTE_BROWSER_ENV.test(name) && env[name] !== undefined)
+    .sort();
+}

@@ -4,8 +4,9 @@
 // directories and a random nonce, and the bb must hold a project named after
 // that nonce whose checkout is the marker's demo directory.
 
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, relative } from "node:path";
+import { randomBytes } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
 
 import { z } from "zod";
 
@@ -54,9 +55,21 @@ export function parseKeptMarker(value: unknown): KeptMarker {
   return marker;
 }
 
-/** Writes the marker owner-only (mode 0600). */
+/**
+ * Writes the marker atomically and owner-only: a new file (mode 0600,
+ * `wx`, so never through an existing file or symlink) next to it, then a
+ * rename over `path`, which replaces a symlink there instead of following it.
+ */
 export function writeKeptMarker(path: string, marker: KeptMarker): void {
-  writeFileSync(path, JSON.stringify(parseKeptMarker(marker), null, 2) + "\n", { mode: 0o600, flag: "w" });
+  const text = JSON.stringify(parseKeptMarker(marker), null, 2) + "\n";
+  const temporary = join(dirname(path), `.${basename(path)}.${randomBytes(6).toString("hex")}.tmp`);
+  writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });
+  try {
+    renameSync(temporary, path);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
 }
 
 /**

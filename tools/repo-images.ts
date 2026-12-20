@@ -23,14 +23,16 @@
 // Which bb: the marker (0600, owned by you) names the bb's port, its work and
 // data directories and a random nonce. The data directory must name that
 // port in bb-app-runtime.json with a running pid. Before anything that
-// writes, the bb must answer, without a redirect, with the demo project named
-// after that nonce whose checkout is the marker's demo directory, and with
-// the data directory's host id among its machines. Every request of the
-// bb CLI and of Chrome goes through a loopback proxy to that one port that
-// refuses every redirect; Chrome may load nothing else.
+// writes, the bb must list exactly one project, the demo project named after
+// that nonce whose checkout is the marker's demo directory, and the data
+// directory's host id among its machines. The bb CLI (as its server) and
+// Chrome (as its only proxy, loopback and WebSockets included) reach bb only
+// through a loopback guard proxy that forwards to that one port and refuses
+// every redirect; service workers are blocked. Remote-browser variables
+// (SELENIUM_REMOTE_URL, ...) are refused before anything runs.
 //
 // What it changes there, so the images hold no private data: the machine is
-// renamed to "workstation", threads are archived, and the plugin points at a
+// renamed to "workstation", the demo project's threads are archived, and the plugin points at a
 // local demo gateway (fixed replies) and then at
 // https://gateway.example.com/v1, with a random demo key that is only ever
 // shown masked. A text preflight runs on every frame, just before and just
@@ -48,11 +50,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
+import type { Browser, BrowserContext, Page } from "playwright-core";
 
 import { dataDirIdentity, holdsHost, holdsKeptProject, KEPT_MARKER, ownDirectory, readKeptMarker, type KeptMarker } from "./livecheck/kept-bb.js";
 import { allowListed, portInUse, run, stopChildren } from "./livecheck/throwaway-bb.js";
-import { checkBase, demoWav, findPrivate, privateValues } from "./repo-images/checks.js";
+import { checkBase, demoWav, findPrivate, privateValues, remoteBrowserVariables } from "./repo-images/checks.js";
 import { DEMO_REPLIES, startDemoGateway, type DemoGateway } from "./repo-images/demo-gateway.js";
 import { preflight, startGuardProxy, type GuardProxy } from "./repo-images/guard-proxy.js";
 
@@ -78,6 +80,15 @@ const { values } = parseArgs({
 });
 
 const log = (line: string) => console.log(`[repo-images] ${line}`);
+
+// Playwright would drive a remote browser instead of our isolated local one.
+// Refused before anything else; removed as well, before Playwright is loaded.
+const remote = remoteBrowserVariables(process.env);
+for (const name of remote) delete process.env[name];
+if (remote.length > 0) {
+  console.error(`[repo-images] refusing to run with ${remote.join(", ")} set: Playwright would use a remote browser`);
+  process.exit(1);
+}
 const shown = (path: string) => (path.startsWith(ROOT + "/") ? path.slice(ROOT.length + 1) : path);
 
 // Everything the run starts; cleanup() ends all of it, on every exit path.
@@ -87,6 +98,8 @@ let proxy: GuardProxy | null = null;
 let browser: Browser | null = null;
 let needles: string[] = [];
 const blocked = new Set<string>();
+/** Exit code of a signal that ended the run, once one arrived. */
+let signalled: number | null = null;
 
 let cleaning: Promise<void> | null = null;
 function cleanup(): Promise<void> {
@@ -102,6 +115,8 @@ function cleanup(): Promise<void> {
 
 for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143], ["SIGHUP", 129]] as const) {
   process.on(signal, () => {
+    if (signalled !== null) return;
+    signalled = code;
     log(`${signal}: stopping`);
     void cleanup().finally(() => process.exit(code));
   });
@@ -186,9 +201,16 @@ async function main(): Promise<void> {
   };
   const cliJson = async <T>(args: string[]): Promise<T> => JSON.parse(await cli([...args, "--json"])) as T;
 
-  if (!holdsKeptProject(await cliJson<unknown>(["project", "list"]), marker)) {
-    throw new Error(`${base} does not hold the marker's demo project ${marker.project.name} at ${marker.project.path}: not the bb that npm run livecheck -- --keep left running`);
+  // Exactly the nonce demo project, nothing else: any other project is someone's work.
+  const projects = await cliJson<unknown>(["project", "list"]);
+  if (!Array.isArray(projects) || projects.length !== 1 || !holdsKeptProject(projects, marker)) {
+    throw new Error(
+      `${base} does not list exactly the marker's demo project ${marker.project.name} at ${marker.project.path}` +
+        ` (${Array.isArray(projects) ? `${projects.length} project(s)` : "no project list"}): not the bb that npm run livecheck -- --keep left running`,
+    );
   }
+  const projectId = (projects[0] as { id?: unknown }).id;
+  if (typeof projectId !== "string" || projectId === "") throw new Error("the demo project has no id");
   const machines = await cliJson<Array<{ id: string; name: string }>>(["machine", "list"]);
   if (!holdsHost(machines, identity.hostId)) throw new Error(`${base} does not run on the marker's data directory (its machines do not include that directory's host id)`);
   if (proxy.refused.length > 0) throw new Error(`the bb answered with redirects: ${proxy.refused.join("; ")}`);
@@ -213,29 +235,30 @@ async function main(): Promise<void> {
     const name = index === 0 ? MACHINE_NAME : `${MACHINE_NAME}-${index + 1}`;
     if (machine.name !== name) await cli(["machine", "rename", machine.id, name]);
   }
-  for (const thread of await cliJson<Array<{ id: string }>>(["thread", "list"])) await cli(["thread", "archive", thread.id]);
+  // Only the demo project's threads.
+  for (const thread of await cliJson<Array<{ id: string; projectId?: string | null }>>(["thread", "list", "--project", projectId])) {
+    if (thread.projectId !== projectId) throw new Error(`bb listed thread ${thread.id} of another project for the demo project`);
+    await cli(["thread", "archive", thread.id]);
+  }
   for (const task of TASKS) await cli(["settings", "ai-services", "set", task, SERVICE_ID, "--plugin", PLUGIN_ID]);
   await cli(["plugin", "config", PLUGIN_ID, "set", "baseUrl", gateway.baseUrl]);
   await cli(["plugin", "config", PLUGIN_ID, "set", "apiKey", apiKey]);
   log("prepared: machine renamed, threads archived, AI Gateway for all three tasks, demo gateway");
 
-  // 3. Chrome: isolated, and it may load nothing but the proxy.
+  // 3. Chrome: isolated, and its only way out is the guard proxy.
   const wav = join(work, "dictation.wav");
   writeFileSync(wav, demoWav());
-  browser = await chromium.launch({
+  const { guardedContext, launchGuardedBrowser } = await import("./repo-images/browser.js");
+  const guard = proxy;
+  browser = await launchGuardedBrowser({
     executablePath: values.chrome,
     env: isolated(home),
+    proxy: guard,
     args: ["--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream", `--use-file-for-fake-audio-capture=${wav}`],
   });
   const newPage = async (scale = 1): Promise<{ context: BrowserContext; page: Page }> => {
-    const context = await browser!.newContext({ viewport: VIEWPORT, deviceScaleFactor: scale, colorScheme: "light", locale: "en-US" });
-    await context.route("**/*", (route) => {
-      const url = new URL(route.request().url());
-      if (url.origin === viaProxy || url.protocol === "data:" || url.protocol === "blob:") return route.continue();
-      blocked.add(url.origin);
-      return route.abort("blockedbyclient");
-    });
-    await context.grantPermissions(["microphone"], { origin: viaProxy });
+    const { context, blocked: aborted } = await guardedContext(browser!, guard, { viewport: VIEWPORT, deviceScaleFactor: scale, microphone: true });
+    context.on("close", () => aborted.forEach((origin) => blocked.add(origin)));
     return { context, page: await context.newPage() };
   };
 
@@ -243,7 +266,7 @@ async function main(): Promise<void> {
   const finishGuide = async () => {
     const { context, page } = await newPage();
     try {
-      await page.goto(`${viaProxy}/`, { waitUntil: "domcontentloaded" });
+      await page.goto(`${base}/`, { waitUntil: "domcontentloaded" });
       const step = page.locator('nav button[aria-current="step"]');
       const sidebar = page.locator('[data-sidebar="sidebar"]');
       await step.or(sidebar).first().waitFor({ state: "visible", timeout: 30_000 });
@@ -266,7 +289,7 @@ async function main(): Promise<void> {
 
   /** Settings → AI services with both tests answered by the demo gateway. */
   const openTestedAiServices = async (page: Page) => {
-    await page.goto(`${viaProxy}/settings/ai-services`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${base}/settings/ai-services`, { waitUntil: "domcontentloaded" });
     await page.locator('button:has-text("AI Gateway")').nth(TASKS.length - 1).waitFor({ timeout: 30_000 });
     for (const name of ["Test thread titles", "Test commit messages"]) await page.getByRole("button", { name, exact: true }).click({ timeout: 30_000 });
     for (const reply of [DEMO_REPLIES.title, DEMO_REPLIES.commit]) await page.getByText(`“${reply}” from AI Gateway`).waitFor({ timeout: 20_000 });
@@ -284,7 +307,7 @@ async function main(): Promise<void> {
   }
   {
     const { context, page } = await newPage();
-    await page.goto(`${viaProxy}/settings/ai-services`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${base}/settings/ai-services`, { waitUntil: "domcontentloaded" });
     await page.locator('button:has-text("AI Gateway")').first().click({ timeout: 30_000 });
     await page.getByText(`From the ${PLUGIN_ID} plugin.`).waitFor();
     await page.getByText(/codex login/u).first().waitFor();
@@ -294,7 +317,7 @@ async function main(): Promise<void> {
   }
   {
     const { context, page } = await newPage();
-    await page.goto(`${viaProxy}/`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${base}/`, { waitUntil: "domcontentloaded" });
     await page.getByRole("button", { name: "Start voice input" }).click({ timeout: 30_000 });
     await page.waitForTimeout(3000);
     await page.getByRole("button", { name: "Stop and add to draft" }).click();
@@ -319,7 +342,7 @@ async function main(): Promise<void> {
   await cli(["plugin", "config", PLUGIN_ID, "set", "baseUrl", SHOWN_BASE_URL]);
   {
     const { context, page } = await newPage();
-    await page.goto(`${viaProxy}/settings/plugins/${PLUGIN_ID}`, { waitUntil: "domcontentloaded" });
+    await page.goto(`${base}/settings/plugins/${PLUGIN_ID}`, { waitUntil: "domcontentloaded" });
     await page.locator(`input[value="${SHOWN_BASE_URL}"]`).waitFor({ timeout: 30_000 });
     await shoot(page, join(values.shots, "plugin-settings.png"));
     await context.close();
@@ -327,7 +350,8 @@ async function main(): Promise<void> {
 
   if (proxy.refused.length > 0) throw new Error(`the bb answered with redirects (refused): ${proxy.refused.join("; ")}`);
   if (gateway.refused.length > 0) throw new Error(`the demo gateway refused requests: ${gateway.refused.join("; ")}`);
-  if (blocked.size > 0) log(`Chrome was kept from loading ${blocked.size} other origin(s): ${[...blocked].join(", ")}`);
+  for (const entry of proxy.blocked) blocked.add(entry.replace(/^\S+ /u, ""));
+  if (blocked.size > 0) log(`Chrome was kept from reaching ${blocked.size} other destination(s): ${[...blocked].join(", ")}`);
   log(`demo gateway answered ${gateway.served.title} title, ${gateway.served.commit} commit and ${gateway.served.transcript} voice request(s)`);
 }
 
@@ -366,7 +390,7 @@ async function socialPreview(hero: Buffer): Promise<void> {
   </header>
   <main><div class="frame"><img src="data:image/png;base64,${hero.toString("base64")}"></div></main>
 </body></html>`;
-  const context = await browser!.newContext({ viewport: { width: 1280, height: 640 }, deviceScaleFactor: 1, offline: true });
+  const context = await browser!.newContext({ viewport: { width: 1280, height: 640 }, deviceScaleFactor: 1, offline: true, serviceWorkers: "block" });
   await context.route("**/*", (route) => (route.request().url().startsWith("data:") ? route.continue() : route.abort("blockedbyclient")));
   const page = await context.newPage();
   await page.setContent(html, { waitUntil: "load" });
@@ -387,4 +411,4 @@ try {
 } finally {
   await cleanup();
 }
-process.exit(failed ? 1 : 0);
+process.exit(signalled ?? (failed ? 1 : 0));

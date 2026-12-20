@@ -76,6 +76,8 @@ if (mode === "live" && values.keep) throw new Error("--keep cannot be combined w
  */
 const keepNonce = randomBytes(8).toString("hex");
 const DEMO_PROJECT = values.keep && mode === "mock" ? keptProjectName(keepNonce) : "livecheck-demo";
+/** Set once bb started and the demo project exists: only then does --keep keep bb and write its marker. */
+let demoProjectCreated = false;
 
 const startTimeoutSeconds = Number(values["start-timeout"]);
 if (!Number.isFinite(startTimeoutSeconds) || startTimeoutSeconds <= 0) throw new Error(`invalid --start-timeout: ${values["start-timeout"]}`);
@@ -240,6 +242,8 @@ async function createWorkspace(): Promise<Workspace | null> {
     const machine = machines[0]?.id;
     assert(machine !== undefined, "the throwaway bb has no machine");
     const project = await cliJson<{ id: string }>(["project", "create", "--name", DEMO_PROJECT, "--root", repo, "--machine", machine]);
+    assert(typeof project.id === "string" && project.id !== "", "bb project create returned no id");
+    demoProjectCreated = true;
     const environment = await cliJson<{ id: string }>(["environment", "create", "--project", project.id, "--provider", "project-checkout"]);
     const deadline = Date.now() + 30_000;
     let status = "";
@@ -810,7 +814,12 @@ async function runLive(): Promise<void> {
 
 // ---------------------------------------------------------------------------
 
-const keepRunning = values.keep && mode === "mock";
+/**
+ * --keep keeps bb only once it started and holds the demo project; a run that
+ * fails before (a busy port, a start timeout) stops it as usual and leaves an
+ * earlier marker as it was.
+ */
+const keepRunning = () => values.keep && mode === "mock" && demoProjectCreated;
 let exiting = false;
 
 /**
@@ -827,7 +836,7 @@ async function teardown(): Promise<boolean> {
     clean = false;
   }
   if (bb !== null) {
-    if (keepRunning) {
+    if (keepRunning()) {
       log(`bb is still running on ${bb.base} (data in ${bb.work}); the mock gateway ends with this run`);
       try {
         mkdirSync(values.out, { recursive: true });
@@ -851,6 +860,7 @@ async function teardown(): Promise<boolean> {
       // A clean environment: BB_CLI would re-exec into the working bb's CLI.
       log(`stop it with: env -i PATH="$PATH" HOME=${bb.home} ${process.execPath} ${join(bb.app, "dist", "bb-app.js")} stop --data-dir ${bb.dataDir}`);
     } else {
+      if (values.keep && mode === "mock") log("--keep: bb has no demo project (the run failed before), so it is stopped and no marker is written");
       let stopped = false;
       try {
         stopped = await bb.stop();
@@ -883,7 +893,8 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
 }
 
 // A report or log tail of an earlier run must not pass for this one.
-for (const file of ["report.md", "report.json", "bb-log-tail.txt", KEPT_MARKER]) {
+// A --keep marker stays: only a kept run replaces it.
+for (const file of ["report.md", "report.json", "bb-log-tail.txt"]) {
   try {
     rmSync(join(values.out, file), { force: true });
   } catch {}
@@ -903,7 +914,7 @@ try {
   const owned = bb as ThrowawayBb | null;
   if (owned !== null && !exiting) {
     // bb stops first and keeps its files: the scan sees its shutdown output too.
-    if (keepRunning) notes.push("--keep: bb is still running, so its shutdown output was not scanned");
+    if (keepRunning()) notes.push("--keep: bb is still running, so its shutdown output was not scanned");
     else await owned.stop();
     try {
       scanForLeaks();
