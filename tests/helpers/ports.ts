@@ -1,5 +1,5 @@
 import { randomBytes, randomInt } from "node:crypto";
-import { closeSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { linkSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 
@@ -65,80 +65,31 @@ function privateDir(dir: string): void {
   }
 }
 
-function running(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+/** The pid written into a lock (for diagnostics and for releasing only one's own), or null when the lock is gone. */
+function lockPid(file: string): number | null {
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-/** A lock's owner pid and inode, or null when the lock is gone. */
-function lockOwner(file: string): { pid: number; ino: number } | null {
-  let fd: number;
-  try {
-    fd = openSync(file, "r");
+    return Number(readFileSync(file, "utf8"));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
-  try {
-    return { ino: fstatSync(fd).ino, pid: Number(readFileSync(fd, "utf8")) };
-  } finally {
-    closeSync(fd);
-  }
-}
-
-/**
- * Takes away a lock whose owner is dead: renamed aside atomically, so of
- * several reclaimers only one moves it. One that moved a lock another
- * reclaimer had just created (the inode differs from the stale one it
- * read) links it back. True when the lock is gone and may be taken.
- */
-function reclaimStale(file: string): boolean {
-  const owner = lockOwner(file);
-  if (owner === null) return true;
-  if (running(owner.pid)) return false;
-  const aside = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.stale`;
-  try {
-    renameSync(file, aside);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-    throw error;
-  }
-  const moved = statSync(aside).ino;
-  if (moved !== owner.ino) {
-    try {
-      linkSync(aside, file);
-    } catch {}
-    rmSync(aside, { force: true });
-    return false;
-  }
-  rmSync(aside, { force: true });
-  return true;
 }
 
 /**
  * Creates `file` holding this process's pid, complete from the first moment
  * (written aside, then hard-linked into place: link fails when the lock
- * exists). A lock of a dead process is reclaimed once.
+ * exists). An existing lock means "taken", whether its owner runs or not:
+ * nothing ever removes another process's lock.
  */
 function lock(file: string): boolean {
   const temp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   writeFileSync(temp, String(process.pid), { mode: 0o600, flag: "wx" });
   try {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        linkSync(temp, file);
-        return true;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      }
-      if (!reclaimStale(file)) return false;
-    }
-    return false;
+    linkSync(temp, file);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw error;
   } finally {
     rmSync(temp, { force: true });
   }
@@ -151,7 +102,9 @@ const held = new Map<number, string[]>();
  * Reserve both ports of a pair with one lock file each: exactly one process
  * of this user gets a port, and overlapping pairs (port + 1 of one is the
  * port of another) exclude each other. A process that dies without
- * releasing leaves its locks; the next one to pick such a port reclaims it.
+ * releasing leaves its locks behind, and its ports stay taken: that wastes
+ * a few of some 22000 candidates, which is cheaper than any reclaim that
+ * could hand a live reservation to a second process.
  */
 function reserve(port: number, dir: string): boolean {
   privateDir(dir);
@@ -174,7 +127,7 @@ export function releasePortPair(port?: number): void {
     if (port !== undefined && pair !== port) continue;
     for (const file of files) {
       // Only a lock that is still this process's.
-      if (lockOwner(file)?.pid === process.pid) rmSync(file, { force: true });
+      if (lockPid(file) === process.pid) rmSync(file, { force: true });
     }
     held.delete(pair);
   }

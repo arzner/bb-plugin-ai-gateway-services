@@ -102,7 +102,8 @@ test proves.
   `tests/helpers/ports.ts` (outside the kernel's ephemeral range, reserved
   with pid lock files shared by all of this user's vitest runs, checked by
   binding; release with `releasePortPair()`), never from `listen(0)`
-  followed by a close. A start that still loses a port race is retried once
+  followed by a close. A lock is never removed by another process, even a
+  dead owner's. A start that still loses a port race is retried once
   on a new pair (`onFreshPair()` in `tests/livecheck/lifecycle.test.ts`).
 - `testTimeout` and `hookTimeout` (60 s) only detect hangs.
 

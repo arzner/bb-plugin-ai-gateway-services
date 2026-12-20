@@ -220,17 +220,22 @@ describe("the throwaway bb's isolation", () => {
     expect(await freePortPair(async () => 30500, async () => true, portsDir)).toBe(30500);
   });
 
-  it("reclaims the reservation of a process that died without releasing it", async () => {
+  it("skips the reservation of a process that died without releasing it, and never removes it", async () => {
     const holder = pickerProcess(portsDir, [30600]);
     expect(await holder.port).toBe(30600);
-    expect(readFileSync(path.join(portsDir, "30600.lock"), "utf8")).toBe(String(holder.child.pid));
-    // A live holder keeps it.
-    await expect(freePortPair(async () => 30600, async () => true, portsDir)).rejects.toThrow(/no free port pair/u);
+    const lockFile = path.join(portsDir, "30601.lock");
+    expect(readFileSync(lockFile, "utf8")).toBe(String(holder.child.pid));
     holder.child.kill("SIGKILL");
     await holder.exited;
-    expect(existsSync(path.join(portsDir, "30600.lock"))).toBe(true);
-    expect(await freePortPair(async () => 30600, async () => true, portsDir)).toBe(30600);
-    expect(readFileSync(path.join(portsDir, "30600.lock"), "utf8")).toBe(String(process.pid));
+    // The stale pair is skipped: the next candidate is taken instead.
+    const offered = [30600, 30601, 30602];
+    expect(await freePortPair(async () => offered.shift()!, async () => true, portsDir)).toBe(30602);
+    expect(readFileSync(lockFile, "utf8")).toBe(String(holder.child.pid));
+    expect(readFileSync(path.join(portsDir, "30600.lock"), "utf8")).toBe(String(holder.child.pid));
+    // Releasing this process's pairs leaves the dead process's locks alone.
+    releasePortPair();
+    expect(existsSync(lockFile)).toBe(true);
+    expect(existsSync(path.join(portsDir, "30602.lock"))).toBe(false);
   });
 
   it("keeps reservations in a private directory of this user, shared by every vitest run", async () => {
