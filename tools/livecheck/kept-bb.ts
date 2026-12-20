@@ -61,12 +61,19 @@ export function parseKeptMarker(value: unknown): KeptMarker {
  * `wx`, so never through an existing file or symlink) next to it, then a
  * rename over `path`, which replaces a symlink there instead of following it.
  */
-export function writeKeptMarker(path: string, marker: KeptMarker): void {
+export function writeKeptMarker(path: string, marker: KeptMarker, beforeRename: () => string | null = () => null): string | null {
   const text = JSON.stringify(parseKeptMarker(marker), null, 2) + "\n";
   const temporary = join(dirname(path), `.${basename(path)}.${randomBytes(6).toString("hex")}.tmp`);
   writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });
   try {
+    // The last word before the marker replaces anything: `path` stays untouched when it objects.
+    const objection = beforeRename();
+    if (objection !== null) {
+      rmSync(temporary, { force: true });
+      return objection;
+    }
     renameSync(temporary, path);
+    return null;
   } catch (error) {
     rmSync(temporary, { force: true });
     throw error;
@@ -148,32 +155,68 @@ export function answers(origin: string, timeoutMs = 5000): Promise<boolean> {
  * when it is: its launcher is still running, its data directory's
  * `bb-app-runtime.json` names its base with a live pid, and it answers.
  */
-export async function stillServing(bb: { base: string; dataDir: string; launcherExited: string | null }, timeoutMs = 5000): Promise<string | null> {
+export async function stillServing(bb: ServingBb, timeoutMs = 5000): Promise<string | null> {
+  const before = processesAlive(bb);
+  if (before !== null) return before;
+  if (!(await answers(bb.base, timeoutMs))) return `${bb.base} does not answer`;
+  // The server can outlive its launcher: the processes again, after the answer.
+  return processesAlive(bb);
+}
+
+export interface ServingBb {
+  base: string;
+  dataDir: string;
+  /** Live value: set once the launcher process has exited. */
+  readonly launcherExited: string | null;
+}
+
+/** Why the launcher or the data directory's runtime pid is gone, or null while both run. Synchronous. */
+export function processesAlive(bb: ServingBb): string | null {
   if (bb.launcherExited !== null) return `the bb launcher exited (${bb.launcherExited})`;
   try {
     dataDirIdentity(bb.dataDir, bb.base);
+    return null;
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
   }
-  return (await answers(bb.base, timeoutMs)) ? null : `${bb.base} does not answer`;
 }
 
 /**
  * Publishes the marker of a kept bb only if it is still serving right now:
- * `stillServing()` again immediately before the atomic replacement, since
- * an earlier verdict may be stale (bb can stop during the final scan).
- * Returns why it did not, with `path` untouched, or null once written.
+ * `stillServing()` again (an earlier verdict may be stale: bb can stop
+ * during the final scan), and its processes once more immediately before
+ * the atomic replacement. Returns why it did not, with `path` untouched,
+ * or null once written.
  */
-export async function publishKeptMarker(
-  path: string,
-  marker: KeptMarker,
-  bb: { base: string; dataDir: string; launcherExited: string | null },
-  check: typeof stillServing = stillServing,
-): Promise<string | null> {
+export async function publishKeptMarker(path: string, marker: KeptMarker, bb: ServingBb, check: typeof stillServing = stillServing): Promise<string | null> {
   const reason = await check(bb);
   if (reason !== null) return reason;
-  writeKeptMarker(path, marker);
-  return null;
+  return writeKeptMarker(path, marker, () => processesAlive(bb));
+}
+
+export interface KeepableBb extends ServingBb {
+  stop(): Promise<boolean>;
+  remove(): string | null;
+}
+
+/**
+ * The end of a --keep run: publish the marker, or, when that fails, stop bb
+ * like any other run (its whole process group, host daemon included) and
+ * remove its run directory. `problems` are what made the run fail.
+ */
+export async function keepOrStop(bb: KeepableBb, path: string, marker: KeptMarker): Promise<{ kept: boolean; problems: string[] }> {
+  let reason: string | null;
+  try {
+    reason = await publishKeptMarker(path, marker, bb);
+  } catch (error) {
+    reason = `could not write it: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  if (reason === null) return { kept: true, problems: [] };
+  const problems = [`--keep: no marker for bb (${reason}); an earlier one is left as it was, and bb is stopped`];
+  if (!(await bb.stop())) problems.push("the throwaway bb did not stop");
+  const left = bb.remove();
+  if (left !== null) problems.push(`the run directory was not removed: ${left}`);
+  return { kept: false, problems };
 }
 
 /** True when the machines a bb returned (`bb machine list --json`) include `hostId`. */

@@ -32,7 +32,7 @@ import { NO_FFMPEG_MESSAGE, startGateway, type Gateway, type GatewayRequest } fr
 import { checkChunks, longRecordings, parseTranscript, shortRecordings, writeRecording, type Recording } from "./livecheck/recordings.js";
 import { BUDGET_MS, BUDGET_SHARE, overBudget, Redactor, renderReport, writeReport, type Area, type Check } from "./livecheck/report.js";
 import { collectOutputs, scanFiles, type Exemption } from "./livecheck/leaks.js";
-import { KEPT_MARKER, keptProjectName, publishKeptMarker, stillServing } from "./livecheck/kept-bb.js";
+import { keepOrStop, KEPT_MARKER, keptProjectName, stillServing } from "./livecheck/kept-bb.js";
 import { checkPort, DEFAULT_PORT, stopChildren, ThrowawayBb, which, type CliResult } from "./livecheck/throwaway-bb.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -851,33 +851,34 @@ async function teardown(): Promise<boolean> {
   }
   if (bb !== null) {
     if (await keepRunning()) {
-      log(`bb is still running on ${bb.base} (data in ${bb.work}); the mock gateway ends with this run`);
       try {
         mkdirSync(values.out, { recursive: true });
-        const marker = join(values.out, KEPT_MARKER);
-        const stopped = await publishKeptMarker(marker, {
-          version: 1,
-          base: bb.base,
-          port: bb.port,
-          work: bb.work,
-          dataDir: bb.dataDir,
-          home: bb.home,
-          app: bb.app,
-          nonce: keepNonce,
-          project: { name: DEMO_PROJECT, path: join(bb.work, "demo") },
-        }, bb);
-        if (stopped === null) log(`marker for npm run repo-images: ${marker}`);
-        else {
-          clean = false;
-          problems.push(`--keep: bb stopped before its marker was written (${stopped}); no marker written, an earlier one is left as it was`);
-          log(`--keep: bb stopped before its marker was written (${stopped})`);
-        }
-      } catch (error) {
+      } catch {} // keepOrStop() then fails to write and stops bb.
+      const marker = join(values.out, KEPT_MARKER);
+      const kept = await keepOrStop(bb, marker, {
+        version: 1,
+        base: bb.base,
+        port: bb.port,
+        work: bb.work,
+        dataDir: bb.dataDir,
+        home: bb.home,
+        app: bb.app,
+        nonce: keepNonce,
+        project: { name: DEMO_PROJECT, path: join(bb.work, "demo") },
+      });
+      for (const problem of kept.problems) {
         clean = false;
-        problems.push(`could not write the --keep marker: ${error instanceof Error ? error.message : String(error)}`);
+        problems.push(problem);
+        log(problem);
       }
-      // A clean environment: BB_CLI would re-exec into the working bb's CLI.
-      log(`stop it with: env -i PATH="$PATH" HOME=${bb.home} ${process.execPath} ${join(bb.app, "dist", "bb-app.js")} stop --data-dir ${bb.dataDir}`);
+      // Stopped and removed: a later teardown (a signal) has nothing to keep.
+      if (!kept.kept) keepVerdict = Promise.resolve(false);
+      else {
+        log(`bb is still running on ${bb.base} (data in ${bb.work}); the mock gateway ends with this run`);
+        log(`marker for npm run repo-images: ${marker}`);
+        // A clean environment: BB_CLI would re-exec into the working bb's CLI.
+        log(`stop it with: env -i PATH="$PATH" HOME=${bb.home} ${process.execPath} ${join(bb.app, "dist", "bb-app.js")} stop --data-dir ${bb.dataDir}`);
+      }
     } else {
       let stopped = false;
       try {
