@@ -4,7 +4,7 @@ Each release notes the bb version it was checked against.
 
 ## Unreleased
 
-- `scripts/bundle-inventory.mjs` attributes bundled code to the package after the last `node_modules/`, so a nested dependency is listed as its own package instead of counting as its parent; `--check` without a notices file now fails instead of only printing the inventory. The current bundle lists the same 12 packages.
+- `scripts/bundle-inventory.mjs` attributes bundled code to the package after the last path segment that is exactly `node_modules`, so a nested dependency is listed as its own package instead of counting as its parent; `--check` without a notices file now fails instead of only printing the inventory. The current bundle lists the same 12 packages.
 
 ## 0.1.2 (bb 0.52.0)
 

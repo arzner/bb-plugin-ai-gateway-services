@@ -46,13 +46,29 @@ for (const line of map.mappings.split(";")) {
   }
 }
 
+/**
+ * The npm package a source path belongs to: the segment after the last path
+ * segment that is exactly `node_modules` (a nested dependency is its own
+ * package), with its scope for `@scope/name`. Null outside node_modules.
+ */
+function packageOf(path) {
+  const segments = path.split(/[\\/]/u);
+  for (let i = segments.length - 2; i >= 0; i -= 1) {
+    if (segments[i] !== "node_modules") continue;
+    const first = segments[i + 1];
+    if (!first) return null;
+    if (!first.startsWith("@")) return first;
+    const second = segments[i + 2];
+    return second ? `${first}/${second}` : null;
+  }
+  return null;
+}
+
 const packages = new Map();
 map.sources.forEach((path, i) => {
-  // The package is the one after the last node_modules/ (a nested dependency
-  // is its own package, not part of its parent).
-  const match = /.*node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(path);
-  if (!match || segmentsPerSource[i] === 0) return;
-  packages.set(match[1], (packages.get(match[1]) ?? 0) + segmentsPerSource[i]);
+  const name = packageOf(path);
+  if (!name || segmentsPerSource[i] === 0) return;
+  packages.set(name, (packages.get(name) ?? 0) + segmentsPerSource[i]);
 });
 const sorted = [...packages.entries()].sort(([a], [b]) => a.localeCompare(b));
 for (const [name, segments] of sorted) console.log(`${name}\t${segments} mapped segments`);
