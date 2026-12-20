@@ -2,6 +2,25 @@
 
 Each release notes the bb version it was checked against.
 
+## 0.1.2 (bb 0.52.0)
+
+Fixes installing the plugin from git; the bundled code is unchanged
+(`dist/server.js` is byte-for-byte the same as in 0.1.1).
+
+- **Fixed: installing from git** (#17). `bb plugin install git:...` failed
+  with `Could not resolve "@ts-audio/wav"` (and `flac`, `ogg`, `opus`,
+  `vorbis`): bb's git install runs `npm install --omit=dev --omit=optional
+  --ignore-scripts`, and these packages were only optional dependencies of
+  `@ts-audio/core`, whose code imports them. They are now direct
+  dependencies, pinned to `0.3.0` like the other `@ts-audio` packages.
+  Ogg/Vorbis stays unsupported.
+- **The live check installs the plugin like a git install** (#17): from a
+  clean `git archive HEAD` with `.npmrc`/`.yarnrc`/`.yarnrc.yml` removed and
+  bb's own `npm install --omit=dev --omit=optional --ignore-scripts --no-audit
+  --no-fund`, instead of from the checkout with its full `node_modules`, so CI
+  fails on a dependency that a git install would miss
+  ([docs/LIVECHECK.md](docs/LIVECHECK.md)).
+
 ## 0.1.1 (bb 0.52.0)
 
 Images for the marketplace listing and the repository page; the plugin's
