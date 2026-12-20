@@ -167,7 +167,7 @@ Vorbis (Ogg or WebM) is not decoded: no browser `MediaRecorder` records it (Fire
 
 ### 4.3 Decoder Choice and License Audit
 
-Only MIT / BSD / Apache-2.0 / zlib code may be bundled. The inventory below is derived from the built output: `node scripts/bundle-inventory.mjs dist/server.js.map` lists every npm package whose code the source map attributes generated code to (packages esbuild tree-shook away entirely are listed in `sources` but contribute nothing, so they do not count). CI runs it with `--check THIRD_PARTY_NOTICES.md` after the build. The audio packages were inventoried from a build whose server entry imports `src/audio`; the plugin's own entry bundles them once the transcription client (issue #2) imports the library. Audited in December 2026:
+Only MIT / BSD / Apache-2.0 / zlib code may be bundled. The inventory below is derived from the built output: `node scripts/bundle-inventory.mjs dist/server.js.map` lists every npm package whose code the source map attributes generated code to (packages esbuild tree-shook away entirely are listed in `sources` but contribute nothing, so they do not count). CI runs it with `--check THIRD_PARTY_NOTICES.md` after the build. Since the transcription client (issue #2, `src/recording.ts`) imports the library, the plugin's own entry bundles the audio packages, so the check covers them in the real bundle. Audited in December 2026:
 
 | Package (version) | License | Contains | Decision |
 | --- | --- | --- | --- |
@@ -262,22 +262,45 @@ Dedicated gateway variables (`AI_GATEWAY_*`, `OMNIROUTE_*`) that end up unused (
 
 ```text
 bb-plugin-ai-gateway-services/
-├── package.json              # Headless server-only BB plugin (`bb.server`, zero frontend bundle bloat)
+├── package.json              # Headless server-only BB plugin (`bb.server`, zero frontend bundle)
 ├── tsconfig.json
+├── THIRD_PARTY_NOTICES.md    # Licenses of every package in dist/server.js (checked in CI)
+├── PLUGIN_OVERVIEW.md        # Marketplace overview
+├── scripts/
+│   └── bundle-inventory.mjs  # Bundled packages from the source map; --check against the notices
+├── skills/ai-gateway-services/SKILL.md
 ├── src/
-│   ├── server.ts             # `defineServerPlugin`: settings, `experimental_aiServices.register`, CLI
+│   ├── server.ts             # Plugin entry: settings, `experimental_aiServices.register`, CLI (`status`, `test`)
 │   ├── config.ts             # Env / `0600` file / plugin-settings resolver + URL & model normalization
-│   ├── complete.ts           # `/v1/responses` (JSON + SSE) & `/v1/chat/completions` + fast model failover
-│   ├── transcribe.ts         # `/v1/audio/transcriptions`, `codex/transcribe` form rules, 2-slot semaphore + retry
-│   └── audio/
-│       ├── decode.ts         # Embedded WASM audio decoder (`webm`, `mp4`, `ogg`, `wav`, `mp3` -> 16kHz mono PCM)
-│       ├── splitter.ts       # RMS silence-window detector (`75s..110s`) + 44-byte RIFF WAV encoder
-│       └── wav.ts            # Fast WAV header duration inspector & PCM RIFF builder
-└── test/
-    ├── complete.test.ts      # 8s timeout budget, SSE/JSON parsing, luna failover
-    ├── transcribe.test.ts    # FormData strictness (`no prompt` on `codex/transcribe`), 503 retry, 413 fallback
-    ├── splitter.test.ts      # Synthetic 5-minute (300s) Opus/WebM & WAV silence-splitting unit tests
-    └── config.test.ts        # Symlink & permissive-mode (`0644`) rejection via `lstat`
+│   ├── complete.ts           # `/responses` (JSON + SSE) & `/chat/completions` + fast model failover
+│   ├── transcribe.ts         # `/audio/transcriptions`: codex form rules, shared semaphore, retries, 413 fallback, the `RecordingAudio` seam
+│   ├── recording.ts          # `RecordingAudio` adapter over `src/audio` (plan, split)
+│   ├── voice-sample.ts       # WAV chime generated in memory for `test --task voice`
+│   └── audio/                # Embedded audio library, no ffmpeg (section 4)
+│       ├── index.ts          # `planTranscription`, `splitRecording`, `decodeAudio`, WAV helpers
+│       ├── fast-path.ts      # Fast vs chunked path without decoding (section 4.1)
+│       ├── format.ts         # Container sniffing; MIME type as a hint
+│       ├── containers/       # webm.ts, mp4.ts, ogg.ts, mpeg.ts (MP3, ADTS) demuxers
+│       ├── wav.ts            # RIFF/RF64/BW64 parsing and the 44-byte RIFF writer
+│       ├── codecs.ts         # libopus (WASM), AAC-LC and MP3 (TypeScript), PCM packet decoders
+│       ├── timeline.ts       # Playable length, gaps, work budget, format limits
+│       ├── decode.ts         # Demux -> decode -> mono -> trim -> resample -> Int16Array
+│       ├── resample.ts       # Polyphase sinc resampler
+│       ├── splitter.ts       # Silence analysis, cut search (75..110 s after the previous cut), WAV chunks
+│       └── track.ts, bytes.ts, errors.ts
+└── tests/
+    ├── helpers/              # fake-gateway.ts (local HTTP gateway), fake-omniroute.ts (codex-stt rules, fake audio)
+    ├── fixtures/             # Real MediaRecorder / encoder recordings (see its README)
+    ├── audio/                # Audio library: decoding, planning, splitting, hostile inputs, 5-minute pipelines
+    ├── complete.test.ts      # 8 s budget, SSE/JSON parsing, model failover
+    ├── config.test.ts        # Credential sources, symlink & permissive-mode rejection
+    ├── local-file.test.ts
+    ├── transcribe.test.ts    # Form rules, prompt handling, concurrency, retries, 413 fallback, abort, deadline
+    ├── recording.test.ts     # The `src/audio` adapter
+    ├── audio-seam.test.ts    # Contract for every `RecordingAudio` (ambiguous WAV layouts never sent whole)
+    ├── voice-e2e.test.ts     # Real fixtures through the transcriber and a decoding fake OmniRoute
+    ├── server.test.ts        # Registration, settings, CLI, redaction
+    └── public-sdk-only.test.ts
 ```
 
 - **Milestone 1 (`v0.1.0`)**: Core `ai-gateway` service (`complete`, `transcribe`, `status`), `OmniRoute` `codex/transcribe` + `codex/gpt-6-luna` defaults, embedded WASM audio decoding + RMS silence-aware multi-minute chunking, `bb ai-gateway-services` CLI (`status`, `test`), full unit/integration test suite, and GitHub Actions CI.

@@ -5,7 +5,10 @@ export interface RecordedRequest {
   method: string;
   path: string;
   headers: IncomingMessage["headers"];
+  /** Parsed JSON body (`{}` for other content types). */
   body: Record<string, unknown>;
+  /** Parsed `multipart/form-data` body, when the request has one. */
+  form?: FormData;
 }
 
 export type GatewayHandler = (
@@ -27,18 +30,30 @@ export async function startFakeGateway(handler: GatewayHandler): Promise<FakeGat
     const chunks: Buffer[] = [];
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
     req.on("end", () => {
-      const raw = Buffer.concat(chunks).toString("utf8");
-      const request: RecordedRequest = {
-        method: req.method ?? "",
-        path: req.url ?? "",
-        headers: req.headers,
-        body: raw === "" ? {} : (JSON.parse(raw) as Record<string, unknown>),
+      const buffer = Buffer.concat(chunks);
+      const contentType = req.headers["content-type"] ?? "";
+      const parse = async (): Promise<RecordedRequest> => {
+        const base = { method: req.method ?? "", path: req.url ?? "", headers: req.headers };
+        if (contentType.startsWith("multipart/form-data")) {
+          const form = await new Request("http://fake.invalid/", {
+            method: "POST",
+            headers: { "content-type": contentType },
+            body: buffer,
+          }).formData();
+          return { ...base, body: {}, form };
+        }
+        const raw = buffer.toString("utf8");
+        return { ...base, body: raw === "" ? {} : (JSON.parse(raw) as Record<string, unknown>) };
       };
-      requests.push(request);
-      Promise.resolve(handler(request, res)).catch((error: unknown) => {
-        res.statusCode = 599;
-        res.end(String(error));
-      });
+      parse()
+        .then((request) => {
+          requests.push(request);
+          return handler(request, res);
+        })
+        .catch((error: unknown) => {
+          res.statusCode = 599;
+          res.end(String(error));
+        });
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));

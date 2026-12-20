@@ -13,7 +13,7 @@ When coding agents (`Codex`, `Claude Code`, `Antigravity` ACP, etc.) connect thr
   - **Thread titles (`thread-title`) & Commit messages (`commit-message`)**: Ultra-fast zero-reasoning completions via `POST /v1/responses` (with automatic fallback to `POST /v1/chat/completions`), defaulting to `codex/gpt-6-luna` → `codex/gpt-5.6-luna` (`reasoning.effort: "none"`, `store: false`) within BB's strict `8 s` task budget.
 - **Zero-dependency multi-minute voice dictation (no system `ffmpeg` required)**:
   - Short recordings (`<= 105 s`) stream straight through to the gateway untouched with zero CPU overhead.
-  - Long voice notes (`2–10+ minutes`) that would otherwise hit upstream `120 s` (`HTTP 413`) single-clip limits are decoded in-memory via an embedded **WebAssembly (WASM)** audio decoder (`audio/webm` Opus, `audio/mp4` AAC/Opus, `audio/ogg`, `audio/wav`), split at natural silence pauses (RMS energy minima between `85 s` and `110 s`) into `16 kHz` mono `16-bit` WAV segments, transcribed with bounded concurrency (`<= 2` in-flight slots + automatic retry on `503`/`429`), and joined cleanly within BB's `70 s` voice timeout.
+  - Long voice notes (`2–10+ minutes`) that would otherwise hit upstream `120 s` (`HTTP 413`) single-clip limits are decoded in-memory by an embedded audio library (libopus as **WebAssembly (WASM)**, AAC and MP3 in TypeScript: `audio/webm` Opus/PCM, `audio/mp4` AAC/Opus, `audio/ogg` Opus, `audio/wav`, `audio/mpeg`, `audio/aac`), split at natural pauses (each cut in the lowest-energy pause `75–110 s` after the previous one, aiming for `95 s`) into `16 kHz` mono `16-bit` WAV segments of at most `110 s`, transcribed with bounded concurrency (`<= 2` in-flight slots + automatic retry on `503`/`429`), and joined cleanly within BB's `70 s` voice timeout.
 - **Zero duplicate secret storage**:
   - Supports BB server-side secret settings (`secret: true`) as well as automatic discovery from the BB server environment (`AI_GATEWAY_API_KEY` / `OMNIROUTE_API_KEY`, `AI_GATEWAY_BASE_URL` / `OMNIROUTE_BASE_URL`) or a mode-`0600` local runtime environment file verified with `lstat`.
 - **CLI & settings diagnostics**:
@@ -30,6 +30,7 @@ Select the service per task in **Settings → AI services**, or:
 ```sh
 bb settings ai-services set thread-title ai-gateway
 bb settings ai-services set commit-message ai-gateway
+bb settings ai-services set voice ai-gateway
 ```
 
 Plugin settings (**Settings → Installed plugins → AI Gateway Services**, or `bb plugin config ai-gateway-services`):
@@ -53,12 +54,24 @@ Inside 2 and 3 a complete same-prefix pair wins: `AI_GATEWAY_BASE_URL` + `AI_GAT
 
 Text completions try `textModels` in order. The time left in BB's `8 s` budget, counted from when BB calls the service (including reading the configuration), is split evenly between the models still to try. The next model is tried after a timeout, `404`, `408`, `429`, `5xx`, an empty, failed, truncated (`finish_reason: length`), unfinished (no `response.completed` / `[DONE]`) or interrupted reply, or a `400`/`422` about the model or a model-dependent parameter (decided by the error's `code`/`param`, then by a narrow message check). Authentication errors (`401`/`403`), redirects, other request errors such as `413`, content-filtered prompts (`error.code: content_filter`) and replies (`finish_reason: content_filter`), and connection failures stop immediately. In `auto` mode the same model is first retried on the other endpoint when `/responses` (or `/chat/completions`) is rejected with `400`, `404`, `405`, `415`, `422` or `501`; if the other endpoint is merely unavailable (`404`/`405`/`501`), the first failure still decides, and when both endpoints are unavailable at the endpoint level only a `404` moves on to the next model (an error whose `code`/`param` names the model is judged as a model failure). A model whose `/responses` endpoint is missing is remembered and asked on `/chat/completions` first. The key is redacted from every error message and reply.
 
+Voice input sends `POST {baseUrl}/audio/transcriptions` with `voiceModel`, within BB's `70 s` budget counted from when BB calls the service:
+
+- `codex/*` and `cx/*` transcribe models (OmniRoute's `codex-stt`) get only `file`, `model` and `response_format=json`. Other models also get BB's vocabulary hint as `prompt`. A `400` that says the gateway does not take a `prompt` field at all (an unsupported-field `code` for `prompt`, or such a message without a specific `code`) is retried without it and remembered for that gateway and model; any other `400` about the prompt, including structured value errors (`code: "invalid_value"`, length limits), drops the hint for the rest of that dictation only, and an error whose `param` names another field is not about the prompt.
+- The file goes out under the MIME type and extension of the container its bytes show (a WAV that BB labels `audio/webm` is sent as `audio/wav`); a matching type keeps its parameters. WebM and Matroska labels are kept for either EBML DocType (Chrome labels its DocType-`matroska` PCM recordings `audio/webm`); a label from another family becomes `audio/webm` or `audio/x-matroska` (`.mka`) as the DocType says.
+- A recording goes whole in one request, untouched, when its container or packets show it is at most `105 s` long, or when its length is unknown but the file is at most `380 KiB`. Longer or larger recordings, and any whole recording the gateway rejects with `413`, are decoded inside the plugin, split at pauses into WAV chunks of at most `110 s` (silent chunks are skipped), transcribed and joined in order. A recording the plugin cannot decode (for example Ogg Vorbis, or a WAV file with several `data` chunks) is not sent: nothing proves it is under the gateway's `120 s` limit and it could not be split, and the error says so. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) section 4.
+- At most `maxConcurrency` requests are in flight across all dictations; a changed setting applies at once to queued requests too. The time left is checked again when a request gets its slot. `429`, `502`, `503`, `504` and connection failures are retried up to four times with exponential backoff and jitter (`Retry-After` is honored); a retry that cannot finish before the deadline is not started. `401`/`403` (decided on the status line), redirects and other errors stop at once, and one failed chunk cancels the others, queued or in flight. A `200` reply must be JSON with `text` (an `error` envelope fails) or `text/plain`; anything else, such as an HTML sign-in page, is an error.
+- Errors are shown in BB's composer banner, which keeps the recording for Retry and Download. The key is redacted from every message and transcript.
+
 ## CLI
 
 ```sh
 bb ai-gateway-services status [--json]                            # resolved values and their sources (never the key)
 bb ai-gateway-services test --task complete [--prompt "..."] [--json]  # one real request with BB's time budget
+bb ai-gateway-services test --task voice [--json]                    # transcribe a 1.5 s WAV generated in memory
+bb ai-gateway-services test --task all [--json]                      # both; exits non-zero if either fails
 ```
+
+The voice test recording is a chime without speech, so an empty transcript is a pass.
 
 ## Development
 

@@ -58,6 +58,7 @@ Read `README.md` and `docs/ARCHITECTURE.md` for the full specification.
 
 ```sh
 npm test && npm run typecheck && npm run build
+node scripts/bundle-inventory.mjs dist/server.js.map --check THIRD_PARTY_NOTICES.md
 bb plugin publish --check
 ```
 

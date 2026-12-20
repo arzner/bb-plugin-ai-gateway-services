@@ -130,14 +130,14 @@ const structuredErrorSchema = z.looseObject({
   param: z.string().nullish(),
 });
 
-interface ParsedErrorBody {
+export interface ParsedErrorBody {
   /** Error message (or the raw body when it is not a known JSON shape). */
   message: string;
   code?: string;
   param?: string;
 }
 
-function parseErrorBody(body: string): ParsedErrorBody {
+export function parseErrorBody(body: string): ParsedErrorBody {
   try {
     const parsed = structuredErrorSchema.safeParse(JSON.parse(body));
     if (parsed.success) {
@@ -427,7 +427,7 @@ export class TextCompleter {
         );
       }
       if (!response.ok) {
-        const errorBody = await this.readErrorBody(response, target.apiKey);
+        const errorBody = await readErrorBody(response, target.apiKey, this.errorBodyTimeoutMs);
         if (isContentFilterRejection(errorBody)) {
           // Terminal before protocol negotiation and model failover.
           throw new AttemptFailure(
@@ -465,33 +465,6 @@ export class TextCompleter {
     } finally {
       clearTimeout(timer);
     }
-  }
-
-  /** Best-effort, bounded read of an error body, with the key redacted; never throws. */
-  private async readErrorBody(response: Response, secret: string): Promise<string> {
-    if (response.body === null) return "";
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const expired = new Promise<"timeout">((resolve) => {
-      timer = setTimeout(() => resolve("timeout"), this.errorBodyTimeoutMs);
-    });
-    try {
-      while (total < MAX_ERROR_BODY_BYTES) {
-        const next = await Promise.race([reader.read(), expired]);
-        if (next === "timeout" || next.done) break;
-        chunks.push(next.value);
-        total += next.value.byteLength;
-      }
-    } catch {
-      // Keep whatever arrived before the failure.
-    } finally {
-      clearTimeout(timer);
-      reader.cancel().catch(() => {});
-    }
-    const text = new TextDecoder().decode(Buffer.concat(chunks)).slice(0, MAX_ERROR_BODY_BYTES);
-    return redactSecret(text, secret);
   }
 }
 
@@ -745,6 +718,33 @@ async function readBody(response: Response, maxBytes: number): Promise<string> {
   return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
+/** Best-effort, bounded read of an error body, with the key redacted; never throws. */
+export async function readErrorBody(response: Response, secret: string, timeoutMs: number): Promise<string> {
+  if (response.body === null) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), timeoutMs);
+  });
+  try {
+    while (total < MAX_ERROR_BODY_BYTES) {
+      const next = await Promise.race([reader.read(), expired]);
+      if (next === "timeout" || next.done) break;
+      chunks.push(next.value);
+      total += next.value.byteLength;
+    }
+  } catch {
+    // Keep whatever arrived before the failure.
+  } finally {
+    clearTimeout(timer);
+    reader.cancel().catch(() => {});
+  }
+  const text = new TextDecoder().decode(Buffer.concat(chunks)).slice(0, MAX_ERROR_BODY_BYTES);
+  return redactSecret(text, secret);
+}
+
 const errorBodySchema = z.looseObject({
   error: z.union([z.string(), z.looseObject({ message: z.string().optional() })]).optional(),
   message: z.string().optional(),
@@ -789,7 +789,7 @@ export function redactSecret(text: string, secret: string): string {
   return result;
 }
 
-function networkMessage(error: unknown): string {
+export function networkMessage(error: unknown): string {
   if (error instanceof Error) {
     const cause = (error as { cause?: { code?: unknown } }).cause;
     const code = typeof cause?.code === "string" ? ` ${cause.code}` : "";
@@ -848,12 +848,12 @@ export function waitWithin<T>(
 }
 
 /** The caller's abort reason as-is (any value); a cancellation error only when there is none. */
-function abortReason(signal: AbortSignal): unknown {
+export function abortReason(signal: AbortSignal): unknown {
   const reason: unknown = signal.reason;
   return reason === undefined ? new DOMException("The request was cancelled", "AbortError") : reason;
 }
 
-function throwIfAborted(signal: AbortSignal): void {
+export function throwIfAborted(signal: AbortSignal): void {
   if (signal.aborted) throw abortReason(signal);
 }
 
