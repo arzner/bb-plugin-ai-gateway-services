@@ -380,6 +380,18 @@ function* tableSamples(
   const chunkOffset = (chunk: number) =>
     wide ? u64be(bytes, chunkTable.body + 8 + (chunk - 1) * 8) : u32be(bytes, chunkTable.body + 8 + (chunk - 1) * 4);
   const runCount = Math.min(u32be(bytes, stsc.body + 4), Math.floor((stsc.end - stsc.body - 8) / 12));
+  // Every run must move forward: chunks numbered from 1, strictly increasing,
+  // each holding samples of the one sample description the decoder is set up for.
+  for (let run = 0, previous = 0; run < runCount; run++) {
+    const p = stsc.body + 8 + run * 12;
+    const firstChunk = u32be(bytes, p);
+    if (run === 0 ? firstChunk !== 1 : firstChunk <= previous) throw corrupt("The MP4 sample-to-chunk table is invalid.");
+    if (u32be(bytes, p + 4) === 0) throw corrupt("The MP4 sample-to-chunk table has an empty run.");
+    if (u32be(bytes, p + 8) !== 1) {
+      throw new AudioDecodeError("unsupported_format", "MP4 tracks with several sample descriptions are not supported.");
+    }
+    previous = firstChunk;
+  }
 
   // Durations from stts, consumed alongside the samples.
   const sttsCount = stts ? Math.min(u32be(bytes, stts.body + 4), Math.floor((stts.end - stts.body - 8) / 8)) : 0;

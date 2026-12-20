@@ -309,3 +309,80 @@ describe("second review", () => {
     expect(error).toMatchObject({ name: "AbortError" });
   });
 });
+
+describe("third review", () => {
+  const frames = () => packetData(aacTrack());
+
+  it("refuses sample-to-chunk runs that do not move forward", async () => {
+    const many = frames();
+    for (const [name, stsc, code] of [
+      ["empty run", [[1, 0, 1], [2, 1, 1]], "corrupt"],
+      ["run going back", [[1, 1, 1], [5, 1, 1], [3, 1, 1]], "corrupt"],
+      ["not starting at chunk 1", [[2, 1, 1]], "corrupt"],
+      ["second sample description", [[1, 1, 2]], "unsupported_format"],
+    ] as const) {
+      const file = buildProgressiveMp4({ ...aac(), frames: many, stsc: stsc.map((r) => [...r] as [number, number, number]) });
+      const { error } = await settles(decodeAudio(file), 300);
+      expect(error, name).toMatchObject({ code });
+      expect(await planTranscription(file), name).toMatchObject({ path: "unsupported" });
+    }
+  });
+
+  it("refuses a huge codec identifier without converting it", async () => {
+    const opus = demuxAudio(fixture("chrome-159-opus.webm"));
+    const huge = "A_OPUS" + "X".repeat(5_000_000);
+    const file = buildWebm({ codecId: huge, codecPrivate: opus.codecPrivate, sampleRate: 48000, channels: 1, frameMs: 60, frames: packetData(opus) });
+    const { error } = await settles(decodeAudio(file), 300);
+    expect(error).toMatchObject({ code: "corrupt", message: "The WebM codec identifier is too long." });
+    // NUL padding after a real identifier is fine.
+    const padded = buildWebm({ codecId: "A_OPUS\0\0\0", codecPrivate: opus.codecPrivate, sampleRate: 48000, channels: 1, frameMs: 60, frames: packetData(opus) });
+    expect((await decodeAudio(padded)).durationSeconds).toBeCloseTo(6, 6);
+  });
+
+  it("decodes a recording exactly at the length limit", async () => {
+    // A 2 s edit of a 6 s track, limit 2 s: the output is clipped at the edit, not refused.
+    const edited = buildProgressiveMp4({ ...aac(), frames: frames(), edits: [{ duration: 2000, mediaTime: 1024 }] });
+    expect((await decodeAudio(edited, { maxDurationSeconds: 2 })).durationSeconds).toBeCloseTo(2, 6);
+    // 6 s of Ogg Opus trimmed to 4 s by its end granule, limit 4 s.
+    const track = demuxAudio(fixture("opus-48k-mono.ogg"));
+    const tags = new TextEncoder().encode("OpusTags\x05\0\0\0tests\0\0\0\0");
+    const trimmed = buildOgg([track.codecPrivate as Uint8Array, tags, ...packetData(track)], { finalGranule: 4 * 48000 });
+    expect((await decodeAudio(trimmed, { maxDurationSeconds: 4 })).durationSeconds).toBeCloseTo(4, 6);
+    // The 6.016 s M4A fixture at a 6.016 s limit, and one sample less refused.
+    const m4a = fixture("aac-lc-48k-mono.m4a");
+    expect((await decodeAudio(m4a, { maxDurationSeconds: 6.016 })).samples.length).toBe(96256);
+    await expect(decodeAudio(m4a, { maxDurationSeconds: 6.01 })).rejects.toMatchObject({ code: "too_long" });
+  });
+
+  it("does not take an empty data chunk followed by more chunks for a streaming placeholder", async () => {
+    const chunk = (id: string, body: Uint8Array) => {
+      const header = new Uint8Array(8);
+      for (let i = 0; i < 4; i++) header[i] = id.charCodeAt(i);
+      new DataView(header.buffer).setUint32(4, body.length, true);
+      return concat([header, body]);
+    };
+    const fmt = (rate: number) => {
+      const body = new Uint8Array(16);
+      const view = new DataView(body.buffer);
+      view.setUint16(0, 1, true);
+      view.setUint16(2, 1, true);
+      view.setUint32(4, rate, true);
+      view.setUint32(8, rate * 2, true);
+      view.setUint16(12, 2, true);
+      view.setUint16(14, 16, true);
+      return chunk("fmt ", body);
+    };
+    const body = concat([new TextEncoder().encode("WAVE"), fmt(48000), chunk("data", new Uint8Array(0)), fmt(8000), chunk("data", new Uint8Array(8000 * 2 * 150))]);
+    const riff = concat([new TextEncoder().encode("RIFF"), new Uint8Array(new Uint32Array([body.length]).buffer), body]);
+    await expect(decodeAudio(riff)).rejects.toMatchObject({ code: "unsupported_format" });
+    expect(await planTranscription(riff)).toMatchObject({ path: "unsupported", canSplit: false });
+  });
+
+  it("flags a muted microphone as silent, but not steady audible input", () => {
+    const muted = splitPcm(new Int16Array(16000 * 120));
+    expect(muted.length).toBe(2);
+    expect(muted.every((chunk) => chunk.silent)).toBe(true);
+    const tone = splitPcm(Int16Array.from({ length: 16000 * 120 }, (_, i) => Math.round(3000 * Math.sin(i / 5))));
+    expect(tone.every((chunk) => !chunk.silent)).toBe(true);
+  });
+});

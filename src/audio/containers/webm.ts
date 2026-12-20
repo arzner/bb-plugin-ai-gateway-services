@@ -136,6 +136,19 @@ function forEachChild(
   }
 }
 
+/** Codec identifiers are short ASCII strings (`A_OPUS`, `A_PCM/FLOAT/IEEE`). */
+const MAX_CODEC_ID_BYTES = 32;
+
+/** A CodecID without its trailing NUL padding; longer than any real identifier is `corrupt`. */
+function readCodecId(bytes: Uint8Array, start: number, end: number): string {
+  // Padding is allowed, but not megabytes of it: bound the element before any pass over it.
+  if (end - start > 16 * MAX_CODEC_ID_BYTES) throw corrupt("The WebM codec identifier is too long.");
+  let last = end;
+  while (last > start && bytes[last - 1] === 0) last--;
+  if (last - start > MAX_CODEC_ID_BYTES) throw corrupt("The WebM codec identifier is too long.");
+  return ascii(bytes, start, last - start);
+}
+
 interface TrackEntry {
   number: number;
   type: number;
@@ -168,7 +181,7 @@ function readTrackEntry(bytes: Uint8Array, start: number, end: number): TrackEnt
         entry.type = readUint(bytes, s, e - s);
         break;
       case ID.CodecID:
-        entry.codecId = ascii(bytes, s, e - s).replace(/\0+$/, "");
+        entry.codecId = readCodecId(bytes, s, e);
         break;
       case ID.CodecPrivate:
         entry.codecPrivate = bytes.subarray(s, e);

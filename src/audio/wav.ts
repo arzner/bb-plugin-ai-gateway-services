@@ -59,8 +59,12 @@ export function parseWavHeader(bytes: Uint8Array): WavInfo {
       const available = bytes.length - body;
       let dataBytes = isRf64 && size === 0xffffffff && ds64DataBytes !== null ? ds64DataBytes : size;
       // Streaming writers leave 0 or 0xFFFFFFFF until they finish; take what is there.
-      if (dataBytes === 0 || dataBytes > available) dataBytes = available;
-      else checkRestOfLayout(bytes, body + dataBytes + (dataBytes & 1), chunks);
+      if (dataBytes === 0 || dataBytes > available) {
+        // A placeholder length, unless what follows is really more chunks (an empty data
+        // chunk followed by another format and data chunk): then readers disagree.
+        if (hidesChunks(bytes, body)) throw ambiguousLayout();
+        dataBytes = available;
+      } else checkRestOfLayout(bytes, body + dataBytes + (dataBytes & 1), chunks);
       const frames = Math.floor(dataBytes / fmt.blockAlign);
       return {
         ...fmt,
@@ -77,6 +81,29 @@ export function parseWavHeader(bytes: Uint8Array): WavInfo {
 
 function ambiguousLayout(): AudioDecodeError {
   return new AudioDecodeError("unsupported_format", "WAV files with several data or format chunks are not supported.");
+}
+
+function isChunkId(bytes: Uint8Array, offset: number): boolean {
+  for (let i = 0; i < 4; i++) {
+    const c = bytes[offset + i]!;
+    if (c < 0x20 || c > 0x7e) return false;
+  }
+  return true;
+}
+
+/** The bytes from `from` on form a chain of chunks that reaches another data or format chunk. */
+function hidesChunks(bytes: Uint8Array, from: number): boolean {
+  let offset = from;
+  for (let steps = 0; offset + 8 <= bytes.length && steps < MAX_CHUNKS; steps++) {
+    if (!isChunkId(bytes, offset)) return false;
+    const id = ascii(bytes, offset, 4);
+    if (id === "data" || id === "fmt ") return true;
+    const size = u32le(bytes, offset + 4);
+    const next = offset + 8 + size + (size & 1);
+    if (next > bytes.length) return false;
+    offset = next;
+  }
+  return false;
 }
 
 /** Chunks after the data may be metadata (LIST, id3, cue), never another data or format chunk. */

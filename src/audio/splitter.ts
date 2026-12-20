@@ -241,14 +241,14 @@ function findCut(analysis: SilenceAnalysis, cursor: number, options: ResolvedSpl
 }
 
 function isSilent(analysis: SilenceAnalysis, start: number, end: number): boolean {
-  // A recording without clear contrast between floor and speech has no reliable silence.
-  if (analysis.speechLevelDb - analysis.noiseFloorDb < MIN_CONTRAST_DB) return false;
   const first = Math.floor(start / analysis.windowSize);
-  const last = Math.ceil(end / analysis.windowSize);
-  for (let w = first; w < last && w < analysis.levels.length; w++) {
-    if (analysis.levels[w]! > analysis.thresholdDb) return false;
-  }
-  return true;
+  const last = Math.min(analysis.levels.length, Math.ceil(end / analysis.windowSize));
+  let loudest = FLOOR_DB;
+  for (let w = first; w < last; w++) loudest = Math.max(loudest, analysis.levels[w]!);
+  // Digital silence (a muted microphone) is silent whatever the rest of the recording does.
+  if (loudest <= DIGITAL_SILENCE_DB) return true;
+  // Otherwise silence needs clear contrast between floor and speech; steady audible input is never silent.
+  return analysis.speechLevelDb - analysis.noiseFloorDb >= MIN_CONTRAST_DB && loudest <= analysis.thresholdDb;
 }
 
 function resolveOptions(options: SplitOptions): ResolvedSplitOptions {

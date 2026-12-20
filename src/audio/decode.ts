@@ -113,9 +113,13 @@ export async function decodeAudio(bytes: Uint8Array, options: DecodeOptions = {}
   checkDecoderConfig(track);
   if (track.headerDurationSeconds !== null && track.headerDurationSeconds > maxSeconds + 1) throw tooLong(maxSeconds);
 
+  const editEnd = track.exactDurationSeconds !== undefined && !track.exactIsPadding ? track.exactDurationSeconds : undefined;
   const sink = new PcmSink({
     trimStartSeconds: track.trimStartSeconds,
     maxSamples: Math.ceil(maxSeconds * PCM_SAMPLE_RATE),
+    endSample: editEnd === undefined ? undefined : Math.round(editEnd * PCM_SAMPLE_RATE),
+    // Decoded audio may run past the limit by what trimming removes at the end.
+    allowance: () => TRIM_SLACK_SAMPLES + Math.round((track.trimEndSeconds ?? 0) * PCM_SAMPLE_RATE),
     expectedSamples:
       track.headerDurationSeconds === null ? 0 : Math.ceil(track.headerDurationSeconds * PCM_SAMPLE_RATE) + 4096,
     onTooLong: () => tooLong(maxSeconds),
@@ -162,10 +166,18 @@ export async function decodeAudio(bytes: Uint8Array, options: DecodeOptions = {}
 
 interface PcmSinkOptions {
   trimStartSeconds: number;
+  /** The most samples the finished output may hold. */
   maxSamples: number;
+  /** Samples at and after this output position are dropped as they arrive (the end of an MP4 edit). */
+  endSample?: number | undefined;
+  /** Samples beyond `maxSamples` tolerated while decoding, because trimming at the end removes them. */
+  allowance: () => number;
   expectedSamples: number;
   onTooLong: () => Error;
 }
+
+/** Encoder padding the end trims remove later (LAME padding, decoder delay): 0.5 s of output. */
+const TRIM_SLACK_SAMPLES = PCM_SAMPLE_RATE / 2;
 
 /** Silence is fed in pieces of at most this many input samples, so a long gap allocates little. */
 const SILENCE_PIECE = 16384;
@@ -192,7 +204,8 @@ export class PcmSink {
 
   /** Silence at the output rate (before any audio: an MP4 empty edit). */
   writeSilence(seconds: number): void {
-    const count = Math.round(seconds * PCM_SAMPLE_RATE);
+    let count = Math.round(seconds * PCM_SAMPLE_RATE);
+    if (this.options.endSample !== undefined) count = Math.min(count, this.options.endSample - this.length);
     if (count <= 0) return;
     this.ensure(count);
     this.length += count; // the buffer is zero-filled
@@ -255,27 +268,35 @@ export class PcmSink {
       this.resampler = null;
     }
     let length = Math.max(0, this.length - Math.round(trimEndSeconds * PCM_SAMPLE_RATE));
+    if (this.options.endSample !== undefined) length = Math.min(length, this.options.endSample);
     if (exactDurationSeconds !== undefined) {
       const exact = Math.round(exactDurationSeconds * PCM_SAMPLE_RATE);
       if (exact < length && (!exactIsPadding || length - exact <= PADDING_TRIM_LIMIT_SECONDS * PCM_SAMPLE_RATE)) {
         length = exact;
       }
     }
+    // The limit applies to what remains once every trim is done.
+    if (length > this.options.maxSamples) throw this.options.onTooLong();
     return this.out.slice(0, length);
   }
 
   /** Makes room for `count` more samples, or fails when they would pass the length limit. */
   private ensure(count: number): void {
     const needed = this.length + count;
-    if (needed > this.options.maxSamples) throw this.options.onTooLong();
+    const ceiling = this.options.maxSamples + this.options.allowance();
+    if (needed > ceiling) throw this.options.onTooLong();
     if (needed > this.out.length) {
-      const grown = new Int16Array(Math.min(this.options.maxSamples, Math.max(needed, this.out.length * 2)));
+      const grown = new Int16Array(Math.min(ceiling, Math.max(needed, this.out.length * 2)));
       grown.set(this.out.subarray(0, this.length));
       this.out = grown;
     }
   }
 
-  private append(block: Float32Array): void {
+  private append(input: Float32Array): void {
+    // Past the end of an MP4 edit nothing is kept.
+    const room = this.options.endSample === undefined ? input.length : Math.max(0, this.options.endSample - this.length);
+    const block = room < input.length ? input.subarray(0, room) : input;
+    if (block.length === 0) return;
     this.ensure(block.length);
     const out = this.out;
     let k = this.length;

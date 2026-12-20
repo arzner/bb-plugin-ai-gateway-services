@@ -92,16 +92,16 @@ function* pages(bytes: Uint8Array): Generator<Page, void, undefined> {
 
 type StreamCodec = "opus" | "vorbis" | "other";
 
-/** A complete packet of the selected stream, and the granule of its page when it is the last packet to end there. */
-interface OggPacket {
-  data: Uint8Array;
+/** The packets of the selected stream that end on one page, with the page's granule position. */
+interface OggPage {
+  packets: Uint8Array[];
   granule: number | null;
-  /** It ends on the stream's last page (end-of-stream flag). */
+  /** The stream's last page (end-of-stream flag). */
   eos: boolean;
 }
 
-/** Packets of one logical stream, assembled across pages; null after pages it stepped over. */
-function* assemble(bytes: Uint8Array, serial: number): Generator<OggPacket | null, void, undefined> {
+/** Pages of one logical stream with the packets completed on each, assembled across pages; null after pages it stepped over. */
+function* assemble(bytes: Uint8Array, serial: number): Generator<OggPage | null, void, undefined> {
   let pending: Uint8Array[] = [];
   let skipped = 0;
   for (const page of pages(bytes)) {
@@ -139,10 +139,9 @@ function* assemble(bytes: Uint8Array, serial: number): Generator<OggPacket | nul
     if (packetLength > 0 && !page.truncated && !dropContinuation) {
       pending.push(bytes.subarray(packetStart, packetStart + packetLength));
     }
-    for (let i = 0; i < completed.length; i++) {
-      const last = i === completed.length - 1;
+    if (completed.length > 0) {
       const known = page.granule >= 0 && !page.truncated;
-      yield { data: completed[i]!, granule: last && known ? page.granule : null, eos: (page.headerType & HEADER_EOS) !== 0 };
+      yield { packets: completed, granule: known ? page.granule : null, eos: (page.headerType & HEADER_EOS) !== 0 };
     }
     if (page.truncated) return;
   }
@@ -184,11 +183,11 @@ export function demuxOgg(bytes: Uint8Array): DemuxedTrack {
 /** The first `count` packets of a stream (its headers). */
 function headerPackets(bytes: Uint8Array, serial: number, count: number): Uint8Array[] {
   const headers: Uint8Array[] = [];
-  for (const packet of assemble(bytes, serial)) {
-    if (packet) headers.push(packet.data);
-    if (headers.length === count) break;
+  for (const page of assemble(bytes, serial)) {
+    if (page) headers.push(...page.packets);
+    if (headers.length >= count) break;
   }
-  return headers;
+  return headers.slice(0, count);
 }
 
 function opusTrack(bytes: Uint8Array, serial: number): DemuxedTrack {
@@ -205,28 +204,28 @@ function opusTrack(bytes: Uint8Array, serial: number): DemuxedTrack {
     opus,
     *packets() {
       // End trimming (RFC 7845, section 4.4): the last page's granule position may be
-      // smaller than the samples its packets decode to; the difference is dropped.
+      // smaller than the samples its packets decode to; the difference is dropped. It is
+      // known before the last page's packets are handed out, so length limits see it.
       let index = 0;
       let previousGranule = 0;
       let samplesSince = 0;
-      for (const packet of assemble(bytes, serial)) {
-        if (packet === null) {
+      for (const page of assemble(bytes, serial)) {
+        if (page === null) {
           yield null;
           continue;
         }
-        if (index++ < skip) continue;
-        const samples = opusPacketSamples(packet.data);
-        samplesSince += samples;
-        if (packet.granule !== null) {
-          if (packet.eos) {
-            const trim = previousGranule + samplesSince - packet.granule;
+        const audio = page.packets.filter(() => index++ >= skip);
+        for (const data of audio) samplesSince += opusPacketSamples(data);
+        if (page.granule !== null) {
+          if (page.eos) {
+            const trim = previousGranule + samplesSince - page.granule;
             if (trim > samplesSince) throw corrupt("The Ogg Opus end position lies before its last page.");
             track.trimEndSeconds = Math.max(0, trim) / 48000;
           }
-          previousGranule = packet.granule;
+          previousGranule = page.granule;
           samplesSince = 0;
         }
-        yield { data: packet.data, time: null, seconds: samples / 48000 };
+        for (const data of audio) yield { data, time: null, seconds: opusPacketSamples(data) / 48000 };
       }
     },
     trimStartSeconds: opus.preSkip / 48000,

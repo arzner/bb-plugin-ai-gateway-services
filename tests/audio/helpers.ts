@@ -426,6 +426,8 @@ export interface ProgressiveMp4Spec {
   edits?: Array<{ duration: number; mediaTime: number; rate?: number }>;
   /** Replace the sample tables: sizes (constant when `constantSize`), chunk offsets relative to the mdat payload. */
   tables?: { constantSize?: number; sampleCount?: number; chunkOffsets?: number[]; samplesPerChunk?: number };
+  /** Raw sample-to-chunk entries: [first chunk, samples per chunk, sample description index]. */
+  stsc?: Array<[number, number, number]>;
 }
 
 /** A progressive M4A with one AAC track: moov first, then one mdat. Tables can be made hostile. */
@@ -455,7 +457,9 @@ export function buildProgressiveMp4(spec: ProgressiveMp4Spec): Uint8Array {
       "stbl",
       box("stsd", u32(0), u32(1), mp4a),
       box("stts", u32(0), u32(1), u32(count), u32(1024)),
-      box("stsc", u32(0), u32(1), u32(1), u32(perChunk), u32(1)),
+      spec.stsc
+        ? box("stsc", u32(0), u32(spec.stsc.length), spec.stsc.flatMap(([first, per, index]) => [...u32(first), ...u32(per), ...u32(index)]))
+        : box("stsc", u32(0), u32(1), u32(1), u32(perChunk), u32(1)),
       stsz,
       stco,
     );
