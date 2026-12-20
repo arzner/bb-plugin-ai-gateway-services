@@ -12,6 +12,10 @@ import { readFileSync } from "node:fs";
 const args = process.argv.slice(2);
 const checkIndex = args.indexOf("--check");
 const noticesPath = checkIndex >= 0 ? args[checkIndex + 1] : null;
+if (checkIndex >= 0 && (!noticesPath || noticesPath.startsWith("--"))) {
+  console.error("--check needs the notices file, for example --check THIRD_PARTY_NOTICES.md");
+  process.exit(2);
+}
 const mapPath =
   args.find((arg, i) => !arg.startsWith("--") && (checkIndex < 0 || i !== checkIndex + 1)) ?? "dist/server.js.map";
 
@@ -44,7 +48,9 @@ for (const line of map.mappings.split(";")) {
 
 const packages = new Map();
 map.sources.forEach((path, i) => {
-  const match = /node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(path);
+  // The package is the one after the last node_modules/ (a nested dependency
+  // is its own package, not part of its parent).
+  const match = /.*node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(path);
   if (!match || segmentsPerSource[i] === 0) return;
   packages.set(match[1], (packages.get(match[1]) ?? 0) + segmentsPerSource[i]);
 });
