@@ -191,7 +191,7 @@ Only MIT / BSD / Apache-2.0 / zlib code may be bundled. The inventory below is d
 
 **Quality**, measured against Chrome 159's `decodeAudioData` (FFmpeg) on the same bitstreams, sample by sample at the native rate: AAC-LC `138.6 dB` SNR, MP3 `128.3 dB`, Opus (libopus) `88.8 dB`, i.e. identical up to floating-point rounding. On the committed fixtures (`tests/fixtures/`), the tests compare the RMS level of every 20 ms window at 16 kHz with Chrome's, without time shift, in three bands of Chrome's level: within `0.5 dB` above `-40 dBFS` (speech; measured at most `0.23 dB`), within `1 dB` between `-60` and `-40 dBFS` (measured `0.07 dB`), and within `3 dB` below `-60 dBFS` (room noise around `-75 dBFS`; measured `1.24 dB`).
 
-**Bundle size**: the audio library adds about `297 KB` (minified) to `dist/server.js`, most of it the embedded libopus module.
+**Bundle size**: the audio library adds about `298 KB` (minified) to `dist/server.js`, most of it the embedded libopus module.
 
 ### 4.4 Silence-Aware Split Point Search (`splitter.ts`)
 
