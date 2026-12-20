@@ -100,6 +100,7 @@ export function fakeAudio(options: FakeAudioOptions = {}): FakeAudio {
       }
       // Fake recordings have no known container; real WAV bytes are WAV.
       const container = new TextDecoder().decode(bytes.subarray(0, 4)) === "RIFF" ? "wav" : null;
+      const targetWav = isPlainWav(bytes);
       if (!canSplit) {
         return {
           path: "unsupported",
@@ -112,11 +113,11 @@ export function fakeAudio(options: FakeAudioOptions = {}): FakeAudio {
       }
       if (!durationKnown) {
         const small = bytes.byteLength <= 380 * 1024;
-        return { path: small ? "fast" : "chunked", durationSeconds: null, canSplit, container, reason: small ? "small-file" : "large-file" };
+        return { path: small ? "fast" : "chunked", durationSeconds: null, canSplit, container, targetWav, reason: small ? "small-file" : "large-file" };
       }
       return seconds <= 105
-        ? { path: "fast", durationSeconds: seconds, canSplit, container, reason: "short" }
-        : { path: "chunked", durationSeconds: seconds, canSplit, container, reason: "long" };
+        ? { path: "fast", durationSeconds: seconds, canSplit, container, targetWav, reason: "short" }
+        : { path: "chunked", durationSeconds: seconds, canSplit, container, targetWav, reason: "long" };
     },
     async split(bytes, { signal }) {
       audio.splitCalls += 1;
@@ -156,6 +157,17 @@ export function fakeAudio(options: FakeAudioOptions = {}): FakeAudio {
 // ---------------------------------------------------------------------------
 
 export const CODEX_FIELDS_MESSAGE = "Codex transcription accepts only file, model and response_format (json or text)";
+/** OmniRoute's `codex-stt` reply to compressed audio on a host without FFmpeg. */
+export const NO_FFMPEG_MESSAGE = "Codex transcription requires FFmpeg";
+
+/** Whether `bytes` are a plain 16 kHz mono 16-bit PCM WAV, which needs no FFmpeg to read. */
+export function isPlainWav(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 44) return false;
+  const ascii = (offset: number) => new TextDecoder().decode(bytes.subarray(offset, offset + 4));
+  if (ascii(0) !== "RIFF" || ascii(8) !== "WAVE" || ascii(12) !== "fmt ") return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return view.getUint16(20, true) === 1 && view.getUint16(22, true) === 1 && view.getUint32(24, true) === SAMPLE_RATE && view.getUint16(34, true) === 16;
+}
 
 export interface InjectedReply {
   status: number;
@@ -172,6 +184,11 @@ export interface FakeOmniRouteOptions {
   rejectPrompt?: boolean;
   /** Replies returned (in order) before normal handling. */
   inject?: InjectedReply[];
+  /**
+   * `false`: a gateway host without FFmpeg, where codex models answer every
+   * upload but plain 16 kHz mono 16-bit WAV with `503 NO_FFMPEG_MESSAGE`.
+   */
+  ffmpeg?: boolean;
   apiKey?: string;
   /**
    * Requests are answered only after this settles (and after their delay):
@@ -219,7 +236,7 @@ const UNTIL_TIMEOUT_MS = 30_000;
 
 /** Reproduces OmniRoute's codex-stt rules: form whitelist, 120 s ceiling, 2 slots. */
 export function fakeOmniRoute(options: FakeOmniRouteOptions = {}): FakeOmniRoute {
-  const { busyLimit = 2, delayMs = 20, rejectPrompt = false, inject = [], apiKey, onStart, realAudio, gate } = options;
+  const { busyLimit = 2, delayMs = 20, rejectPrompt = false, inject = [], ffmpeg = true, apiKey, onStart, realAudio, gate } = options;
   const waiters = new Set<() => boolean>();
   const changed = () => {
     for (const check of [...waiters]) if (check()) waiters.delete(check);
@@ -290,9 +307,11 @@ export function fakeOmniRoute(options: FakeOmniRouteOptions = {}): FakeOmniRoute
       }
       const file = form.get("file");
       if (!(file instanceof Blob)) return reply(400, { error: { message: "file is required" } });
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      // OmniRoute converts compressed uploads with FFmpeg before it can measure or send them.
+      if (codex && !ffmpeg && !isPlainWav(bytes)) return reply(503, { error: { message: NO_FFMPEG_MESSAGE } });
       let audio: { seconds: number; words: string };
       try {
-        const bytes = new Uint8Array(await file.arrayBuffer());
         if (realAudio === undefined) {
           audio = inspectAudio(bytes);
         } else {

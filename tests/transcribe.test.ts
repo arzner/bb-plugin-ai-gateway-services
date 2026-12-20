@@ -5,6 +5,7 @@ import {
   classifyPromptRejection,
   defaultFileName,
   GatewayTranscriptionError,
+  isAudioFormatRefusal,
   isCodexTranscribeModel,
   parseRetryAfter,
   parseTranscript,
@@ -12,6 +13,7 @@ import {
   Transcriber,
   VOICE_TASK_BUDGET_MS,
   type RecordingAudio,
+  type RecordingPlan,
   type TranscriberOptions,
   uploadIdentity,
   type TranscriptionTarget,
@@ -26,6 +28,8 @@ import {
   fakeRecording,
   holdRequests,
   inspectAudio,
+  isPlainWav,
+  NO_FFMPEG_MESSAGE,
   wavWithWords,
   type FakeOmniRoute,
   type FakeOmniRouteOptions,
@@ -331,6 +335,331 @@ describe("long recordings", () => {
     await omni.until(() => omni.aborted === 1 && omni.inFlight === 0, "chunk 3 cancelled at the gateway");
     // Chunk 1 answered, chunk 2 failed, chunk 3 was cancelled at the gateway.
     expect(omni.statuses).toEqual([200]);
+  });
+});
+
+describe("gateway without FFmpeg", () => {
+  const noFfmpeg = { status: 503, body: { error: { message: NO_FFMPEG_MESSAGE } } };
+  const REFUSED = `HTTP 503 (${NO_FFMPEG_MESSAGE})`;
+  const uploads = (requests: FakeGateway["requests"]) =>
+    requests.map((request) => {
+      const file = request.form!.get("file") as File;
+      return [file.name, file.type];
+    });
+
+  it("sends the recording once, then as WAV decoded by the plugin, without busy retries", async () => {
+    const { transcriber, target, gateway, omni, audio } = await setup({ ffmpeg: false });
+    const result = await transcriber.transcribe(target, fakeRecording(6, "hello there"), { signal: signal() });
+    expect(result).toMatchObject({ text: "hello there", path: "chunked", reason: "format fallback", chunks: 1, audioSeconds: 6 });
+    expect(omni.statuses).toEqual([503, 200]);
+    expect(uploads(gateway.requests)).toEqual([
+      ["recording.webm", "audio/webm;codecs=opus"],
+      ["chunk-001.wav", "audio/wav"],
+    ]);
+    expect(isPlainWav(new Uint8Array(await (gateway.requests[1]!.form!.get("file") as File).arrayBuffer()))).toBe(true);
+    expect(audio.splitCalls).toBe(1);
+    expect(result.attempts).toMatchObject([
+      { part: "recording", ok: false, status: 503, message: REFUSED },
+      { part: "chunk 1/1", ok: true, status: 200 },
+    ]);
+  });
+
+  it("sends WAV directly in later dictations to the same gateway and model", async () => {
+    const { transcriber, target, gateway, omni } = await setup({ ffmpeg: false });
+    await transcriber.transcribe(target, fakeRecording(6, "first"), { signal: signal() });
+    const second = await transcriber.transcribe(target, fakeRecording(8, "second"), { signal: signal() });
+    expect(second).toMatchObject({ text: "second", path: "chunked", reason: "wav only", chunks: 1 });
+    expect(second.attempts).toHaveLength(1);
+    expect(omni.statuses).toEqual([503, 200, 200]);
+    expect(uploads(gateway.requests).slice(2)).toEqual([["chunk-001.wav", "audio/wav"]]);
+    // A long recording is chunked anyway: its WAV chunks are accepted.
+    const long = await transcriber.transcribe(target, fakeRecording(300, words(9)), { signal: signal() });
+    expect(long).toMatchObject({ text: words(9), reason: "long", chunks: 3 });
+    expect(omni.statuses).toEqual([503, 200, 200, 200, 200, 200]);
+  });
+
+  it("does not carry the refusal over to another model or gateway", async () => {
+    const { transcriber, target, gateway, omni } = await setup({ ffmpeg: false });
+    await transcriber.transcribe(target, fakeRecording(6, "codex"), { signal: signal() });
+    // Another model on the same gateway learns it for itself.
+    const cx = await transcriber.transcribe({ ...target, voiceModel: "cx/transcribe" }, fakeRecording(6, "cx"), { signal: signal() });
+    expect(cx.reason).toBe("format fallback");
+    expect(omni.statuses).toEqual([503, 200, 503, 200]);
+    // Another gateway with FFmpeg gets the recording as recorded.
+    const other = fakeOmniRoute({ apiKey: SECRET });
+    const otherGateway = await startFakeGateway(other.handler);
+    try {
+      const result = await transcriber.transcribe({ ...target, baseUrl: otherGateway.baseUrl }, fakeRecording(6, "other"), {
+        signal: signal(),
+      });
+      expect(result).toMatchObject({ text: "other", path: "whole", reason: "short" });
+      expect(uploads(otherGateway.requests)).toEqual([["recording.webm", "audio/webm;codecs=opus"]]);
+    } finally {
+      await otherGateway.close();
+    }
+    expect(uploads(gateway.requests)).toHaveLength(4);
+  });
+
+  it("refuses with a clear message when the plugin cannot decode the recording either", async () => {
+    const audio = fakeAudio({ canSplit: false });
+    const { transcriber, target, omni } = await setup({ ffmpeg: false }, { audio });
+    const error = await transcriber.transcribe(target, fakeRecording(30, "x"), { signal: signal() }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(GatewayTranscriptionError);
+    expect((error as Error).message).toBe(
+      `The gateway cannot decode the recording's audio format, and AI Gateway Services cannot decode it either (the audio codec is not supported). Record in a browser-supported format or as WAV. Gateway reply: ${REFUSED}.`,
+    );
+    expect((error as GatewayTranscriptionError).attempts).toHaveLength(1);
+    expect(omni.statuses).toEqual([503]);
+    expect(audio.splitCalls).toBe(0);
+  });
+
+  it("reports a decoding failure after the refusal with both reasons", async () => {
+    const audio: RecordingAudio = {
+      plan: async () => ({ path: "fast", durationSeconds: 6, canSplit: true, container: "webm", reason: "short" }),
+      split: () => Promise.reject(new Error("The recording is damaged.")),
+    };
+    const { transcriber, target, omni } = await setup({ ffmpeg: false }, { audio });
+    await expect(transcriber.transcribe(target, fakeRecording(6, "x"), { signal: signal() })).rejects.toThrow(
+      `The gateway cannot decode the recording's audio format, and AI Gateway Services could not decode it either: The recording is damaged. Gateway reply: ${REFUSED}.`,
+    );
+    expect(omni.statuses).toEqual([503]);
+  });
+
+  it("treats the refusal as terminal for any status, and never retries it", async () => {
+    for (const status of [500, 502, 400, 415]) {
+      const { transcriber, target, omni } = await setup({ inject: [{ ...noFfmpeg, status }] });
+      const result = await transcriber.transcribe(target, fakeRecording(6, "x"), { signal: signal() });
+      expect(result.reason).toBe("format fallback");
+      expect(omni.statuses).toEqual([status, 200]);
+      await gateway?.close();
+      gateway = undefined;
+    }
+  });
+
+  it("retries a busy FFmpeg pool, but falls back at once when the shell has no ffmpeg", async () => {
+    const busyPool = { status: 503, body: { error: { message: "No FFmpeg workers available; try again later.", code: "server_busy" } } };
+    const busy = await setup({ inject: [busyPool] });
+    const retried = await busy.transcriber.transcribe(busy.target, fakeRecording(6, "pool"), { signal: signal() });
+    expect(retried).toMatchObject({ text: "pool", path: "whole", reason: "short" });
+    // Not remembered: the next dictation goes as recorded.
+    await busy.transcriber.transcribe(busy.target, fakeRecording(6, "next"), { signal: signal() });
+    expect(busy.omni.statuses).toEqual([503, 200, 200]);
+    expect(uploads(busy.gateway.requests).map(([name]) => name)).toEqual(["recording.webm", "recording.webm", "recording.webm"]);
+    await gateway?.close();
+    gateway = undefined;
+
+    const shell = { status: 500, body: { error: { message: "/bin/sh: 1: ffmpeg: not found" } } };
+    const missing = await setup({ inject: [shell] });
+    const converted = await missing.transcriber.transcribe(missing.target, fakeRecording(6, "shell"), { signal: signal() });
+    expect(converted).toMatchObject({ text: "shell", reason: "format fallback" });
+    const next = await missing.transcriber.transcribe(missing.target, fakeRecording(6, "next"), { signal: signal() });
+    expect(next.reason).toBe("wav only");
+    expect(missing.omni.statuses).toEqual([500, 200, 200]);
+    expect(uploads(missing.gateway.requests).map(([name]) => name)).toEqual(["recording.webm", "chunk-001.wav", "chunk-001.wav"]);
+  });
+
+  it("does not convert a recording that already is 16 kHz WAV, and remembers nothing", async () => {
+    const wavRefused = { status: 415, body: { error: { message: "Only MP3 is accepted", code: "unsupported_audio_format" } } };
+    const { transcriber, target, gateway, omni, audio } = await setup({ inject: [wavRefused] });
+    const wav = new File([wavWithWords(6, "pcm") as Uint8Array<ArrayBuffer>], "dictation.wav", { type: "audio/wav" });
+    await expect(transcriber.transcribe(target, wav, { signal: signal() })).rejects.toThrow(
+      "AI Gateway could not transcribe the recording: HTTP 415 (Only MP3 is accepted)",
+    );
+    expect(audio.splitCalls).toBe(0);
+    const next = await transcriber.transcribe(target, fakeRecording(6, "accepted"), { signal: signal() });
+    expect(next).toMatchObject({ text: "accepted", path: "whole" });
+    expect(omni.statuses).toEqual([415, 200]);
+    expect(uploads(gateway.requests).map(([name]) => name)).toEqual(["dictation.wav", "recording.webm"]);
+  });
+
+  it("remembers WAV only after the gateway accepted a converted upload", async () => {
+    const wavRefused = { status: 415, body: { error: { message: "Only MP3 is accepted", code: "unsupported_audio_format" } } };
+    const { transcriber, target, gateway, omni } = await setup({ inject: [noFfmpeg, wavRefused] });
+    await expect(transcriber.transcribe(target, fakeRecording(6, "x"), { signal: signal() })).rejects.toThrow(
+      "AI Gateway could not transcribe the recording: chunk 1/1: HTTP 415 (Only MP3 is accepted)",
+    );
+    const next = await transcriber.transcribe(target, fakeRecording(6, "accepted"), { signal: signal() });
+    expect(next).toMatchObject({ text: "accepted", path: "whole", reason: "short" });
+    expect(omni.statuses).toEqual([503, 415, 200]);
+    expect(uploads(gateway.requests).map(([name]) => name)).toEqual(["recording.webm", "chunk-001.wav", "recording.webm"]);
+  });
+
+  it.each([
+    ["Cannot convert webm without ffmpeg", 500],
+    ["FFmpeg is not installed. Install FFmpeg and try again.", 503],
+  ])("falls back to WAV at once on %j instead of retrying", async (message, status) => {
+    const { transcriber, target, gateway, omni } = await setup({ inject: [{ status, body: { error: { message } } }] });
+    const result = await transcriber.transcribe(target, fakeRecording(6, "x"), { signal: signal() });
+    expect(result.reason).toBe("format fallback");
+    expect(omni.statuses).toEqual([status, 200]);
+    expect(uploads(gateway.requests).map(([name]) => name)).toEqual(["recording.webm", "chunk-001.wav"]);
+  });
+
+  it("does not take a missing input file for a missing ffmpeg", async () => {
+    const inputMissing = { status: 500, body: { error: { message: "FFmpeg input error: ENOENT: no such file or directory, open '/tmp/input.webm'" } } };
+    const { transcriber, target, gateway, omni, audio } = await setup({ inject: [inputMissing] });
+    await expect(transcriber.transcribe(target, fakeRecording(6, "x"), { signal: signal() })).rejects.toThrow(
+      "AI Gateway could not transcribe the recording: HTTP 500 (FFmpeg input error: ENOENT: no such file or directory, open '/tmp/input.webm')",
+    );
+    // Nothing converted, nothing remembered: the next dictation goes as recorded.
+    const next = await transcriber.transcribe(target, fakeRecording(6, "next"), { signal: signal() });
+    expect(next).toMatchObject({ path: "whole", reason: "short" });
+    expect(audio.splitCalls).toBe(0);
+    expect(omni.statuses).toEqual([500, 200]);
+    expect(uploads(gateway.requests).map(([name]) => name)).toEqual(["recording.webm", "recording.webm"]);
+  });
+
+  it("reports a 413 on an unconverted upload with the decode failure, without decoding again", async () => {
+    const base = fakeAudio();
+    let undecodableSplits = 0;
+    const audio: RecordingAudio = {
+      async plan(bytes, options): Promise<RecordingPlan> {
+        const plan = await base.plan(bytes, options);
+        // The container claims 1.2 s; the gateway finds the audio longer than 120 s.
+        return inspectAudio(bytes).words === "undecodable" ? { ...plan, path: "fast", durationSeconds: 1.2, reason: "short" } : plan;
+      },
+      async split(bytes, options) {
+        if (inspectAudio(bytes).words === "undecodable") {
+          undecodableSplits += 1;
+          throw new Error("16 of 16 audio packets could not be decoded.");
+        }
+        return base.split(bytes, options);
+      },
+    };
+    const { transcriber, target, omni } = await setup({ inject: [noFfmpeg] }, { audio });
+    expect((await transcriber.transcribe(target, fakeRecording(6, "learn"), { signal: signal() })).reason).toBe("format fallback");
+    await expect(transcriber.transcribe(target, fakeRecording(200, "undecodable"), { signal: signal() })).rejects.toThrow(
+      "The gateway rejected the recording as too long (HTTP 413), and AI Gateway Services cannot split it: 16 of 16 audio packets could not be decoded.",
+    );
+    expect(undecodableSplits).toBe(1);
+    expect(omni.statuses).toEqual([503, 200, 413]);
+  });
+
+  it("sends a provably short recording as recorded when the remembered conversion fails", async () => {
+    const base = fakeAudio();
+    const audio: RecordingAudio = {
+      async plan(bytes, options): Promise<RecordingPlan> {
+        const plan = await base.plan(bytes, options);
+        // "unknown ..." recordings do not reveal their length.
+        return inspectAudio(bytes).words.startsWith("unknown") ? { ...plan, durationSeconds: null, reason: "small-file" } : plan;
+      },
+      async split(bytes, options) {
+        if (/^(?:undecodable|unknown)/u.test(inspectAudio(bytes).words)) throw new Error("16 of 16 audio packets could not be decoded.");
+        return base.split(bytes, options);
+      },
+    };
+    const { transcriber, target, gateway, omni } = await setup({ ffmpeg: false }, { audio });
+    await transcriber.transcribe(target, fakeRecording(6, "learn"), { signal: signal() });
+    // One whole-file attempt; this gateway refuses it too, so both reasons are given.
+    await expect(transcriber.transcribe(target, fakeRecording(1.2, "undecodable"), { signal: signal() })).rejects.toThrow(
+      `The gateway cannot decode the recording's audio format, and AI Gateway Services could not decode it either: 16 of 16 audio packets could not be decoded. Gateway reply: ${REFUSED}.`,
+    );
+    expect(omni.statuses).toEqual([503, 200, 503]);
+    // Unknown length: nothing proves it is short, so nothing is sent.
+    await expect(transcriber.transcribe(target, fakeRecording(1.2, "unknown"), { signal: signal() })).rejects.toThrow(
+      "AI Gateway Services could not split the recording: 16 of 16 audio packets could not be decoded",
+    );
+    expect(uploads(gateway.requests).map(([name]) => name)).toEqual(["recording.webm", "chunk-001.wav", "recording.webm"]);
+  });
+
+  it("sends the recording as recorded after a failed remembered conversion, where the gateway takes it", async () => {
+    const base = fakeAudio();
+    const audio: RecordingAudio = {
+      plan: (bytes, options) => base.plan(bytes, options),
+      async split(bytes, options) {
+        if (inspectAudio(bytes).words === "undecodable") throw new Error("16 of 16 audio packets could not be decoded.");
+        return base.split(bytes, options);
+      },
+    };
+    // The first refusal teaches WAV; afterwards the gateway takes compressed audio again.
+    const { transcriber, target, gateway, omni } = await setup({ inject: [noFfmpeg] }, { audio });
+    expect((await transcriber.transcribe(target, fakeRecording(6, "learn"), { signal: signal() })).reason).toBe("format fallback");
+    const result = await transcriber.transcribe(target, fakeRecording(1.2, "undecodable"), { signal: signal() });
+    expect(result).toMatchObject({ text: "undecodable", path: "whole", reason: "unconverted", chunks: 1 });
+    expect(omni.statuses).toEqual([503, 200, 200]);
+    expect(uploads(gateway.requests).map(([name]) => name)).toEqual(["recording.webm", "chunk-001.wav", "recording.webm"]);
+  });
+
+  it("lets a confirmed format refusal decide over a body that mentions prompt: the WAV keeps the hint", async () => {
+    const refusal = {
+      status: 400,
+      body: { error: { message: "Unsupported audio format; accepted fields: file, model, prompt, language", code: "unsupported_audio_format" } },
+    };
+    const { transcriber, target, gateway, omni } = await setup({ inject: [refusal] }, {}, { voiceModel: "whisper-1" });
+    const result = await transcriber.transcribe(target, fakeRecording(6, "hello"), { signal: signal(), hint: "names" });
+    expect(result).toMatchObject({ text: "hello [prompt: names]", reason: "format fallback" });
+    expect(omni.statuses).toEqual([400, 200]);
+    expect(gateway.requests.map((request) => [(request.form!.get("file") as File).name, request.form!.get("prompt")])).toEqual([
+      ["recording.webm", "names"],
+      ["chunk-001.wav", "names"],
+    ]);
+  });
+
+  it("still retries 'Codex transcription is busy' while sending WAV", async () => {
+    const { transcriber, target, omni } = await setup({ ffmpeg: false, delayMs: 30 });
+    await transcriber.transcribe(target, fakeRecording(6, "learn"), { signal: signal() });
+    omni.occupy(60);
+    omni.occupy(60);
+    const result = await transcriber.transcribe(target, fakeRecording(6, "after busy"), { signal: signal() });
+    expect(result).toMatchObject({ text: "after busy", reason: "wav only" });
+    expect(result.attempts.length).toBeGreaterThan(1);
+    expect(result.attempts.at(0)).toMatchObject({ ok: false, status: 503, message: "HTTP 503 (Codex transcription is busy)" });
+    expect(result.attempts.at(-1)).toMatchObject({ ok: true, status: 200 });
+  });
+
+  it("keeps the fallback inside the deadline", async () => {
+    const { transcriber, target } = await setup(
+      { ffmpeg: false },
+      { audio: fakeAudio({ splitDelayMs: 5000 }), budgetMs: 800, minRequestMs: 100 },
+    );
+    const startedAt = Date.now();
+    const error = await transcriber.transcribe(target, fakeRecording(6, "x"), { signal: signal() }).catch((caught: unknown) => caught);
+    expect((error as Error).message).toMatch(/^AI Gateway voice transcription timed out after \d+ s \(last error: recording: HTTP 503 \(Codex transcription requires FFmpeg\)\)\.$/u);
+    expect(Date.now() - startedAt).toBeLessThan(800);
+  });
+
+  it("recognizes a missing decoder, structured information first", () => {
+    for (const body of [
+      JSON.stringify({ error: { message: NO_FFMPEG_MESSAGE } }),
+      JSON.stringify({ error: { message: "FFmpeg is not installed on the server" } }),
+      JSON.stringify({ error: { message: "ffmpeg not found", code: "503" } }),
+      JSON.stringify({ detail: "Error: spawn ffmpeg ENOENT" }),
+      JSON.stringify({ error: { message: "/bin/sh: 1: ffmpeg: not found" } }),
+      JSON.stringify({ error: { message: "sh: ffmpeg: command not found", param: "file" } }),
+      JSON.stringify({ error: { message: "zsh: command not found: ffmpeg" } }),
+      JSON.stringify({ error: { message: "No ffmpeg binary found on PATH" } }),
+      JSON.stringify({ error: { message: "Cannot convert webm without ffmpeg" } }),
+      JSON.stringify({ error: { message: "FFmpeg is not installed. Install FFmpeg and try again." } }),
+      JSON.stringify({ error: { message: "Please install ffmpeg; try again later" } }),
+      JSON.stringify({ error: { message: "Error: spawn /usr/bin/ffmpeg ENOENT" } }),
+      JSON.stringify({ error: { message: "ffmpeg failed to spawn: ENOENT" } }),
+      JSON.stringify({ error: { message: "execFile ffprobe ENOENT" } }),
+      JSON.stringify({ error: { message: "Bad file", code: "unsupported_audio_format" } }),
+      "audio conversion requires ffmpeg",
+    ]) {
+      expect(isAudioFormatRefusal(body), body).toBe(true);
+    }
+    for (const body of [
+      JSON.stringify({ error: { message: "Codex transcription is busy" } }),
+      JSON.stringify({ error: { message: "Could not decode audio" } }),
+      JSON.stringify({ error: { message: "ffmpeg exited with code 1: Invalid data found when processing input" } }),
+      JSON.stringify({ error: { message: "Codex audio exceeds 120 seconds" } }),
+      JSON.stringify({ error: { message: "ffmpeg is not installed", param: "model" } }),
+      JSON.stringify({ error: { message: "Service Unavailable", code: "unsupported_audio_format", param: "language" } }),
+      // Capacity, not absence: retried, never remembered.
+      JSON.stringify({ error: { message: "No FFmpeg workers available; try again later.", code: "server_busy" } }),
+      JSON.stringify({ error: { message: "No FFmpeg workers available" } }),
+      JSON.stringify({ error: { message: "Codex transcription requires FFmpeg; try again later" } }),
+      JSON.stringify({ error: { message: "ffmpeg not available", code: "overloaded" } }),
+      JSON.stringify({ error: { message: "FFmpeg is temporarily unavailable" } }),
+      JSON.stringify({ error: { message: "Cannot convert webm without ffmpeg workers" } }),
+      // An input file that is missing is not a missing executable.
+      JSON.stringify({ error: { message: "FFmpeg input error: ENOENT: no such file or directory, open '/tmp/input.webm'" } }),
+      JSON.stringify({ error: { message: "ffmpeg: /tmp/input.webm: ENOENT" } }),
+      "Service Unavailable",
+    ]) {
+      expect(isAudioFormatRefusal(body), body).toBe(false);
+    }
   });
 });
 

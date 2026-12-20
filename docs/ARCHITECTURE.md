@@ -76,6 +76,11 @@ Verified directly against `OmniRoute v3.8.55` (`app/api/v1/audio/transcriptions/
 4. **Hard `2`-slot in-flight concurrency limit on `codex-stt` (`HTTP 503` trap)**:
    OmniRoute guards `codex-stt` with an in-process counter (`if (inFlight >= 2) return 503 "Codex transcription is busy"`).
    - **Rule**: Cap per-plugin transcription concurrency to `2` via an internal semaphore (default chunk concurrency `2`, configurable `1..2`), and retry `HTTP 503` / `HTTP 429` / transient network errors up to `4` times with exponential backoff + jitter (`750 ms`, `1500 ms`, `3000 ms`, respecting `options.signal`).
+5. **Compressed audio needs FFmpeg on the gateway host (`HTTP 503` trap, issue #11)**:
+   `codex-stt` converts compressed uploads (WebM, Ogg, MP4, ...) with FFmpeg. On a host without it, every compressed recording is answered with `HTTP 503 {"error":{"message":"Codex transcription requires FFmpeg"}}`, while `16 kHz` mono `16-bit` WAV is accepted.
+   - **Rule**: An error reply that says the gateway cannot decode the audio format is a format refusal, whatever its status (`413` excepted, which has its own fallback): it is never retried, and on a `400` it decides over the `prompt` classification (a body that lists `prompt` among accepted fields does not drop the hint). Structured information decides first: a `param` other than `file` means another field; the codes `unsupported_audio_format`, `unsupported_file_format` and `invalid_file_format` are refusals; capacity codes (`server_busy`, `overloaded`, `rate_limit_exceeded`, ...) are not. Then a decoder that is not installed is a refusal even when the text adds "try again" (`FFmpeg is not installed. Install FFmpeg and try again.`); a capacity message (`busy`, `try again`, `temporarily`, `No FFmpeg workers available`) is not; otherwise only a narrow message about a missing executable is: `requires FFmpeg`, `ffmpeg not found`, the shell's `ffmpeg: not found` and `command not found: ffmpeg`, `cannot convert webm without ffmpeg`, and `ENOENT` from an executable lookup (`spawn ffmpeg ENOENT`, `ffmpeg failed to spawn: ENOENT`). A decoder that ran and failed on the file (`ffmpeg exited with code 1`, `Could not decode audio`, `ENOENT` for its input file) is not.
+   - After a refusal, the plugin decodes the same bytes itself and sends WAV (the chunked path of section 4: one fresh `chunk-001.wav` for a short recording), never the original bytes again, within the same deadline. A recording that already is byte for byte what the splitter writes (`RecordingPlan.targetWav`: the canonical 44-byte header, `WAVE_FORMAT_PCM`, `16 kHz` mono `16-bit`, `fmt ` then `data` to the end of the file, no other chunks) is not converted: the refusal is reported as is. Any other WAV (`WAVE_FORMAT_EXTENSIBLE`, a `JUNK` or `LIST` chunk) is converted. When the plugin cannot decode the recording either, the dictation fails with a message naming both reasons.
+   - Only a converted upload the gateway accepted is remembered, per gateway base URL and voice model for the life of the process (not across gateways or models, and not reset by later successes): later short dictations the plugin can decode go as WAV directly (result reason `wav only`). If that conversion fails before anything was sent and the plan validated a short duration, the recording is sent once as recorded (reason `unconverted`); of unknown or long duration it is refused as before. A `413` on that upload is reported with the decode failure, without decoding again. There is no setting to force WAV.
 
 ### 3.2 Fast Text Completions (`thread-title` & `commit-message`)
 
@@ -121,7 +126,7 @@ To ensure a 5-minute (`300 s`) or 10-minute (`600 s`) voice note succeeds reliab
 2. **Byte rule** only when packets do not reveal their length (MP3 in MP4 without sample durations, or more packets than the planning work budget allows): `<= 380 KiB` goes the fast path. Walking packets beats the byte rule in both directions: a 60 s recording at 64 kbps (480 KB) needs no splitting, and 120 s of Opus with DTX silence can be under 100 KB.
 3. **Unreadable recordings** get `path: "unsupported"` with the typed error and `canSplit: false`: nothing proves they are short, and they could not be split after a gateway `413`. This covers a container, codec, sample rate or layout the plugin does not decode (Vorbis, AAC Main/LTP/960-sample frames), a chained Ogg file, an unsupported MP4 edit list and an ambiguous WAV layout. Planning runs the same format and decoder-configuration checks as decoding, so `canSplit: true` means the decoder accepts the recording.
 4. Planning is cancellable: the signal is checked on every slice and before any plan is returned.
-5. A gateway `HTTP 413` (`exceeds 120 seconds`) on the fast path still falls through to the chunked path on the same bytes (transcription client, issue #2).
+5. A gateway `HTTP 413` (`exceeds 120 seconds`) on the fast path still falls through to the chunked path on the same bytes (transcription client, issue #2), and so does a format refusal from a gateway without FFmpeg (section 3.1, item 5), which is then remembered for that gateway and model.
 
 Everything else takes the **chunked path**: `splitRecording` decodes, splits at pauses and returns WAV chunks.
 
@@ -273,7 +278,7 @@ bb-plugin-ai-gateway-services/
 │   ├── server.ts             # Plugin entry: settings, `experimental_aiServices.register`, CLI (`status`, `test`)
 │   ├── config.ts             # Env / `0600` file / plugin-settings resolver + URL & model normalization
 │   ├── complete.ts           # `/responses` (JSON + SSE) & `/chat/completions` + fast model failover
-│   ├── transcribe.ts         # `/audio/transcriptions`: codex form rules, shared semaphore, retries, 413 fallback, the `RecordingAudio` seam
+│   ├── transcribe.ts         # `/audio/transcriptions`: codex form rules, shared semaphore, retries, 413 and format fallback, the `RecordingAudio` seam
 │   ├── recording.ts          # `RecordingAudio` adapter over `src/audio` (plan, split)
 │   ├── voice-sample.ts       # WAV chime generated in memory for `test --task voice`
 │   └── audio/                # Embedded audio library, no ffmpeg (section 4)
@@ -295,7 +300,7 @@ bb-plugin-ai-gateway-services/
     ├── complete.test.ts      # 8 s budget, SSE/JSON parsing, model failover
     ├── config.test.ts        # Credential sources, symlink & permissive-mode rejection
     ├── local-file.test.ts
-    ├── transcribe.test.ts    # Form rules, prompt handling, concurrency, retries, 413 fallback, abort, deadline
+    ├── transcribe.test.ts    # Form rules, prompt handling, concurrency, retries, 413 and format fallback, abort, deadline
     ├── recording.test.ts     # The `src/audio` adapter
     ├── audio-seam.test.ts    # Contract for every `RecordingAudio` (ambiguous WAV layouts never sent whole)
     ├── voice-e2e.test.ts     # Real fixtures through the transcriber and a decoding fake OmniRoute

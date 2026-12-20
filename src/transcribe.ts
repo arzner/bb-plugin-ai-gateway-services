@@ -75,6 +75,11 @@ export interface RecordingPlan {
   canSplit: boolean;
   /** Container detected from the bytes (they decide over BB's MIME type), `null` when unknown. */
   container: UploadContainer | null;
+  /**
+   * The recording already is what `split` produces: a 16 kHz mono 16-bit PCM
+   * WAV. Converting it cannot help a gateway that refused its format.
+   */
+  targetWav?: boolean;
   /** Short reason for logs and the CLI (`short`, `long`, `small-file`, ...). */
   reason: string;
   /** User-facing reason when the recording cannot be read. */
@@ -313,6 +318,8 @@ interface FailureOptions {
   prompt?: PromptRejection;
   /** `401`/`403`: stops the whole dictation at once. */
   auth?: boolean;
+  /** The gateway cannot decode this audio format (no FFmpeg): never retried as is. */
+  format?: boolean;
 }
 
 class RequestFailure extends Error {
@@ -322,6 +329,7 @@ class RequestFailure extends Error {
   readonly retryAfterMs: number | undefined;
   readonly prompt: PromptRejection;
   readonly auth: boolean;
+  readonly format: boolean;
 
   constructor(message: string, options: FailureOptions = {}) {
     super(message);
@@ -331,6 +339,7 @@ class RequestFailure extends Error {
     this.retryAfterMs = options.retryAfterMs;
     this.prompt = options.prompt ?? "none";
     this.auth = options.auth ?? false;
+    this.format = options.format ?? false;
   }
 
   /** The message with the part it concerns, for the user. */
@@ -397,6 +406,82 @@ export function classifyPromptRejection(body: string): PromptRejection {
   if (code !== undefined && VALUE_ERROR_CODES.has(code)) return "hint";
   const message = parsed.message !== "" ? parsed.message : body;
   return PROMPT_UNSUPPORTED_MESSAGE.test(message) ? "unsupported" : "hint";
+}
+
+/** Structured codes that say the gateway does not take the uploaded audio format. */
+const AUDIO_FORMAT_CODES = new Set(["unsupported_audio_format", "unsupported_file_format", "invalid_file_format"]);
+/** Structured codes for a lack of capacity: worth a retry, whatever the message says. */
+const CAPACITY_CODES = new Set([
+  "busy",
+  "server_busy",
+  "overloaded",
+  "server_overloaded",
+  "overloaded_error",
+  "rate_limit_exceeded",
+  "rate_limited",
+  "too_many_requests",
+  "capacity_exceeded",
+  "insufficient_capacity",
+  "temporarily_unavailable",
+]);
+/** Messages about a lack of capacity ("No FFmpeg workers available; try again later."). */
+/**
+ * Messages that say the decoder is not installed: an absence, whatever else
+ * the message suggests ("FFmpeg is not installed. Install FFmpeg and try again.").
+ */
+const DECODER_NOT_INSTALLED_MESSAGE =
+  /\b(?:ffmpeg|ffprobe|avconv)\b[^.;]{0,30}\bnot\s+installed\b|\binstall(?:ing)?\s+(?:the\s+)?(?:ffmpeg|ffprobe|avconv)\b/iu;
+/** Messages about a lack of capacity: busy, queued or out of workers or slots. */
+const CAPACITY_MESSAGE =
+  /\b(?:busy|try\s+again|retry\s+(?:later|after|in)|temporar(?:y|ily)|overloaded|capacity|queue\s+(?:is\s+)?full|too\s+many|rate[\s-]limit(?:ed)?)\b|\b(?:workers?|slots?|instances?|processes)\b[^.;]{0,30}\bavailable\b/iu;
+
+/**
+ * Messages that say the gateway host has no decoder executable: OmniRoute's
+ * `codex-stt` without FFmpeg answers `503 "Codex transcription requires FFmpeg"`;
+ * a shell or Node reports `ffmpeg: not found`, `command not found: ffmpeg` or
+ * `spawn ffmpeg ENOENT`; a converter says it "cannot convert webm without
+ * ffmpeg". A decoder that ran and failed on this file ("ffmpeg exited with
+ * code 1", "Could not decode audio", an `ENOENT` for its input file) does not
+ * match.
+ */
+const DECODER = String.raw`(?:ffmpeg|ffprobe|avconv)`;
+const NOT_A_POOL = String.raw`(?!\s+(?:workers?|slots?|instances?|process))`;
+const DECODER_MISSING_MESSAGE = new RegExp(
+  [
+    String.raw`\brequires?\b[^.;]{0,40}\b${DECODER}\b${NOT_A_POOL}`,
+    String.raw`\b${DECODER}\b["'\x60]?:?\s*(?:(?:binary|executable|command|program)\s+)?(?:is\s+|was\s+)?(?:required|missing|not\s+(?:installed|found|available|present|on\s+(?:the\s+)?path|in\s+(?:the\s+)?path))\b`,
+    String.raw`\b(?:missing|cannot\s+find|could\s+not\s+find|unable\s+to\s+(?:find|locate)|command\s+not\s+found:?)\s+(?:the\s+)?${DECODER}\b${NOT_A_POOL}`,
+    String.raw`\bno\s+${DECODER}\s+(?:binary|executable|installation|install)\b`,
+    String.raw`\b(?:convert\w*|decod\w*|transcod\w*)\b[^.;]{0,40}\bwithout\s+(?:the\s+)?${DECODER}\b${NOT_A_POOL}`,
+    // ENOENT of the executable lookup only, not of an input file.
+    String.raw`\b(?:spawn|exec)\w*\s+(?:\S*/)?${DECODER}\b[^.;:]{0,20}\bENOENT\b`,
+    String.raw`\b${DECODER}\b[^.;]{0,20}\b(?:spawn|exec)\w*\b[^.;]{0,20}\bENOENT\b`,
+  ].join("|"),
+  "iu",
+);
+
+/**
+ * Whether an error reply says the gateway cannot decode the uploaded audio
+ * format at all, so a plain 16 kHz WAV of the same audio may work where a
+ * retry of the same bytes cannot. Structured information decides first: a
+ * `param` other than `file` is about another field, a format code is a
+ * refusal, a capacity code is not. Then a decoder that is "not installed" is
+ * a refusal; a message about capacity ("try again", "busy", "workers
+ * available") is not; otherwise only the narrow missing-executable message is.
+ */
+export function isAudioFormatRefusal(body: string): boolean {
+  const parsed = parseErrorBody(body);
+  const param = parsed.param?.trim();
+  if (param !== undefined && param !== "" && param !== "file") return false;
+  // A numeric code only repeats the HTTP status.
+  const code = parsed.code !== undefined && !/^\d+$/u.test(parsed.code) ? parsed.code.toLowerCase() : undefined;
+  if (code !== undefined && AUDIO_FORMAT_CODES.has(code)) return true;
+  // Capacity comes first: a busy decoder pool is retried, never remembered as a refusal.
+  if (code !== undefined && CAPACITY_CODES.has(code)) return false;
+  const message = parsed.message !== "" ? parsed.message : body;
+  // "Not installed" is an absence even when the text also says "try again".
+  if (DECODER_NOT_INSTALLED_MESSAGE.test(message)) return true;
+  return !CAPACITY_MESSAGE.test(message) && DECODER_MISSING_MESSAGE.test(message);
 }
 
 const transcriptSchema = z.looseObject({ text: z.string() });
@@ -480,7 +565,9 @@ type Decision = { kind: "retry"; delayMs: number } | { kind: "again" } | { kind:
  * A recording that is provably short goes whole in one request; a long one is
  * decoded and split into WAV chunks inside the plugin, sent with bounded
  * concurrency and joined in order. A `413` on a whole recording falls back to
- * the chunked path. Everything ends before BB's deadline.
+ * the chunked path; so does a gateway that cannot decode compressed audio (no
+ * FFmpeg), which is remembered so later dictations go as WAV directly.
+ * Everything ends before BB's deadline.
  */
 export class Transcriber {
   private readonly audio: RecordingAudio;
@@ -495,6 +582,11 @@ export class Transcriber {
   readonly semaphore: Semaphore;
   /** Gateway + model pairs that do not take a `prompt` field. */
   private readonly promptUnsupported = new Set<string>();
+  /**
+   * Gateway + model pairs that refused compressed audio (no FFmpeg on the
+   * gateway): later dictations the plugin can decode go as WAV directly.
+   */
+  private readonly wavOnly = new Set<string>();
 
   constructor(options: TranscriberOptions) {
     this.audio = options.audio;
@@ -564,23 +656,59 @@ export class Transcriber {
         plan = { path: "unsupported", durationSeconds: null, canSplit: false, container: null, reason: "unreadable", message: errorMessage(error) };
       }
       const provablyShort = plan.durationSeconds !== null && plan.durationSeconds <= PROVABLY_SHORT_SECONDS;
+      const key = gatewayModelKey(target);
+      const wholeAllowed = (plan.path === "fast" && (plan.canSplit || provablyShort)) || (!plan.canSplit && provablyShort);
+      // This gateway refused compressed audio and took the plugin's WAV: convert first.
+      const wavOnly = wholeAllowed && plan.canSplit && plan.targetWav !== true && this.wavOnly.has(key);
+      /** Why the plugin could not convert this recording, once it tried. */
+      let conversionFailure: string | undefined;
 
-      if ((plan.path === "fast" && (plan.canSplit || provablyShort)) || (!plan.canSplit && provablyShort)) {
+      if (wavOnly) {
+        const split = await this.trySplit(run, bytes, mimeType);
+        if (split.ok) {
+          const chunked = await this.sendChunks(run, split.chunks);
+          return finish(chunked.text, "chunked", "wav only", chunked.sent, chunked.seconds);
+        }
+        // Nothing was sent: a provably short recording may still go as recorded (and the gateway decide).
+        if (!provablyShort) throw this.fail(run, `AI Gateway Services could not split the recording: ${split.message}`);
+        conversionFailure = split.message;
+      }
+
+      if (wholeAllowed) {
         const identity = uploadIdentity(file instanceof File ? file.name : null, mimeType, plan.container);
         // The original File is sent; a corrected type is a slice, which copies nothing.
         const upload = identity.type === mimeType ? file : file.slice(0, file.size, identity.type ?? "");
         try {
           const text = await this.send(run, null, { blob: () => upload, name: identity.name, part: "recording" });
-          return finish(text.trim(), "whole", plan.reason, 1, plan.durationSeconds);
+          return finish(text.trim(), "whole", conversionFailure !== undefined ? "unconverted" : plan.reason, 1, plan.durationSeconds);
         } catch (error) {
-          if (!(error instanceof RequestFailure) || error.status !== 413) throw error;
-          if (!plan.canSplit) {
+          if (!(error instanceof RequestFailure)) throw error;
+          // Converting a recording that already is 16 kHz WAV would send the same audio again.
+          if (error.format && plan.targetWav !== true) {
+            const reply = `Gateway reply: ${error.message}.`;
+            const neither = "The gateway cannot decode the recording's audio format, and AI Gateway Services";
+            if (!plan.canSplit) {
+              throw this.fail(
+                run,
+                `${neither} cannot decode it either (${plan.message ?? "unsupported audio format"}). Record in a browser-supported format or as WAV. ${reply}`,
+              );
+            }
+            const split = conversionFailure === undefined ? await this.trySplit(run, bytes, mimeType) : { ok: false as const, message: conversionFailure };
+            if (!split.ok) throw this.fail(run, `${neither} could not decode it either: ${split.message}. ${reply}`);
+            const chunked = await this.sendChunks(run, split.chunks);
+            // Only a converted upload the gateway accepted proves that WAV works here.
+            if (chunked.sent > 0) this.wavOnly.add(key);
+            return finish(chunked.text, "chunked", "format fallback", chunked.sent, chunked.seconds);
+          }
+          if (error.status !== 413) throw error;
+          if (!plan.canSplit || conversionFailure !== undefined) {
+            // The decode already failed on the remembered WAV path: report it, do not repeat it.
             throw this.fail(
               run,
-              `The gateway rejected the recording as too long (HTTP 413), and AI Gateway Services cannot split it: ${plan.message ?? "its audio format is not supported"}.`,
+              `The gateway rejected the recording as too long (HTTP 413), and AI Gateway Services cannot split it: ${conversionFailure ?? plan.message ?? "its audio format is not supported"}.`,
             );
           }
-          const chunked = await this.sendChunks(run, bytes, mimeType);
+          const chunked = await this.splitAndSend(run, bytes, mimeType);
           return finish(chunked.text, "chunked", "413 fallback", chunked.sent, chunked.seconds);
         }
       }
@@ -590,7 +718,7 @@ export class Transcriber {
           `AI Gateway Services cannot read this recording (${plan.message ?? "unsupported audio format"}) and it may be longer than the gateway's 120 s limit, so it was not sent. Record in a browser-supported format or as WAV.`,
         );
       }
-      const chunked = await this.sendChunks(run, bytes, mimeType);
+      const chunked = await this.splitAndSend(run, bytes, mimeType);
       return finish(chunked.text, "chunked", plan.reason, chunked.sent, chunked.seconds);
     } catch (error) {
       if (signal.aborted) throw abortReason(signal);
@@ -621,19 +749,28 @@ export class Transcriber {
     return new GatewayTranscriptionError(redactSecret(message, run.target.apiKey), run.attempts);
   }
 
-  /** Decode, split, transcribe every chunk with bounded concurrency, join in order. */
-  private async sendChunks(
+  /** Decode and split; a failure is returned with its user-facing message, an abort rethrown. */
+  private async trySplit(
     run: Run,
     bytes: Uint8Array,
     mimeType: string | null,
-  ): Promise<{ text: string; sent: number; seconds: number }> {
-    let chunks: RecordingChunk[];
+  ): Promise<{ ok: true; chunks: RecordingChunk[] } | { ok: false; message: string }> {
     try {
-      chunks = await untilAborted(() => this.audio.split(bytes, { mimeType, signal: run.signal }), run.signal);
+      return { ok: true, chunks: await untilAborted(() => this.audio.split(bytes, { mimeType, signal: run.signal }), run.signal) };
     } catch (error) {
       if (run.signal.aborted) throw error;
-      throw this.fail(run, `AI Gateway Services could not split the recording: ${errorMessage(error)}`);
+      return { ok: false, message: errorMessage(error) };
     }
+  }
+
+  private async splitAndSend(run: Run, bytes: Uint8Array, mimeType: string | null): Promise<{ text: string; sent: number; seconds: number }> {
+    const split = await this.trySplit(run, bytes, mimeType);
+    if (!split.ok) throw this.fail(run, `AI Gateway Services could not split the recording: ${split.message}`);
+    return this.sendChunks(run, split.chunks);
+  }
+
+  /** Transcribe every chunk with bounded concurrency, join in order. */
+  private async sendChunks(run: Run, chunks: RecordingChunk[]): Promise<{ text: string; sent: number; seconds: number }> {
     const seconds = chunks.reduce((total, chunk) => total + chunk.durationSeconds, 0);
     const audible = chunks.filter((chunk) => chunk.silent !== true);
     if (audible.length === 0) return { text: "", sent: 0, seconds };
@@ -726,7 +863,7 @@ export class Transcriber {
       run.hint !== null &&
       !run.hintDropped &&
       !isCodexTranscribeModel(run.target.voiceModel) &&
-      !this.promptUnsupported.has(promptKey(run.target))
+      !this.promptUnsupported.has(gatewayModelKey(run.target))
     );
   }
 
@@ -734,7 +871,7 @@ export class Transcriber {
     if (withPrompt && failure.prompt !== "none") {
       // Once more without the hint: for good when the gateway has no `prompt`
       // field, for this dictation only when it rejected this hint.
-      if (failure.prompt === "unsupported") this.promptUnsupported.add(promptKey(run.target));
+      if (failure.prompt === "unsupported") this.promptUnsupported.add(gatewayModelKey(run.target));
       else run.hintDropped = true;
       return { kind: "again" };
     }
@@ -805,12 +942,16 @@ export class Transcriber {
       if (!response.ok) {
         const body = await readErrorBody(response, target.apiKey, this.errorBodyTimeoutMs);
         const retryAfterMs = parseRetryAfter(response.headers.get("retry-after"), this.now());
+        // `413` has its own fallback; a format refusal is not "busy", whatever its status.
+        const format = status !== 413 && isAudioFormatRefusal(body);
         throw new RequestFailure(`HTTP ${status}${errorDetail(body, target.apiKey)}`, {
           status,
           part,
-          retryable: RETRYABLE_STATUSES.has(status),
+          retryable: RETRYABLE_STATUSES.has(status) && !format,
+          format,
           ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-          prompt: status === 400 && withPrompt ? classifyPromptRejection(body) : "none",
+          // A format refusal decides over a body that merely mentions `prompt`: the WAV keeps the hint.
+          prompt: status === 400 && withPrompt && !format ? classifyPromptRejection(body) : "none",
         });
       }
       let body: string;
@@ -846,7 +987,8 @@ export class Transcriber {
 // Helpers
 // ---------------------------------------------------------------------------
 
-function promptKey(target: TranscriptionTarget): string {
+/** What the plugin learns about a gateway is kept per base URL and model, never across them. */
+function gatewayModelKey(target: TranscriptionTarget): string {
   return `${target.baseUrl}\n${target.voiceModel}`;
 }
 
