@@ -14,6 +14,7 @@ import {
   type FakeGateway,
 } from "./helpers/fake-gateway.js";
 import { fakeAudio, fakeOmniRoute, fakeRecording, inspectAudio, wavWithWords } from "./helpers/fake-omniroute.js";
+import { PROMPT_MS } from "./helpers/perf.js";
 
 const SECRET = "sk-server-test-secret";
 let home: string;
@@ -29,13 +30,28 @@ afterEach(async () => {
   await rm(home, { recursive: true, force: true });
 });
 
+/**
+ * A configuration read that outlasts any test once the plugin has started
+ * (the first read, at startup, answers at once): only an abort or a deadline
+ * can end a call that waits for it.
+ */
+function slowResolveFactory(): typeof resolveGatewayConfig {
+  let calls = 0;
+  return (settings, options) => {
+    calls += 1;
+    if (calls === 1) return resolveGatewayConfig(settings, options);
+    return new Promise((resolve) => setTimeout(() => resolve(resolveGatewayConfig(settings, options)), 30_000).unref());
+  };
+}
+
 async function load(
   settings: Record<string, string> = {},
   env: NodeJS.ProcessEnv = {},
   deps: Omit<GatewayServicesDeps, "env" | "homeDir"> = {},
 ) {
   const host = createFakePluginHost({ pluginId: "ai-gateway-services", settings });
-  await createGatewayServicesPlugin({ env, homeDir: home, ...deps })(host.bb);
+  // Budgets no loaded machine can exhaust, unless a test is about the budget.
+  await createGatewayServicesPlugin({ env, homeDir: home, textBudgetMs: 300_000, voiceBudgetMs: 600_000, ...deps })(host.bb);
   return host;
 }
 
@@ -217,14 +233,11 @@ describe("secret redaction", () => {
 });
 
 describe("time budget at service entry", () => {
-  const slowResolve: typeof resolveGatewayConfig = (settings, options) =>
-    new Promise((resolve) => setTimeout(() => resolve(resolveGatewayConfig(settings, options)), 700));
-
   it("propagates the caller's abort while the configuration is still being read", async () => {
     const { harness } = await load(
       { baseUrl: "https://gateway.example.com/v1", apiKey: SECRET },
       {},
-      { resolveConfig: slowResolve, textBudgetMs: 400 },
+      { resolveConfig: slowResolveFactory() },
     );
     const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
     const controller = new AbortController();
@@ -232,7 +245,7 @@ describe("time budget at service entry", () => {
     setTimeout(() => controller.abort(reason), 25);
     const startedAt = Date.now();
     await expect(service.complete!("x", { signal: controller.signal })).rejects.toBe(reason);
-    expect(Date.now() - startedAt).toBeLessThan(200);
+    expect(Date.now() - startedAt).toBeLessThan(PROMPT_MS);
     await harness.lifecycle.dispose();
   });
 
@@ -269,14 +282,13 @@ describe("time budget at service entry", () => {
     const { harness } = await load(
       { baseUrl: "https://gateway.example.com/v1", apiKey: SECRET },
       {},
-      { resolveConfig: slowResolve, textBudgetMs: 400 },
+      { resolveConfig: slowResolveFactory(), textBudgetMs: 400 },
     );
     const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
-    const startedAt = Date.now();
+    // The read takes 30 s: only the deadline can end this call.
     await expect(service.complete!("x", { signal: new AbortController().signal })).rejects.toThrow(
       /timed out while reading its configuration/u,
     );
-    expect(Date.now() - startedAt).toBeLessThan(400);
     await harness.lifecycle.dispose();
   });
 });
@@ -394,12 +406,10 @@ describe("voice", () => {
   });
 
   it("propagates the caller's abort while the configuration is still being read", async () => {
-    const slowResolve: typeof resolveGatewayConfig = (settings, options) =>
-      new Promise((resolve) => setTimeout(() => resolve(resolveGatewayConfig(settings, options)), 700));
     const { harness } = await load(
       { baseUrl: "https://gateway.example.com/v1", apiKey: SECRET },
       {},
-      { resolveConfig: slowResolve },
+      { resolveConfig: slowResolveFactory() },
     );
     const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
     const controller = new AbortController();
@@ -407,7 +417,7 @@ describe("voice", () => {
     setTimeout(() => controller.abort(reason), 25);
     const startedAt = Date.now();
     await expect(service.transcribe!(fakeRecording(5, "x"), { signal: controller.signal, hint: null })).rejects.toBe(reason);
-    expect(Date.now() - startedAt).toBeLessThan(200);
+    expect(Date.now() - startedAt).toBeLessThan(PROMPT_MS);
     await harness.lifecycle.dispose();
   });
 
@@ -508,13 +518,23 @@ describe("voice review regressions", () => {
   });
 
   it("follows a maxConcurrency change for chunks already queued", async () => {
-    const omni = fakeOmniRoute({ apiKey: SECRET, delayMs: 200 });
+    // The gateway holds both uploads until the setting has changed.
+    let changed: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      changed = resolve;
+    });
+    const omni = fakeOmniRoute({ apiKey: SECRET, delayMs: 0, gate });
     gateway = await startFakeGateway(omni.handler);
     const { harness } = await load({ baseUrl: gateway.baseUrl, apiKey: SECRET }, {}, { audio: fakeAudio() });
     const service = harness.inspection.registrations.aiServiceRegistrations[0]!;
     const pending = service.transcribe!(fakeRecording(500, "a b c d e"), { signal: new AbortController().signal, hint: null });
-    await new Promise((resolve) => setTimeout(resolve, 80));
-    await harness.behavior.setSettings({ maxConcurrency: "1" });
+    try {
+      await omni.until(() => omni.started === 2, "two chunks in flight");
+      await harness.behavior.setSettings({ maxConcurrency: "1" });
+    } finally {
+      changed();
+      await pending.catch(() => {});
+    }
     expect(await pending).toBe("a b c d e");
     expect(omni.startedInFlight).toEqual([1, 2, 1, 1, 1]);
     await harness.lifecycle.dispose();

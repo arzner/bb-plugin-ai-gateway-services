@@ -3,6 +3,7 @@
 // decoded, split and wrapped as WAV. Prints the time each format takes.
 
 import { afterAll, describe, expect, it } from "vitest";
+import { perfLimit } from "../helpers/perf";
 import { demuxAudio, encodeWav, planTranscription, splitRecording, type SplitRecording } from "../../src/audio";
 import {
   buildFragmentedMp4,
@@ -174,9 +175,11 @@ describe("5-minute recordings, end to end", () => {
           expect(chunk.cut).toBe("silence");
         }
       }
-      // Generous bounds for slow CI machines; the printed timings are the real measure.
-      expect(elapsed).toBeLessThan(20_000);
-      expect(longestStall).toBeLessThan(100);
+      // Speed measures, checked with BB_PERF_STRICT=1 on a quiet machine. Under load they say
+      // nothing about correctness (a descheduled process looks like a stall); the test timeout catches a hang.
+      // The printed timings are the real measure.
+      expect(elapsed).toBeLessThan(perfLimit(20_000, Number.POSITIVE_INFINITY));
+      expect(longestStall).toBeLessThan(perfLimit(100, Number.POSITIVE_INFINITY));
     });
   }
 

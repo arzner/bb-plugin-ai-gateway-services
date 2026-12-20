@@ -56,6 +56,9 @@ export async function startFakeGateway(handler: GatewayHandler): Promise<FakeGat
         });
     });
   });
+  // Never close an idle keep-alive connection from this side: a client that reuses
+  // it at that very moment would see a reset, which is noise on a loaded machine.
+  server.keepAliveTimeout = 0;
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
   return {

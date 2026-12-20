@@ -2,6 +2,7 @@
 // bounded by the length limit, and malformed structures fail with typed errors.
 
 import { describe, expect, it } from "vitest";
+import { perfLimit, PROMPT_MS } from "../helpers/perf";
 import { AudioDecodeError, decodeAudio, demuxAudio, planTranscription, splitPcm, splitRecording } from "../../src/audio";
 import {
   buildFragmentedMp4,
@@ -29,7 +30,8 @@ async function settles(promise: Promise<unknown>, ms: number): Promise<{ error: 
     error = caught;
   }
   const elapsed = performance.now() - started;
-  expect(elapsed).toBeLessThan(ms);
+  // Hostile input must end quickly, not run away: `ms` is the quiet-machine bound, the loose one only catches a runaway.
+  expect(elapsed).toBeLessThan(perfLimit(ms, Math.max(ms * 20, PROMPT_MS)));
   return { error, elapsed };
 }
 
