@@ -56,8 +56,13 @@ The live check never touches the bb you work in.
 - bb itself: `bb-app` of the targeted version is taken from the global npm
   install when the versions match, else downloaded once into
   `~/.cache/bb-plugin-ai-gateway-services/bb-app-<version>`. npm runs with the
-  same allow-listed environment, its own HOME and npm cache inside that
-  directory (no real `~/.npmrc`) and piped output, in its own process group
+  same allow-listed environment (no `npm_config_*` of this machine), its own
+  HOME and npm cache inside that directory, user and global config files
+  (`npm_config_userconfig`, `npm_config_globalconfig`) that the run writes
+  empty, so neither the real `~/.npmrc` nor npm's installation-wide
+  `etc/npmrc` applies, a working directory there with its own `package.json`
+  and empty `.npmrc`, so no project `.npmrc` above it applies, and piped
+  output, in its own process group
   owned by the run: teardown stops it, and anything it started, like every
   bb CLI call in flight. bb runs with
   `--bundled --no-in-app-updates` and a temporary data directory.
@@ -67,6 +72,13 @@ The live check never touches the bb you work in.
   `~/.bb`. `HOME` and the XDG directories point at a temporary home with its
   own `.gitconfig`, so the plugin cannot read a real
   `~/.config/bb/omniroute-runtime.env` or `~/.codex/config.toml`.
+- Network: the live check refuses to run with `NODE_USE_ENV_PROXY` or Node's
+  `--use-env-proxy` option (on the command line or in `NODE_OPTIONS`), which
+  would send Node's own requests through a proxy, and removes `HTTP_PROXY`,
+  `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (any case) before anything else
+  runs (`tools/livecheck/network-env.ts`, shared with `npm run repo-images`).
+  Its readiness probes and the live mode's recording proxy use explicit
+  direct agents, never the global agent or `fetch()`.
 - Live mode passes exactly two variables to the throwaway bb server:
   `AI_GATEWAY_BASE_URL` (a local recording proxy) and `AI_GATEWAY_API_KEY`.
   The proxy forwards only the three gateway endpoints, only with that key,
@@ -97,8 +109,8 @@ and builds the bundle from what that installed. A checkout with a full
    no `node_modules`, no `dist`, no uncommitted change.
 2. `.npmrc`, `.yarnrc` and `.yarnrc.yml` removed.
 3. `npm install --prefix <run>/plugin` with bb's flags, with the same
-   allow-listed environment and private npm HOME and cache as the bb-app
-   download.
+   environment (private HOME, cache and empty config files) and working
+   directory as the bb-app download.
 
 The throwaway bb then installs that directory (`bb plugin install <copy>`),
 so its bundle build fails exactly where a git install would. Commit your
