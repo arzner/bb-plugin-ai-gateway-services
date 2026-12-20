@@ -8,7 +8,8 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import { encodeWav } from "../../src/audio/index.js";
 import { parseSse } from "../../src/complete.js";
-import { CODEX_FIELDS_MESSAGE, startGateway, type Gateway } from "../../tools/livecheck/gateway.js";
+import { CODEX_FIELDS_MESSAGE, NO_FFMPEG_MESSAGE, startGateway, type Gateway } from "../../tools/livecheck/gateway.js";
+import { shortRecordings } from "../../tools/livecheck/recordings.js";
 
 const KEY = "sk-test-gateway-0123456789";
 let gateway: Gateway | null = null;
@@ -87,6 +88,19 @@ describe("mock gateway", () => {
     expect(limited.headers.get("retry-after")).toBe("1");
     expect((await transcribe(gateway.baseUrl, wav(1), "a.wav")).status).toBe(200);
     expect(gateway.requests.map((request) => request.injected)).toEqual([true, false]);
+  });
+
+  it("without FFmpeg, refuses every upload that is not WAV with OmniRoute's 503", async () => {
+    gateway = await startGateway({ apiKeys: [KEY], voiceDelayMs: () => 0 });
+    gateway.withoutFfmpeg = true;
+    const webm = shortRecordings().find((recording) => recording.id === "short-webm-opus")!;
+    const compressed = await transcribe(gateway.baseUrl, new Blob([webm.bytes as Uint8Array<ArrayBuffer>], { type: webm.mimeType }), webm.name);
+    expect(compressed.status).toBe(503);
+    expect(((await compressed.json()) as { error: { message: string } }).error.message).toBe(NO_FFMPEG_MESSAGE);
+    expect((await transcribe(gateway.baseUrl, wav(6), "chunk-001.wav")).status).toBe(200);
+    gateway.withoutFfmpeg = false;
+    expect((await transcribe(gateway.baseUrl, new Blob([webm.bytes as Uint8Array<ArrayBuffer>], { type: webm.mimeType }), webm.name)).status).toBe(200);
+    expect(gateway.problems).toEqual([]);
   });
 
   it("streams /responses as SSE the plugin parses, and recognizes BB's prompts", async () => {

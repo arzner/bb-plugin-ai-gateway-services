@@ -27,7 +27,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 import { checkUpstream, liveCredentials } from "./livecheck/credentials.js";
-import { startGateway, type Gateway, type GatewayRequest } from "./livecheck/gateway.js";
+import { NO_FFMPEG_MESSAGE, startGateway, type Gateway, type GatewayRequest } from "./livecheck/gateway.js";
 import { checkChunks, longRecordings, parseTranscript, shortRecordings, writeRecording, type Recording } from "./livecheck/recordings.js";
 import { BUDGET_MS, BUDGET_SHARE, overBudget, Redactor, renderReport, writeReport, type Area, type Check } from "./livecheck/report.js";
 import { checkPort, DEFAULT_PORT, ThrowawayBb, type CliResult } from "./livecheck/throwaway-bb.js";
@@ -439,6 +439,43 @@ async function checkVoiceResilience(recordings: Map<string, { recording: Recordi
   });
 }
 
+/**
+ * A gateway host without FFmpeg (issue #11): OmniRoute answers every upload
+ * that is not WAV with `503 Codex transcription requires FFmpeg`. The plugin
+ * must still deliver a transcript, sending WAV it decoded itself, and must not
+ * retry that 503 like "busy" (at most one such answer per dictation).
+ */
+async function checkWithoutFfmpeg(recordings: Map<string, { recording: Recording; path: string }>): Promise<void> {
+  gateway!.withoutFfmpeg = true;
+  try {
+    for (const id of ["short-webm-opus", "short-ogg-opus", "short-mp4-aac", "short-wav"]) {
+      const { recording, path } = recordings.get(id)!;
+      await check("Resilience", `Gateway without FFmpeg (#11), ${recording.label}, ${recording.seconds!.toFixed(1)} s`, voiceTrigger(recording), async (timing) => {
+        const run = await transcribe(recording, path);
+        Object.assign(timing, { ms: run.result.ms, budgetMs: BUDGET_MS.voice, measured: voiceTime });
+        const refusals = run.requests.filter((request) => request.status === 503 && request.reply === NO_FFMPEG_MESSAGE);
+        assert(run.error === null, `transcription failed after ${run.requests.length} request(s) (${statuses(run.requests)}): ${run.error}`);
+        assert(refusals.length <= 1, `"${NO_FFMPEG_MESSAGE}" was retried: ${refusals.length} times`);
+        const others = run.requests.filter((request) => request.status !== 200 && !refusals.includes(request));
+        assert(others.length === 0, `unexpected statuses ${statuses(others)}`);
+        const answered = run.requests.filter((request) => request.status === 200);
+        assert(answered.length > 0 && answered.every((request) => request.upload?.type === "audio/wav"), "an answered upload is not WAV");
+        const parts = parseTranscript(run.text!);
+        assert(parts !== null, `unexpected transcript: ${run.text}`);
+        const covered = parts.reduce((sum, part) => sum + part.seconds, 0);
+        assert(Math.abs(covered - recording.seconds!) <= 0.01 * (parts.length + 1), `the WAV covers ${covered.toFixed(2)} s of ${recording.seconds!.toFixed(2)} s`);
+        return {
+          ok: true,
+          details: `${refusals.length > 0 ? `one 503 "${NO_FFMPEG_MESSAGE}", then` : "sent"} ${parts.map((part) => part.name).join(", ")} (${covered.toFixed(2)} s of WAV)`,
+          ...timing,
+        };
+      });
+    }
+  } finally {
+    gateway!.withoutFfmpeg = false;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Text
 // ---------------------------------------------------------------------------
@@ -602,6 +639,7 @@ async function runMock(): Promise<void> {
   for (const recording of short) await checkShortVoice(recording, files.get(recording.id)!.path);
   for (const recording of long) await checkLongVoice(recording, files.get(recording.id)!.path);
   await checkVoiceResilience(files);
+  await checkWithoutFfmpeg(files);
   const longWebm = files.get("long-webm-opus")!;
   await checkLongVoice(longWebm.recording, longWebm.path, { busyFor: 5000 });
   await check("Resilience", "At most 2 transcription requests open at once", "all voice checks", async () => {

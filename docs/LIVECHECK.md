@@ -75,7 +75,7 @@ The live check never touches the bb you work in.
 | CLI | `bb ai-gateway-services status [--json]` and `test --task all --json`. |
 | Voice | `bb voice transcribe <file> --type <mime>`: every short fixture of `tests/fixtures` (WebM/Opus, WebM/PCM, MP4/Opus, Ogg/Opus, fragmented MP4/AAC, M4A/AAC, ADTS AAC, MP3, WAV) is sent whole; Ogg/Vorbis is refused before any request with a clear message. 5-minute recordings in WebM/Opus, Ogg/Opus, fragmented MP4/AAC, M4A/AAC, WAV, MP3 and ADTS AAC, built in memory from the fixtures' packets on a known schedule of pauses: every chunk is a WAV of at most 110 s, the chunks cover the whole recording, every cut is in a pause, and the transcript is in order although the mock answers the first chunk last. Live: four short formats, and one 5-minute WebM/Opus recording with `--long-voice`. |
 | Text | `bb settings ai-services test thread-title\|commit-message` (bb's sample prompts and bb's own duration); the title bb gives a new thread (`bb thread spawn` without `--title`); the message of a real commit (`bb environment commit`), checked in `git log`. Mock: also with the first text model hanging, so the second one answers. The gateway must see `stream: false`, `store: false` and `reasoning.effort: "none"`. |
-| Resilience | Mock: a `413` on a whole recording (split and retried as WAV), `429` with `Retry-After: 1` (retried after a second), `503 busy` while another client holds a slot during a 5-minute recording (retried), and never more than 2 transcription requests open at once. |
+| Resilience | Mock: a `413` on a whole recording (split and retried as WAV), `429` with `Retry-After: 1` (retried after a second), `503 busy` while another client holds a slot during a 5-minute recording (retried), a gateway without FFmpeg (`503 Codex transcription requires FFmpeg` for WebM, Ogg and MP4; the plugin must send WAV instead and not retry that answer; issue #11), and never more than 2 transcription requests open at once. |
 | Keys | The keys never appear in any CLI output (status, settings, `bb plugin config`, `bb plugin logs`, ...), any bb log file, or the report. |
 
 The new thread for the title check uses the `pi` provider with an explicit
@@ -100,8 +100,9 @@ OmniRoute's behaviour: only `file`, `model` and `response_format` for
 `codex/*` transcription models (`400` otherwise), every upload decoded with
 the plugin's own decoder and `413` above 120 s, `503 Codex transcription is
 busy` above 2 transcriptions in flight, SSE replies on `/v1/responses`,
-injected `413`/`429` replies, and text models that hang until the client gives
-up. Voice replies describe what arrived, e.g. `[chunk-002.wav 90.75s]`, so the
+injected `413`/`429` replies, text models that hang until the client gives
+up, and on demand a host without FFmpeg that answers every upload that is not
+WAV with `503 Codex transcription requires FFmpeg`. Voice replies describe what arrived, e.g. `[chunk-002.wav 90.75s]`, so the
 transcript bb returns shows the cuts and their order. Anything unexpected
 (an unknown key, extra fields, undecodable audio) fails the run.
 
@@ -118,4 +119,6 @@ Read `report.md` first: each failed row says what was expected. Then:
 - In CI, the `livecheck` artifact holds the report and the log tail.
 
 The live mode found that a gateway without FFmpeg refuses compressed audio
-(`503 Codex transcription requires FFmpeg`): see issue #11.
+(`503 Codex transcription requires FFmpeg`): issue #11. The mock scenario
+"Gateway without FFmpeg" checks the plugin's handling of it and fails until
+that fix is merged.

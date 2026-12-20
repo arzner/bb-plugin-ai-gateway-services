@@ -3,7 +3,8 @@
 // Mock mode reproduces OmniRoute's behaviour on a random local port: strict
 // codex-stt form fields, `413` above 120 s of audio, `503 busy` above two
 // transcriptions in flight, injected `429` with `Retry-After`, SSE replies on
-// `/v1/responses`, and text models that hang until the client gives up.
+// `/v1/responses`, text models that hang until the client gives up, and on
+// demand a host without FFmpeg (`503` for every upload that is not WAV).
 // Voice replies describe what arrived (`[chunk-002.wav 94.85s]`), so the
 // report can check cuts and order from the transcript bb returns.
 //
@@ -18,6 +19,8 @@ import type { AddressInfo } from "node:net";
 import { decodeAudio } from "../../src/audio/index.js";
 
 export const CODEX_FIELDS_MESSAGE = "Codex transcription accepts only file, model and response_format (json or text)";
+/** OmniRoute's answer to a compressed upload when its host has no FFmpeg. */
+export const NO_FFMPEG_MESSAGE = "Codex transcription requires FFmpeg";
 const MAX_SECONDS = 120;
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 
@@ -77,6 +80,8 @@ export interface Gateway {
   maxOpen: number;
   /** Mock: text models that never answer. */
   hangingModels: Set<string>;
+  /** Mock: the gateway host has no FFmpeg, so only WAV uploads can be transcribed. */
+  withoutFfmpeg: boolean;
   /** Mock: the next transcription answers with this instead (after the form checks). */
   inject(reply: InjectedReply): void;
   /** Mock: when the next transcription arrives, another client takes one slot for `ms`. */
@@ -106,6 +111,12 @@ function readBody(req: IncomingMessage): Promise<Buffer> {
     req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
+}
+
+/** A RIFF/WAVE file, which OmniRoute reads without FFmpeg. */
+function isWav(bytes: Uint8Array): boolean {
+  const ascii = (offset: number) => String.fromCharCode(...bytes.subarray(offset, offset + 4));
+  return bytes.length >= 12 && ascii(0) === "RIFF" && ascii(8) === "WAVE";
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
@@ -159,6 +170,7 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
     maxInFlight: 0,
     maxOpen: 0,
     hangingModels: new Set(),
+    withoutFfmpeg: false,
     inject(reply) {
       injected.push(reply);
     },
@@ -268,6 +280,7 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
         record.injected = true;
         return fail(next.status, next.message, next.headers);
       }
+      if (codex && gateway.withoutFfmpeg && !isWav(bytes)) return fail(503, NO_FFMPEG_MESSAGE);
       if (codex && seconds !== null && seconds > MAX_SECONDS) return fail(413, "Codex audio exceeds 120 seconds");
       if (codex && inFlight >= 2) return fail(503, "Codex transcription is busy");
       inFlight += 1;
