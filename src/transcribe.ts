@@ -340,8 +340,14 @@ export function parseRetryAfter(value: string | null, now: number = Date.now()):
 }
 
 const PROMPT_PARAMETER_CODES = new Set(["unsupported_parameter", "unknown_parameter", "unrecognized_parameter", "extra_forbidden"]);
+/**
+ * Messages that say the gateway has no `prompt` field at all. Invalid values
+ * and length limits ("Invalid parameter: prompt must be shorter than 224
+ * tokens", "prompt is not allowed to exceed ...") are about this hint and
+ * deliberately do not match.
+ */
 const PROMPT_UNSUPPORTED_MESSAGE =
-  /\b(?:unrecognized|unknown|unsupported|unexpected|extra|invalid) (?:request )?(?:argument|parameter|field|key|input)s?\b[^.]{0,60}\bprompt\b|\bprompt\b[^.]{0,40}\b(?:not (?:supported|allowed|permitted|accepted|recognized)|unsupported|unrecognized|unknown)\b/iu;
+  /\b(?:unrecognized|unknown|unsupported|unexpected|extra) (?:request )?(?:argument|parameter|field|key|input)s?\b[^.]{0,60}\bprompt\b|\bprompt\b["'`]?\s*(?:(?:field|parameter|argument)\s+)?(?:is\s+)?(?:not\s+(?:supported|allowed|permitted|accepted|recognized)|unsupported|unrecognized|unknown)\b(?!\s+(?:to|when|if|above|beyond|longer|more|exceed)\b)/iu;
 
 /** How a `400` body that may concern the `prompt` field is to be read. */
 export function classifyPromptRejection(body: string): PromptRejection {

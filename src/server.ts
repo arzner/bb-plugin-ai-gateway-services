@@ -115,7 +115,10 @@ export interface GatewayServicesDeps extends ResolveOptions {
 
 export const TEST_TASKS = ["complete", "voice", "all"] as const;
 
-/** The `maxConcurrency` setting; an invalid value (also a configuration error) counts as 1. */
+/**
+ * The `maxConcurrency` setting. BB 0.52 rejects invalid select values on save
+ * and returns the default on read, so the fallback to 1 is only defensive.
+ */
 function maxConcurrencyOf(settings: { maxConcurrency?: string | undefined }): 1 | 2 {
   const parsed = maxConcurrencySchema.safeParse(settings.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY);
   return parsed.success ? parsed.data : 1;

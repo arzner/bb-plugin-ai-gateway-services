@@ -26,6 +26,8 @@ const PCM_FORMATS = new Set([1, 3, 0xfffe]);
  * the header cannot be trusted: the byte rate and block size must agree with
  * the sample rate, channel count and sample size, and the chunks must
  * account for the file exactly (a stale header is rejected, not believed).
+ * Ambiguous layouts are rejected too: exactly one `fmt ` chunk, before
+ * exactly one `data` chunk, and nothing else that could carry audio.
  */
 export function wavDurationSeconds(bytes: Uint8Array): number | null {
   if (sniffContainer(bytes) !== "wav") return null;
@@ -41,6 +43,8 @@ export function wavDurationSeconds(bytes: Uint8Array): number | null {
     const size = view.getUint32(offset + 4, true);
     const body = offset + 8;
     if (id === "fmt ") {
+      // A second `fmt ` could change the byte rate after the fact.
+      if (byteRate !== null || dataBytes !== null) return null;
       if (size < 16 || body + 16 > bytes.byteLength) return null;
       const format = view.getUint16(body, true);
       const channels = view.getUint16(body + 2, true);
@@ -60,7 +64,8 @@ export function wavDurationSeconds(bytes: Uint8Array): number | null {
       if (!valid) return null;
       byteRate = rate;
     } else if (id === "data") {
-      if (byteRate === null) return null;
+      // A second `data` chunk is audio the first one's size does not count.
+      if (byteRate === null || dataBytes !== null) return null;
       const available = bytes.byteLength - body;
       // Streaming writers leave the size at 0 or 0xFFFFFFFF: the data runs to the end of the file.
       if (size === 0 || size === 0xffffffff) {

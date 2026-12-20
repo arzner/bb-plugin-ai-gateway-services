@@ -172,6 +172,8 @@ export interface FakeOmniRouteOptions {
   /** Replies returned (in order) before normal handling. */
   inject?: InjectedReply[];
   apiKey?: string;
+  /** Called when a request starts "transcribing" (counted in flight). */
+  onStart?: (request: RecordedRequest) => void;
 }
 
 export interface FakeOmniRoute {
@@ -191,7 +193,7 @@ export interface FakeOmniRoute {
 
 /** Reproduces OmniRoute's codex-stt rules: form whitelist, 120 s ceiling, 2 slots. */
 export function fakeOmniRoute(options: FakeOmniRouteOptions = {}): FakeOmniRoute {
-  const { busyLimit = 2, delayMs = 20, rejectPrompt = false, inject = [], apiKey } = options;
+  const { busyLimit = 2, delayMs = 20, rejectPrompt = false, inject = [], apiKey, onStart } = options;
   const fake: FakeOmniRoute = {
     maxInFlight: 0,
     startedInFlight: [],
@@ -244,6 +246,7 @@ export function fakeOmniRoute(options: FakeOmniRouteOptions = {}): FakeOmniRoute
       fake.inFlight += 1;
       fake.maxInFlight = Math.max(fake.maxInFlight, fake.inFlight);
       fake.startedInFlight.push(fake.inFlight);
+      onStart?.(request);
       let closed = false;
       try {
         const wait = typeof delayMs === "function" ? delayMs(audio) : delayMs;

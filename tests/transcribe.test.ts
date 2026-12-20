@@ -612,16 +612,19 @@ describe("review regressions", () => {
   });
 
   it("stops the dictation on a 403 status line even when its body stalls", async () => {
-    const omni = fakeOmniRoute({ delayMs: 300 });
+    // Chunk 1 answers 403 only once chunk 2 is being transcribed; its body never ends.
+    let secondStarted: () => void = () => {};
+    const started = new Promise<void>((resolve) => {
+      secondStarted = resolve;
+    });
+    const omni = fakeOmniRoute({ delayMs: 5000, onStart: () => secondStarted() });
     let first = true;
-    gateway = await startFakeGateway((req, res) => {
+    gateway = await startFakeGateway(async (req, res) => {
       if (first) {
         first = false;
-        // Once chunk 2 is surely in flight; the body never ends.
-        setTimeout(() => {
-          res.writeHead(403, { "content-type": "application/json" });
-          res.write('{"error":{"message":"forbidden');
-        }, 200);
+        await started;
+        res.writeHead(403, { "content-type": "application/json" });
+        res.write('{"error":{"message":"forbidden');
         return;
       }
       return omni.handler(req, res);
@@ -802,7 +805,24 @@ describe("review regressions", () => {
     expect(gateway.requests).toHaveLength(0);
   });
 
+  it("keeps the prompt for later dictations after a length error", async () => {
+    const { transcriber, target, gateway } = await setup(
+      { inject: [{ status: 400, body: { error: { message: "Invalid parameter: prompt must be shorter than 224 tokens" } } }] },
+      {},
+      { voiceModel: "whisper-1" },
+    );
+    expect((await transcriber.transcribe(target, fakeRecording(10, "first"), { signal: signal(), hint: "long hint" })).text).toBe("first");
+    expect((await transcriber.transcribe(target, fakeRecording(10, "next"), { signal: signal(), hint: "short" })).text).toBe(
+      "next [prompt: short]",
+    );
+    expect(gateway.requests.map((request) => request.form!.has("prompt"))).toEqual([true, false, true]);
+  });
+
   it("classifies prompt rejections", () => {
+    expect(classifyPromptRejection('{"error":{"message":"Invalid parameter: prompt must be shorter than 224 tokens"}}')).toBe("hint");
+    expect(classifyPromptRejection('{"error":{"message":"prompt is not allowed to exceed 224 tokens"}}')).toBe("hint");
+    expect(classifyPromptRejection('{"error":{"message":"Invalid value for prompt"}}')).toBe("hint");
+    expect(classifyPromptRejection('{"detail":"Unknown field \'prompt\'"}')).toBe("unsupported");
     expect(classifyPromptRejection('{"error":{"message":"Unrecognized request argument supplied: prompt"}}')).toBe("unsupported");
     expect(classifyPromptRejection('{"error":{"message":"bad","code":"unknown_parameter","param":"prompt"}}')).toBe("unsupported");
     expect(classifyPromptRejection('{"error":{"message":"prompt is not supported for this model"}}')).toBe("unsupported");
