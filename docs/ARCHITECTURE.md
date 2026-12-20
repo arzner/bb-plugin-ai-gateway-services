@@ -271,8 +271,14 @@ bb-plugin-ai-gateway-services/
 ├── tsconfig.json
 ├── THIRD_PARTY_NOTICES.md    # Licenses of every package in dist/server.js (checked in CI)
 ├── PLUGIN_OVERVIEW.md        # Marketplace overview
+├── CHANGELOG.md              # One section per release: "## X.Y.Z (bb A.B.C)"
+├── docs/                     # ARCHITECTURE.md, LIVECHECK.md, RELEASE.md
 ├── scripts/
 │   └── bundle-inventory.mjs  # Bundled packages from the source map; --check against the notices
+├── tools/                    # The live check (`npm run livecheck`, docs/LIVECHECK.md); not bundled
+│   ├── register-ts.mjs       # Lets Node run the repository's TypeScript (transpiled with `typescript`)
+│   ├── livecheck.ts          # Scenarios, checks and the report
+│   └── livecheck/            # throwaway-bb.ts, gateway.ts (OmniRoute mock and live proxy), recordings.ts, report.ts, credentials.ts
 ├── skills/ai-gateway-services/SKILL.md
 ├── src/
 │   ├── server.ts             # Plugin entry: settings, `experimental_aiServices.register`, CLI (`status`, `test`)
@@ -305,8 +311,9 @@ bb-plugin-ai-gateway-services/
     ├── audio-seam.test.ts    # Contract for every `RecordingAudio` (ambiguous WAV layouts never sent whole)
     ├── voice-e2e.test.ts     # Real fixtures through the transcriber and a decoding fake OmniRoute
     ├── server.test.ts        # Registration, settings, CLI, redaction
+    ├── livecheck/            # The live check's mock gateway, proxy, verdicts, report and isolation
     └── public-sdk-only.test.ts
 ```
 
-- **Milestone 1 (`v0.1.0`)**: Core `ai-gateway` service (`complete`, `transcribe`, `status`), `OmniRoute` `codex/transcribe` + `codex/gpt-6-luna` defaults, embedded WASM audio decoding + RMS silence-aware multi-minute chunking, `bb ai-gateway-services` CLI (`status`, `test`), full unit/integration test suite, and GitHub Actions CI.
+- **Milestone 1 (`v0.1.0`)**: Core `ai-gateway` service (`complete`, `transcribe`, `status`), `OmniRoute` `codex/transcribe` + `codex/gpt-6-luna` defaults, embedded WASM audio decoding + RMS silence-aware multi-minute chunking, `bb ai-gateway-services` CLI (`status`, `test`), full unit/integration test suite, the live check on a throwaway bb ([LIVECHECK.md](LIVECHECK.md)), and GitHub Actions CI with release tagging ([RELEASE.md](RELEASE.md)).
 - **Milestone 2 (`v0.2.0`)**: Preset profiles and model auto-discovery (`/v1/models`) for `LiteLLM`, `OpenRouter`, `New-API / One-API`, and `Bifrost`.

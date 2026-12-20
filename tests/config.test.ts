@@ -281,6 +281,13 @@ describe("resolveGatewayConfig", () => {
     const config = await resolveGatewayConfig({}, { env: {}, homeDir: home });
     expect(config.apiKey).toBeNull();
     expect(config.warnings.join("\n")).toContain("has mode 0644");
+    // The reason reaches the error BB shows for a failed task, not only `status`.
+    expect(configProblem(config)).toBe(
+      "AI Gateway Services has no gateway base URL and API key. " +
+        "Ignored ~/.config/bb/omniroute-runtime.env: it has mode 0644; run chmod 600 on it. " +
+        "Set baseUrl and apiKey in Settings → Installed plugins → AI Gateway Services, " +
+        "or provide AI_GATEWAY_BASE_URL and AI_GATEWAY_API_KEY to the BB server.",
+    );
   });
 
   it("rejects a runtime env file that is a symlink, even to a 0600 file", async () => {
@@ -292,6 +299,7 @@ describe("resolveGatewayConfig", () => {
     const config = await resolveGatewayConfig({}, { env: {}, homeDir: home });
     expect(config.apiKey).toBeNull();
     expect(config.warnings.join("\n")).toContain("is a symlink");
+    expect(configProblem(config)).toContain("Ignored ~/.config/bb/omniroute-runtime.env: it is a symlink.");
   });
 
   it("rejects a runtime env file owned by another user", async () => {

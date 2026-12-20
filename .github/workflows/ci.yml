@@ -6,6 +6,10 @@ on:
   push:
     branches: [main]
 
+# Read-only unless a job asks for more (the comment and release jobs).
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -16,11 +20,136 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: npm test
+      - name: Tests (speed bounds strict on the runner)
+        run: npm test
+        env:
+          # Tight perfLimit() bounds (tests/helpers/perf.ts); AGENTS.md, "Test determinism".
+          BB_PERF_STRICT: "1"
       - run: npm run typecheck
       - name: Install the bb CLI the plugin targets
-        run: npm install -g bb-app@0.52.0 --no-audit --no-fund
+        run: npm install -g "bb-app@$(node -p "require('./package.json').engines.bb.replace(/^\D*/, '')")" --no-audit --no-fund
       - run: npm run build
       - name: Every bundled package is in THIRD_PARTY_NOTICES.md
         run: node scripts/bundle-inventory.mjs dist/server.js.map --check THIRD_PARTY_NOTICES.md
       - run: bb plugin publish --check
+
+  # Installs the plugin from this checkout into a throwaway bb of the version
+  # it targets (tools/livecheck.ts, docs/LIVECHECK.md) and runs voice, thread
+  # titles and commit messages through bb against a local OmniRoute mock.
+  # Fails when a check fails, a task uses more than 80 % of its bb budget, or
+  # a key shows up in any file or output of the run. Read-only: it executes
+  # the pull request's code, so it only uploads the report.
+  livecheck:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Install the bb version the plugin targets
+        run: npm install -g "bb-app@$(node -p "require('./package.json').engines.bb.replace(/^\D*/, '')")" --no-audit --no-fund
+      - name: Live check (mock gateway)
+        run: npm run livecheck -- --out livecheck-report
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: livecheck
+          path: livecheck-report/
+          if-no-files-found: ignore
+
+  # Keeps one pull-request comment with the live check report up to date. It
+  # never checks out or runs the pull request's code: it only reads the
+  # report artifact as text. Same-repository pull requests only.
+  livecheck-comment:
+    needs: livecheck
+    if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          name: livecheck
+          path: livecheck-report
+      - name: Pull request comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RESULT: ${{ needs.livecheck.result }}
+        run: |
+          {
+            echo "<!-- bb-plugin-ai-gateway-services:livecheck -->"
+            if [ -f livecheck-report/report.md ]; then
+              cat livecheck-report/report.md
+            else
+              printf '## Live check\n\n**Failed** (job %s): the live check did not write a report; see the run.\n' "$RESULT"
+            fi
+            printf '\n<sub>Commit %s, [CI run](%s)</sub>\n' "$HEAD_SHA" "$RUN_URL"
+          } > livecheck-comment.md
+          id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.body | startswith("<!-- bb-plugin-ai-gateway-services:livecheck -->")) | .id' | head -n 1)
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/$REPO/issues/comments/$id" -F body=@livecheck-comment.md >/dev/null
+          else
+            gh pr comment "$PR" --repo "$REPO" --body-file livecheck-comment.md
+          fi
+
+  # Tags a new package.json version that reaches main and publishes a GitHub
+  # release; the bb marketplace lists the plugin from these vX.Y.Z tags. Runs
+  # only after the checks and the live check of this commit passed, and only
+  # ever releases this commit: an existing tag must point at it. A version
+  # whose release exists already is a no-op, so later pushes publish nothing.
+  release:
+    needs: [check, livecheck]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED_SHA: ${{ github.sha }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          tag="v$version"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag exists; nothing to publish"
+            exit 0
+          fi
+          if [ "$(git rev-parse HEAD)" != "$TESTED_SHA" ]; then
+            echo "::error::checked out $(git rev-parse HEAD), but the gates ran for $TESTED_SHA"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            tagged=$(git rev-list -n 1 "$tag")
+            if [ "$tagged" != "$TESTED_SHA" ]; then
+              echo "::error::$tag points at $tagged, not at the tested commit $TESTED_SHA; release it by hand after checking that commit, or bump the version"
+              exit 1
+            fi
+            echo "$tag exists on the tested commit"
+          else
+            git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" tag -a "$tag" -m "Release $tag" "$TESTED_SHA"
+            git push origin "$tag"
+          fi
+          # Notes: the CHANGELOG.md section of this version ("## X.Y.Z (bb A.B.C)") from the tested commit.
+          git show "$TESTED_SHA:CHANGELOG.md" | awk -v v="$version" '
+            /^## / { if (found) exit; if (index($0, "## " v " ") == 1 || $0 == "## " v) found = 1 }
+            found { print }
+          ' > notes.md
+          [ -s notes.md ] || echo "Release $tag" > notes.md
+          gh release create "$tag" --title "$tag" --notes-file notes.md --verify-tag

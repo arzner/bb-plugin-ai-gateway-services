@@ -79,6 +79,11 @@ The voice test recording is a chime without speech, so an empty transcript is a 
 npm ci
 npm test && npm run typecheck && npm run build
 bb plugin publish --check
+npm run livecheck
 ```
 
 Tests run against a local fake HTTP gateway and the SDK's fake plugin host; no real gateway is needed.
+
+`npm run livecheck` installs the plugin from the checkout into a throwaway bb (`bb-app` of the version in `engines.bb`, ports `39926`/`39927`, its own data directory and HOME), selects `ai-gateway` for all three tasks and runs them through bb's own CLI (`bb voice transcribe`, `bb thread spawn`, `bb environment commit`, `bb settings ai-services test`) against a local OmniRoute mock: every recording format short and 5 minutes long, gateway errors, bb's time budgets and a key-leak scan. CI runs it on every pull request. `--mode live --env-file <file>` checks a real gateway instead. See [docs/LIVECHECK.md](docs/LIVECHECK.md).
+
+Releases: [CHANGELOG.md](CHANGELOG.md) and [docs/RELEASE.md](docs/RELEASE.md). A version that reaches `main` is tagged `vX.Y.Z` with a GitHub release.

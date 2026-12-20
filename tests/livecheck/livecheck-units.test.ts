@@ -1,0 +1,243 @@
+// Pure parts of the live check: transcript and chunk verdicts, budgets,
+// redaction, the report, port and environment isolation, live credentials.
+
+import { chmod, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import path from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import { checkUpstream, liveCredentials } from "../../tools/livecheck/credentials.js";
+import { checkChunks, parseTranscript, type Recording } from "../../tools/livecheck/recordings.js";
+import { overBudget, Redactor, renderReport, type Check } from "../../tools/livecheck/report.js";
+import { checkPort, isolatedEnv, touchesLivePorts, which } from "../../tools/livecheck/throwaway-bb.js";
+import { freePortPair } from "../helpers/ports.js";
+
+function longRecording(overrides: Partial<Recording> = {}): Recording {
+  return {
+    id: "long",
+    label: "Long",
+    name: "long.webm",
+    mimeType: "audio/webm",
+    bytes: new Uint8Array(),
+    long: true,
+    seconds: 300,
+    pauses: [
+      [94, 95],
+      [185, 186],
+      [277, 278.5],
+    ],
+    tolerance: 0.05,
+    ...overrides,
+  };
+}
+
+describe("transcripts and chunks", () => {
+  it("parses the mock's replies in order and rejects anything else", () => {
+    expect(parseTranscript("[chunk-001.wav 94.80s] [chunk-002.wav 5.20s]")).toEqual([
+      { name: "chunk-001.wav", seconds: 94.8 },
+      { name: "chunk-002.wav", seconds: 5.2 },
+    ]);
+    expect(parseTranscript("[chunk-001.wav 94.80s] stray words")).toBeNull();
+    expect(parseTranscript("")).toBeNull();
+  });
+
+  it("accepts contiguous chunks of at most 110 s with every cut in a pause", () => {
+    const verdict = checkChunks(longRecording(), parseTranscript("[chunk-001.wav 94.50s] [chunk-002.wav 91.00s] [chunk-003.wav 92.30s] [chunk-004.wav 22.20s]")!);
+    expect(verdict).toMatchObject({ ok: true, chunks: [94.5, 91, 92.3, 22.2] });
+    expect(verdict.cuts.map((cut) => Number(cut.toFixed(2)))).toEqual([94.5, 185.5, 277.8]);
+  });
+
+  it("reports chunks out of order, too long, not covering the recording or cut outside a pause", () => {
+    const swapped = checkChunks(longRecording(), parseTranscript("[chunk-002.wav 94.50s] [chunk-001.wav 91.00s] [chunk-003.wav 92.30s] [chunk-004.wav 22.20s]")!);
+    expect(swapped.problems.join("\n")).toContain("part 1 is chunk-002.wav");
+    const tooLong = checkChunks(longRecording({ pauses: null }), parseTranscript("[chunk-001.wav 111.00s] [chunk-002.wav 100.00s] [chunk-003.wav 89.00s]")!);
+    expect(tooLong.problems.join("\n")).toContain("over 110 s");
+    const short = checkChunks(longRecording({ pauses: null }), parseTranscript("[chunk-001.wav 100.00s] [chunk-002.wav 100.00s] [chunk-003.wav 99.00s]")!);
+    expect(short.problems.join("\n")).toContain("cover 299.00 s of 300.00 s");
+    const outside = checkChunks(longRecording(), parseTranscript("[chunk-001.wav 90.00s] [chunk-002.wav 95.50s] [chunk-003.wav 92.30s] [chunk-004.wav 22.20s]")!);
+    expect(outside.problems.join("\n")).toContain("cut at 90.00 s is not in a pause");
+  });
+});
+
+describe("budgets, redaction and the report", () => {
+  it("fails a task above 80 % of its budget", () => {
+    expect(overBudget({ ms: 6400, budgetMs: 8000 })).toBe(false);
+    expect(overBudget({ ms: 6401, budgetMs: 8000 })).toBe(true);
+    expect(overBudget({ ms: 9000 })).toBe(false);
+  });
+
+  it("redacts the longest secret first and names what it finds", () => {
+    const redactor = new Redactor();
+    redactor.add("gateway.example.com", "<host>");
+    redactor.add("https://gateway.example.com/v1", "<gateway>");
+    redactor.addKey("sk-secret-123", "<key>");
+    expect(redactor.add("gw", "<short>")).toBe(false);
+    expect(redactor.redact("POST https://gateway.example.com/v1/x on gateway.example.com with sk-secret-123")).toBe("POST <gateway>/x on <host> with <key>");
+    expect(redactor.find("Bearer sk-secret-123")).toEqual(["<key>"]);
+  });
+
+  it("finds a key JSON-escaped, URL-encoded and in raw bytes", () => {
+    const key = 'sk-a"b\\c/d+e=f&g';
+    const redactor = new Redactor();
+    redactor.addKey(key, "<key>");
+    expect(redactor.find(JSON.stringify({ token: key }))).toEqual(["<key>"]);
+    expect(redactor.find(`https://x.invalid/?key=${encodeURIComponent(key)}`)).toEqual(["<key>"]);
+    expect(redactor.findInBytes(Buffer.concat([Buffer.from([0, 255, 1]), Buffer.from(`Authorization: Bearer ${key}`)]))).toEqual(["<key>"]);
+    expect(redactor.redact(JSON.stringify({ token: key }))).toBe('{"token":"<key>"}');
+    expect(redactor.find("sk-a b c")).toEqual([]);
+  });
+
+  it("finds a key form-encoded, strictly percent-encoded and with lower-case hex digits", () => {
+    const key = "sk-live key~with!quote'and*star";
+    const redactor = new Redactor();
+    redactor.addKey(key, "<key>");
+    const form = new URLSearchParams([["api_key", key]]).toString();
+    expect(form).toContain("+key%7Ewith%21");
+    expect(redactor.find(`grant_type=x&${form}`)).toEqual(["<key>"]);
+    expect(redactor.find(form.toLowerCase().replace("api_key=", ""))).toEqual(["<key>"]);
+    const strict = encodeURIComponent(key).replace(/[!'()*]/gu, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+    expect(redactor.find(`?k=${strict}`)).toEqual(["<key>"]);
+    expect(redactor.redact(form)).toBe("api_key=<key>");
+  });
+
+  it("refuses a key too short to be found reliably instead of skipping it", () => {
+    expect(() => new Redactor().addKey("sk-1234", "<api key>")).toThrow(/at least 8/u);
+    expect(() => new Redactor().addKey("sk-12345", "<api key>")).not.toThrow();
+  });
+
+  it("renders a table and fails when a check failed or something was not checked", () => {
+    const checks: Check[] = [
+      { area: "Voice", name: "WebM", trigger: "bb voice transcribe", ok: true, details: "4 chunks | in order", ms: 3000, budgetMs: 70000 },
+      { area: "Text", name: "Title", trigger: "bb thread spawn", ok: false, details: "no title" },
+    ];
+    const base = { mode: "mock" as const, bbVersion: "0.52.0", pluginVersion: "0.1.0", notes: [], gateway: null, startedAt: Date.now(), options: { longVoice: false } };
+    const failed = renderReport({ ...base, checks, problems: [] });
+    expect(failed.json.passed).toBe(false);
+    expect(failed.markdown).toContain("**Failed**: 1 of 2 checks passed");
+    expect(failed.markdown).toContain("4 chunks \\| in order");
+    expect(failed.markdown).toContain("3.0 s (4 % of 70 s)");
+    const passed = renderReport({ ...base, checks: [checks[0]!], problems: [] });
+    expect(passed.json.passed).toBe(true);
+    const notChecked = renderReport({ ...base, checks: [checks[0]!], problems: ["aborted: bb did not start"] });
+    expect(notChecked.json.passed).toBe(false);
+    expect(notChecked.markdown).toContain("### Not checked");
+  });
+});
+
+describe("the throwaway bb's isolation", () => {
+  it("never probes the working bb's ports when picking a free pair for tests", async () => {
+    expect([38884, 38885, 38886, 38887, 38888].map(touchesLivePorts)).toEqual([false, true, true, true, false]);
+    const offered = [38885, 38886, 38887, 41000];
+    const probed: number[] = [];
+    const port = await freePortPair(
+      async () => offered.shift()!,
+      async (candidate) => {
+        probed.push(candidate);
+        return false;
+      },
+    );
+    expect(port).toBe(41000);
+    expect(probed).toEqual([41001]);
+  });
+
+  it("refuses the working bb's ports and the host daemon port next to them", () => {
+    expect(checkPort("39926")).toBe(39926);
+    expect(() => checkPort("38886")).toThrow(/bb you work in/u);
+    expect(() => checkPort("38885")).toThrow(/bb you work in/u);
+    expect(() => checkPort("80")).toThrow(/invalid/u);
+  });
+
+  it("finds an executable on a PATH, as the title check's preflight for pi does", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "aigws-which-"));
+    try {
+      await writeFile(path.join(dir, "pi"), "#!/bin/sh\n");
+      expect(which("pi", dir)).toBeNull();
+      await chmod(path.join(dir, "pi"), 0o755);
+      expect(which("pi", ["/nonexistent", dir].join(path.delimiter))).toBe(path.join(dir, "pi"));
+      expect(which("pi", "/nonexistent")).toBeNull();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("passes only an allow-list of variables and points everything at the fake HOME", () => {
+    const realBb = path.join(homedir(), ".bb", "app-versions", "0.52.0", "bin");
+    const env = isolatedEnv(
+      {
+        PATH: ["/usr/bin", realBb, "/opt/tools"].join(path.delimiter),
+        LANG: "C.UTF-8",
+        BB_CLI: "/somewhere/bb",
+        BB_THREAD_ID: "thr_x",
+        AI_GATEWAY_API_KEY: "sk-real",
+        OMNIROUTE_API_KEY: "sk-real",
+        OPENAI_API_KEY: "sk-real",
+        CODEX_HOME: "/home/me/.codex",
+        GIT_DIR: "/repo/.git",
+        SSH_AUTH_SOCK: "/tmp/agent",
+        NODE_OPTIONS: "--require /x.js",
+        HOME: "/home/me",
+      },
+      { home: "/tmp/fake", base: "http://127.0.0.1:39926", dataDir: "/tmp/data", hostDaemonPort: 39927, extra: { AI_GATEWAY_BASE_URL: "http://127.0.0.1:1/v1" } },
+    );
+    expect(env).toEqual({
+      PATH: ["/usr/bin", "/opt/tools"].join(path.delimiter),
+      LANG: "C.UTF-8",
+      HOME: "/tmp/fake",
+      XDG_CONFIG_HOME: "/tmp/fake/.config",
+      XDG_DATA_HOME: "/tmp/fake/.local/share",
+      XDG_STATE_HOME: "/tmp/fake/.local/state",
+      XDG_CACHE_HOME: "/tmp/fake/.cache",
+      GIT_CONFIG_NOSYSTEM: "1",
+      BB_SERVER_URL: "http://127.0.0.1:39926",
+      BB_DATA_DIR: "/tmp/data",
+      BB_HOST_DAEMON_PORT: "39927",
+      BB_CLI_ERROR_LOG: "0",
+      AI_GATEWAY_BASE_URL: "http://127.0.0.1:1/v1",
+    });
+  });
+});
+
+describe("live credentials", () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(tmpdir(), "aigws-live-"));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("resolves an env file with the plugin's rules (a key and the one gateway origin it names)", async () => {
+    const file = path.join(dir, "gateway.env");
+    await writeFile(file, "OMNIROUTE_API_KEY=sk-live-0123456789\nGOOGLE_GEMINI_BASE_URL=https://gateway.example.com/v1beta\n");
+    await chmod(file, 0o600);
+    await expect(liveCredentials(file, {})).resolves.toEqual({ baseUrl: "https://gateway.example.com/v1", apiKey: "sk-live-0123456789", origin: "--env-file" });
+  });
+
+  it("refuses a permissive or symlinked env file", async () => {
+    const file = path.join(dir, "gateway.env");
+    await writeFile(file, "AI_GATEWAY_API_KEY=sk-live-0123456789\nAI_GATEWAY_BASE_URL=https://gateway.example.com/v1\n");
+    await chmod(file, 0o644);
+    await expect(liveCredentials(file, {})).rejects.toThrow(/has mode 0644/u);
+    await chmod(file, 0o600);
+    const link = path.join(dir, "link.env");
+    await symlink(file, link);
+    await expect(liveCredentials(link, {})).rejects.toThrow(/is a symlink/u);
+  });
+
+  it("takes only AI_GATEWAY_* and OMNIROUTE_* from the environment", async () => {
+    await expect(
+      liveCredentials(undefined, { AI_GATEWAY_API_KEY: "sk-live-0123456789", AI_GATEWAY_BASE_URL: "https://gateway.example.com", ANTHROPIC_BASE_URL: "https://other.example.com" }),
+    ).resolves.toMatchObject({ baseUrl: "https://gateway.example.com/v1", origin: "environment" });
+    // A vendor URL from the caller's environment is not a gateway the key may go to.
+    await expect(liveCredentials(undefined, { OMNIROUTE_API_KEY: "sk-live-0123456789", ANTHROPIC_BASE_URL: "https://gateway.example.com" })).rejects.toThrow(
+      /live mode needs a gateway URL and key/u,
+    );
+  });
+
+  it("refuses a gateway on a bb port of this machine", () => {
+    expect(() => checkUpstream("http://127.0.0.1:38886/v1", 39926)).toThrow(/a bb on this machine/u);
+    expect(() => checkUpstream("http://localhost:39927/v1", 39926)).toThrow(/a bb on this machine/u);
+    expect(() => checkUpstream("https://gateway.example.com/v1", 39926)).not.toThrow();
+  });
+});
