@@ -30,6 +30,7 @@ Select the service per task in **Settings → AI services**, or:
 ```sh
 bb settings ai-services set thread-title ai-gateway
 bb settings ai-services set commit-message ai-gateway
+bb settings ai-services set voice ai-gateway
 ```
 
 Plugin settings (**Settings → Installed plugins → AI Gateway Services**, or `bb plugin config ai-gateway-services`):
@@ -53,12 +54,23 @@ Inside 2 and 3 a complete same-prefix pair wins: `AI_GATEWAY_BASE_URL` + `AI_GAT
 
 Text completions try `textModels` in order. The time left in BB's `8 s` budget, counted from when BB calls the service (including reading the configuration), is split evenly between the models still to try. The next model is tried after a timeout, `404`, `408`, `429`, `5xx`, an empty, failed, truncated (`finish_reason: length`), unfinished (no `response.completed` / `[DONE]`) or interrupted reply, or a `400`/`422` about the model or a model-dependent parameter (decided by the error's `code`/`param`, then by a narrow message check). Authentication errors (`401`/`403`), redirects, other request errors such as `413`, content-filtered prompts (`error.code: content_filter`) and replies (`finish_reason: content_filter`), and connection failures stop immediately. In `auto` mode the same model is first retried on the other endpoint when `/responses` (or `/chat/completions`) is rejected with `400`, `404`, `405`, `415`, `422` or `501`; if the other endpoint is merely unavailable (`404`/`405`/`501`), the first failure still decides, and when both endpoints are unavailable at the endpoint level only a `404` moves on to the next model (an error whose `code`/`param` names the model is judged as a model failure). A model whose `/responses` endpoint is missing is remembered and asked on `/chat/completions` first. The key is redacted from every error message and reply.
 
+Voice input sends `POST {baseUrl}/audio/transcriptions` with `voiceModel`, within BB's `70 s` budget counted from when BB calls the service:
+
+- `codex/*` and `cx/*` transcribe models (OmniRoute's `codex-stt`) get only `file`, `model` and `response_format=json`. Other models also get BB's vocabulary hint as `prompt`; a `400` that mentions `prompt` is retried once without it, and that gateway and model are remembered.
+- A recording goes whole in one request when the container shows it is at most `105 s` long, or when its length is unknown but the file is small. Longer or larger recordings, and any whole recording the gateway rejects with `413`, are decoded inside the plugin, split at pauses into WAV chunks of at most `110 s`, transcribed and joined in order. A recording the plugin cannot decode is only sent when its container proves it short; otherwise the error says so and nothing is sent.
+- At most `maxConcurrency` requests are in flight across all dictations. `429`, `502`, `503`, `504` and connection failures are retried up to four times with exponential backoff and jitter (`Retry-After` is honored); a retry that cannot finish before the deadline is not started. `401`/`403`, redirects and other errors stop at once, and one failed chunk cancels the others.
+- Errors are shown in BB's composer banner, which keeps the recording for Retry and Download. The key is redacted from every message and transcript.
+
 ## CLI
 
 ```sh
 bb ai-gateway-services status [--json]                            # resolved values and their sources (never the key)
 bb ai-gateway-services test --task complete [--prompt "..."] [--json]  # one real request with BB's time budget
+bb ai-gateway-services test --task voice [--json]                    # transcribe a 1.5 s WAV generated in memory
+bb ai-gateway-services test --task all [--json]                      # both; exits non-zero if either fails
 ```
+
+The voice test recording is a chime without speech, so an empty transcript is a pass.
 
 ## Development
 

@@ -6,10 +6,13 @@ host-local Codex login.
 - **Thread titles and commit messages** through `POST /v1/responses` (or
   `POST /v1/chat/completions`) with fast, zero-reasoning models and automatic
   failover to the next model inside BB's 8-second budget.
-- **Voice input** through `POST /v1/audio/transcriptions` (coming in the next
-  release).
+- **Voice input** through `POST /v1/audio/transcriptions`, including
+  OmniRoute's `codex/transcribe`. Long voice notes are split at pauses inside
+  the plugin (no `ffmpeg`) and transcribed in parallel within BB's 70-second
+  budget.
 - **One service for all tasks.** Pick **AI Gateway** in Settings → AI services
-  or run `bb settings ai-services set thread-title ai-gateway`.
+  or run `bb settings ai-services set voice ai-gateway` (likewise for
+  `thread-title` and `commit-message`).
 
 ## How it works
 
@@ -27,7 +30,7 @@ never needs gateway admin or master credentials and never reads
   (`0600`) `~/.config/bb/omniroute-runtime.env`.
 
 Check the setup with `bb ai-gateway-services status` and
-`bb ai-gateway-services test --task complete`.
+`bb ai-gateway-services test --task all`.
 
 ## Links
 
