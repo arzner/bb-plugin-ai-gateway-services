@@ -596,26 +596,52 @@ describe("gateway without FFmpeg", () => {
   });
 
   it("still retries 'Codex transcription is busy' while sending WAV", async () => {
-    const { transcriber, target, omni } = await setup({ ffmpeg: false, delayMs: 30 });
-    await transcriber.transcribe(target, fakeRecording(6, "learn"), { signal: signal() });
-    omni.occupy(60);
-    omni.occupy(60);
-    const result = await transcriber.transcribe(target, fakeRecording(6, "after busy"), { signal: signal() });
+    const { transcriber, target, omni } = await setup({ ffmpeg: false }, { retryDelaysMs: [400, 400, 400, 400] });
+    expect((await transcriber.transcribe(target, fakeRecording(6, "learn"), { signal: signal() })).reason).toBe("format fallback");
+    expect(omni.statuses).toEqual([503, 200]);
+    const timers = watchTimers();
+    const release = [omni.occupy(), omni.occupy()];
+    const dictation = track(transcriber.transcribe(target, fakeRecording(6, "after busy"), { signal: signal() }));
+    try {
+      // Free the slots only once the WAV upload was turned away as busy and the dictation waits out its back-off.
+      await whileRunning(
+        dictation,
+        Promise.all([
+          omni.until(() => omni.statuses.length > 2, "a busy 503 for the WAV upload"),
+          eventually(() => timers.count(400) === 1, "the 400 ms back-off"),
+        ]),
+      );
+    } finally {
+      for (const free of release) free();
+    }
+    const outcome = await dictation.settled;
+    if (!outcome.ok) throw outcome.error;
+    const result = outcome.value;
     expect(result).toMatchObject({ text: "after busy", reason: "wav only" });
-    expect(result.attempts.length).toBeGreaterThan(1);
-    expect(result.attempts.at(0)).toMatchObject({ ok: false, status: 503, message: "HTTP 503 (Codex transcription is busy)" });
+    // Every busy 503 was followed by one back-off, and the dictation ended on a 200.
+    const busy = omni.statuses.slice(2).filter((status) => status === 503).length;
+    expect(busy).toBeGreaterThan(0);
+    expect(timers.count(400)).toBe(busy);
+    expect(result.attempts.at(0)).toMatchObject({ part: "chunk 1/1", ok: false, status: 503, message: "HTTP 503 (Codex transcription is busy)" });
     expect(result.attempts.at(-1)).toMatchObject({ ok: true, status: 200 });
   });
 
   it("keeps the fallback inside the deadline", async () => {
-    const { transcriber, target } = await setup(
-      { ffmpeg: false },
-      { audio: fakeAudio({ splitDelayMs: 5000 }), budgetMs: 800, minRequestMs: 100 },
-    );
+    const audio = fakeAudio({ splitDelayMs: 5000 });
+    const { target, omni } = await setup({ ffmpeg: false }, { audio });
+    useFakeTime();
+    const transcriber = new Transcriber({ audio, budgetMs: 800, safetyMarginMs: 500, minRequestMs: 100 });
     const startedAt = Date.now();
-    const error = await transcriber.transcribe(target, fakeRecording(6, "x"), { signal: signal() }).catch((caught: unknown) => caught);
-    expect((error as Error).message).toMatch(/^AI Gateway voice transcription timed out after \d+ s \(last error: recording: HTTP 503 \(Codex transcription requires FFmpeg\)\)\.$/u);
-    expect(Date.now() - startedAt).toBeLessThan(800);
+    const pending = transcriber.transcribe(target, fakeRecording(6, "x"), { signal: signal() }).catch((caught: unknown) => caught);
+    // The refusal arrives at once; the fallback's decode then runs into the deadline 300 ms in.
+    await eventually(() => audio.splitCalls === 1, "the fallback's split to start");
+    expect(omni.statuses).toEqual([503]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(((await pending) as Error).message).toBe(
+      `AI Gateway voice transcription timed out after 0 s (last error: recording: ${REFUSED}).`,
+    );
+    expect(Date.now() - startedAt).toBe(300);
+    expect(omni.statuses).toEqual([503]);
   });
 
   it("recognizes a missing decoder, structured information first", () => {
