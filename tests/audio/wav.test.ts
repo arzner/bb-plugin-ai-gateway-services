@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { perfLimit } from "../helpers/perf";
 import {
   AudioDecodeError,
   decodeAudio,
@@ -81,7 +82,7 @@ describe("parseWavHeader", () => {
     new DataView(big.buffer).setUint32(40, 100_000_000, true);
     const started = performance.now();
     expect(wavDurationSeconds(big)).toBeCloseTo(3125, 6);
-    expect(performance.now() - started).toBeLessThan(50);
+    expect(performance.now() - started).toBeLessThan(perfLimit(50, 5000));
   });
 
   it("refuses layouts readers disagree on: a second data or format chunk", async () => {

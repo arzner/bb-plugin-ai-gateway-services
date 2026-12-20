@@ -173,6 +173,12 @@ export interface FakeOmniRouteOptions {
   /** Replies returned (in order) before normal handling. */
   inject?: InjectedReply[];
   apiKey?: string;
+  /**
+   * Requests are answered only after this settles (and after their delay):
+   * holds them in flight on demand. A function gets the 1-based number of the
+   * request that started "transcribing" and returns what that one waits for.
+   */
+  gate?: Promise<unknown> | ((started: number) => Promise<unknown> | undefined);
   /** Called when a request starts "transcribing" (counted in flight). */
   onStart?: (request: RecordedRequest) => void;
   /**
@@ -193,28 +199,71 @@ export interface FakeOmniRoute {
   statuses: number[];
   /** Requests whose client went away before the answer. */
   aborted: number;
-  /** Occupy a slot as another client would, for `ms`. */
-  occupy(ms: number): void;
+  /** Requests that have started "transcribing" so far. */
+  started: number;
+  /**
+   * Occupy a slot as another client would, until the returned function is
+   * called (or after `ms`, when given).
+   */
+  occupy(ms?: number): () => void;
+  /**
+   * Resolves once `condition` holds; it is rechecked whenever the fake
+   * gateway changes state. Tests wait on gateway events with this instead of
+   * sleeping, so they do not depend on how fast the machine is.
+   */
+  until(condition: () => boolean, what: string): Promise<void>;
 }
+
+/** Upper bound for `until`: a hang detector, never a pacing device. */
+const UNTIL_TIMEOUT_MS = 30_000;
 
 /** Reproduces OmniRoute's codex-stt rules: form whitelist, 120 s ceiling, 2 slots. */
 export function fakeOmniRoute(options: FakeOmniRouteOptions = {}): FakeOmniRoute {
-  const { busyLimit = 2, delayMs = 20, rejectPrompt = false, inject = [], apiKey, onStart, realAudio } = options;
+  const { busyLimit = 2, delayMs = 20, rejectPrompt = false, inject = [], apiKey, onStart, realAudio, gate } = options;
+  const waiters = new Set<() => boolean>();
+  const changed = () => {
+    for (const check of [...waiters]) if (check()) waiters.delete(check);
+  };
   const fake: FakeOmniRoute = {
     maxInFlight: 0,
     startedInFlight: [],
     inFlight: 0,
     statuses: [],
     aborted: 0,
+    started: 0,
     occupy(ms) {
       fake.inFlight += 1;
-      setTimeout(() => {
+      fake.maxInFlight = Math.max(fake.maxInFlight, fake.inFlight);
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
         fake.inFlight -= 1;
-      }, ms);
+        changed();
+      };
+      if (ms !== undefined) setTimeout(release, ms);
+      changed();
+      return release;
+    },
+    until(condition, what) {
+      return new Promise<void>((resolve, reject) => {
+        const check = () => {
+          if (!condition()) return false;
+          clearTimeout(timer);
+          resolve();
+          return true;
+        };
+        const timer = setTimeout(() => {
+          waiters.delete(check);
+          reject(new Error(`fake gateway: gave up waiting for ${what}`));
+        }, UNTIL_TIMEOUT_MS);
+        if (!check()) waiters.add(check);
+      });
     },
     async handler(request: RecordedRequest, res: ServerResponse) {
       const reply = (status: number, body: unknown, headers: Record<string, string> = {}) => {
         fake.statuses.push(status);
+        changed();
         for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
         sendJson(res, status, body);
       };
@@ -259,12 +308,19 @@ export function fakeOmniRoute(options: FakeOmniRouteOptions = {}): FakeOmniRoute
       fake.inFlight += 1;
       fake.maxInFlight = Math.max(fake.maxInFlight, fake.inFlight);
       fake.startedInFlight.push(fake.inFlight);
+      fake.started += 1;
+      const startNumber = fake.started;
       onStart?.(request);
+      changed();
       let closed = false;
       try {
         const wait = typeof delayMs === "function" ? delayMs(audio) : delayMs;
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, wait);
+          const timer = setTimeout(() => {
+            const held = typeof gate === "function" ? gate(startNumber) : gate;
+            if (held === undefined) resolve();
+            else void held.then(() => resolve(), () => resolve());
+          }, wait);
           // The client went away: stop "transcribing", as the upstream call would be cancelled.
           res.on("close", () => {
             if (res.writableEnded) return;
@@ -278,6 +334,7 @@ export function fakeOmniRoute(options: FakeOmniRouteOptions = {}): FakeOmniRoute
       }
       if (closed || res.destroyed) {
         fake.aborted += 1;
+        changed();
         return;
       }
       const prompt = form.get("prompt");
@@ -285,4 +342,36 @@ export function fakeOmniRoute(options: FakeOmniRouteOptions = {}): FakeOmniRoute
     },
   };
   return fake;
+}
+
+/**
+ * Holds on individual requests: request number `n` (1-based, in the order they
+ * start "transcribing") is answered only after `release(n)`. Requests nobody
+ * released can all be let go with `releaseAll()` (also for requests that start
+ * later), so a failing test never leaves one hanging.
+ */
+export function holdRequests() {
+  const holds = new Map<number, { promise: Promise<void>; release: () => void }>();
+  let all = false;
+  const holdOf = (n: number) => {
+    let hold = holds.get(n);
+    if (hold === undefined) {
+      let release: () => void = () => {};
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      hold = { promise, release };
+      holds.set(n, hold);
+      if (all) release();
+    }
+    return hold;
+  };
+  return {
+    gate: (n: number): Promise<void> => holdOf(n).promise,
+    release: (n: number): void => holdOf(n).release(),
+    releaseAll(): void {
+      all = true;
+      for (const hold of holds.values()) hold.release();
+    },
+  };
 }

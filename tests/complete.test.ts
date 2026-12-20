@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it } from "vitest";
+import type { ServerResponse } from "node:http";
+
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   COMPLETION_INSTRUCTIONS,
@@ -20,11 +22,14 @@ import {
   type FakeGateway,
   type GatewayHandler,
 } from "./helpers/fake-gateway.js";
+import { perfLimit } from "./helpers/perf.js";
+import { eventually, track, useFakeTime, useRealTime, watchTimers, whileRunning } from "./helpers/fake-time.js";
 
 const API_KEY = "sk-test-virtual-key-0123456789abcdef";
 let gateway: FakeGateway | undefined;
 
 afterEach(async () => {
+  useRealTime();
   await gateway?.close();
   gateway = undefined;
 });
@@ -45,7 +50,19 @@ function target(baseUrl: string, overrides: Partial<CompletionTarget> = {}): Com
 }
 
 const call = () => ({ signal: new AbortController().signal });
-const fast = { budgetMs: 1500, safetyMarginMs: 50, minAttemptMs: 100 };
+// Tests that are not about the budget get one a loaded machine cannot exhaust.
+const roomy = { budgetMs: 300_000 };
+
+// The deadline falls 2 s after the start; the 1 s margin to the budget is what a
+// loaded machine may add in timer lag before a bound on the budget fails.
+const fast = { budgetMs: 3000, safetyMarginMs: 1000, minAttemptMs: 100 };
+
+/** The value a tracked call ended with, or its error. */
+async function settledValue<T>(call: { settled: Promise<{ done: true; ok: true; value: T } | { done: true; ok: false; error: unknown }> }): Promise<T> {
+  const outcome = await call.settled;
+  if (!outcome.ok) throw outcome.error;
+  return outcome.value;
+}
 
 async function failure(promise: Promise<unknown>): Promise<GatewayCompletionError> {
   const error = await promise.then(
@@ -59,7 +76,7 @@ async function failure(promise: Promise<unknown>): Promise<GatewayCompletionErro
 describe("TextCompleter: wire formats", () => {
   it("posts the Responses request and reads output[].content[] text", async () => {
     const gw = await start((_req, res) => sendJson(res, 200, responsesReply("Add health check")));
-    const result = await new TextCompleter().complete(target(gw.baseUrl), "Title this", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl), "Title this", call());
 
     expect(result).toMatchObject({ text: "Add health check", model: "model/primary", wireApi: "responses" });
     expect(gw.requests).toHaveLength(1);
@@ -79,7 +96,7 @@ describe("TextCompleter: wire formats", () => {
 
   it("falls back to output_text when output has no message", async () => {
     const gw = await start((_req, res) => sendJson(res, 200, { output: [], output_text: "From output_text" }));
-    const result = await new TextCompleter().complete(target(gw.baseUrl), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl), "x", call());
     expect(result.text).toBe("From output_text");
   });
 
@@ -93,7 +110,7 @@ describe("TextCompleter: wire formats", () => {
         { data: "[DONE]" },
       ]),
     );
-    const result = await new TextCompleter().complete(target(gw.baseUrl), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl), "x", call());
     expect(result.text).toBe("Fix login bug");
   });
 
@@ -121,7 +138,7 @@ describe("TextCompleter: wire formats", () => {
 
   it("uses /chat/completions in chat-completions mode", async () => {
     const gw = await start((_req, res) => sendJson(res, 200, chatReply("chore: bump deps")));
-    const result = await new TextCompleter().complete(
+    const result = await new TextCompleter(roomy).complete(
       target(gw.baseUrl, { textWireApi: "chat-completions" }),
       "Commit message",
       call(),
@@ -154,7 +171,7 @@ describe("TextCompleter: terminal stream failures", () => {
           ])
         : sendJson(res, 200, responsesReply("Full title")),
     );
-    const result = await new TextCompleter().complete(target(gw.baseUrl), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl), "x", call());
     expect(result).toMatchObject({ text: "Full title", model: "model/fallback" });
     expect(result.attempts[0]!.message).toContain("stream ended with response.incomplete");
   });
@@ -169,7 +186,7 @@ describe("TextCompleter: terminal stream failures", () => {
           ])
         : sendJson(res, 200, chatReply("Full title")),
     );
-    const result = await new TextCompleter().complete(
+    const result = await new TextCompleter(roomy).complete(
       target(gw.baseUrl, { textWireApi: "chat-completions" }),
       "x",
       call(),
@@ -194,7 +211,7 @@ describe("TextCompleter: terminal stream failures", () => {
         ? sendJson(res, 200, { ...responsesReply("Partial"), status: "incomplete" })
         : sendJson(res, 200, responsesReply("Full title")),
     );
-    const result = await new TextCompleter().complete(target(gw.baseUrl), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl), "x", call());
     expect(result).toMatchObject({ text: "Full title", model: "model/fallback" });
     expect(result.attempts[0]!.message).toBe("response incomplete");
   });
@@ -207,7 +224,7 @@ describe("TextCompleter: unfinished replies", () => {
         ? sendSse(res, [{ event: "response.output_text.delta", data: { type: "response.output_text.delta", delta: "Partial" } }])
         : sendJson(res, 200, responsesReply("Full title")),
     );
-    const result = await new TextCompleter().complete(target(gw.baseUrl), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl), "x", call());
     expect(result).toMatchObject({ text: "Full title", model: "model/fallback" });
     expect(result.attempts[0]!.message).toBe("stream ended before response.completed");
   });
@@ -218,7 +235,7 @@ describe("TextCompleter: unfinished replies", () => {
         ? sendSse(res, [{ data: { choices: [{ delta: { content: "Partial" }, finish_reason: null }] } }])
         : sendJson(res, 200, chatReply("Full title")),
     );
-    const result = await new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "chat-completions" }), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl, { textWireApi: "chat-completions" }), "x", call());
     expect(result).toMatchObject({ text: "Full title", model: "model/fallback" });
     expect(result.attempts[0]!.message).toBe("stream ended before [DONE]");
   });
@@ -234,7 +251,7 @@ describe("TextCompleter: unfinished replies", () => {
         ? sendJson(res, 200, { choices: [{ message: { content: "Cut off" }, finish_reason: "length" }] })
         : sendJson(res, 200, chatReply("Full title")),
     );
-    const result = await new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "chat-completions" }), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl, { textWireApi: "chat-completions" }), "x", call());
     expect(result).toMatchObject({ text: "Full title", model: "model/fallback" });
     expect(result.attempts[0]!.message).toBe("reply incomplete (finish_reason length)");
     expect(() =>
@@ -266,7 +283,7 @@ describe("TextCompleter: unfinished replies", () => {
     for (const reply of replies) {
       const gw = await start((_req, res) => reply(res));
       const error = await failure(
-        new TextCompleter().complete(target(gw.baseUrl, { textModels: ["a", "b", "c"] }), "x", call()),
+        new TextCompleter(roomy).complete(target(gw.baseUrl, { textModels: ["a", "b", "c"] }), "x", call()),
       );
       expect(gw.requests).toHaveLength(1);
       expect(error.message).toContain("reply blocked by the content filter");
@@ -280,10 +297,10 @@ describe("TextCompleter: unfinished replies", () => {
     const gw = await start((req, res) => {
       if (req.body.model !== "model/primary") return sendJson(res, 200, responsesReply("Full title"));
       res.writeHead(200, { "content-type": "application/json" });
-      res.write('{"output":[{"type":"message","content":[{"type":"output_text","text":"Par');
-      setTimeout(() => res.destroy(), 20);
+      // Cut the connection once the partial body has left the server.
+      res.write('{"output":[{"type":"message","content":[{"type":"output_text","text":"Par', () => res.destroy());
     });
-    const result = await new TextCompleter().complete(target(gw.baseUrl), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl), "x", call());
     expect(result).toMatchObject({ text: "Full title", model: "model/fallback" });
     expect(result.attempts[0]!.message).toMatch(/^reply was interrupted/u);
   });
@@ -324,7 +341,7 @@ describe("TextCompleter: model retry policy", () => {
           ? sendJson(res, status, { error: { message: `primary ${status}` } })
           : sendJson(res, 200, responsesReply("from fallback")),
       );
-      const result = await new TextCompleter().complete(target(gw.baseUrl), "x", call());
+      const result = await new TextCompleter(roomy).complete(target(gw.baseUrl), "x", call());
       expect(result.text).toBe("from fallback");
       expect(result.model).toBe("model/fallback");
       expect(result.attempts[0]).toMatchObject({ model: "model/primary", ok: false, status });
@@ -338,7 +355,7 @@ describe("TextCompleter: model retry policy", () => {
         ? sendJson(res, 200, { output: [{ type: "message", content: [{ type: "output_text", text: "  " }] }] })
         : sendJson(res, 200, responsesReply("from fallback")),
     );
-    const result = await new TextCompleter().complete(target(gw.baseUrl), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl), "x", call());
     expect(result.model).toBe("model/fallback");
     expect(result.attempts[0]!.message).toBe("empty reply");
   });
@@ -349,7 +366,7 @@ describe("TextCompleter: model retry policy", () => {
         ? sendJson(res, 400, { error: { message: "Unsupported parameter: 'reasoning.effort'" } })
         : sendJson(res, 200, responsesReply("from fallback")),
     );
-    const result = await new TextCompleter().complete(target(gw.baseUrl), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl), "x", call());
     expect(result.model).toBe("model/fallback");
   });
 
@@ -358,7 +375,7 @@ describe("TextCompleter: model retry policy", () => {
       sendJson(res, 400, { error: { code: "content_filter", message: "The prompt was filtered", param: "prompt" } }),
     );
     const error = await failure(
-      new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "auto", textModels: ["a", "b", "c"] }), "x", call()),
+      new TextCompleter(roomy).complete(target(gw.baseUrl, { textWireApi: "auto", textModels: ["a", "b", "c"] }), "x", call()),
     );
     expect(gw.requests).toHaveLength(1);
     expect(error.message).toContain("HTTP 400 prompt blocked by the content filter (The prompt was filtered)");
@@ -370,7 +387,7 @@ describe("TextCompleter: model retry policy", () => {
         ? sendJson(res, 501, { error: "Not Implemented" })
         : sendJson(res, 200, responsesReply("from fallback")),
     );
-    const result = await new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "responses" }), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl, { textWireApi: "responses" }), "x", call());
     expect(result).toMatchObject({ text: "from fallback", model: "model/fallback" });
     expect(gw.requests).toHaveLength(2);
   });
@@ -381,7 +398,7 @@ describe("TextCompleter: model retry policy", () => {
         ? sendJson(res, 400, { error: { message: "Unsupported parameter: reasoning.effort", code: 400 } })
         : sendJson(res, 200, responsesReply("from fallback")),
     );
-    const result = await new TextCompleter().complete(target(gw.baseUrl), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl), "x", call());
     expect(result.model).toBe("model/fallback");
   });
 
@@ -391,7 +408,7 @@ describe("TextCompleter: model retry policy", () => {
         ? sendJson(res, 422, { error: { message: "Deployment is unavailable", code: "model_not_found", param: "model" } })
         : sendJson(res, 200, responsesReply("from fallback")),
     );
-    const result = await new TextCompleter().complete(target(gw.baseUrl), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl), "x", call());
     expect(result.model).toBe("model/fallback");
   });
 
@@ -404,7 +421,7 @@ describe("TextCompleter: model retry policy", () => {
     it(`does not resend a permanent HTTP ${status} to the other models`, async () => {
       const gw = await start((_req, res) => sendJson(res, status, body));
       const error = await failure(
-        new TextCompleter().complete(target(gw.baseUrl, { textModels: ["a", "b", "c"] }), "x", call()),
+        new TextCompleter(roomy).complete(target(gw.baseUrl, { textModels: ["a", "b", "c"] }), "x", call()),
       );
       expect(gw.requests).toHaveLength(1);
       expect(error.attempts).toHaveLength(1);
@@ -417,7 +434,7 @@ describe("TextCompleter: model retry policy", () => {
       res.writeHead(307, { location: "https://elsewhere.example.com/v1/responses" });
       res.end();
     });
-    const error = await failure(new TextCompleter().complete(target(gw.baseUrl, { textModels: ["a", "b", "c"] }), "x", call()));
+    const error = await failure(new TextCompleter(roomy).complete(target(gw.baseUrl, { textModels: ["a", "b", "c"] }), "x", call()));
     expect(error.message).toContain("HTTP 307 redirect");
     expect(gw.requests).toHaveLength(1);
   });
@@ -438,7 +455,7 @@ describe("TextCompleter: model retry policy", () => {
 
   it("reports every failed model when all fail with retryable errors", async () => {
     const gw = await start((_req, res) => sendJson(res, 503, { error: "busy" }));
-    const error = await failure(new TextCompleter().complete(target(gw.baseUrl), "x", call()));
+    const error = await failure(new TextCompleter(roomy).complete(target(gw.baseUrl), "x", call()));
     expect(error.message).toContain("model/primary via responses: HTTP 503 (busy)");
     expect(error.message).toContain("model/fallback via responses: HTTP 503 (busy)");
     expect(error.attempts).toHaveLength(2);
@@ -448,7 +465,7 @@ describe("TextCompleter: model retry policy", () => {
 describe("TextCompleter: authentication failures", () => {
   it("stops on 401 without failing over", async () => {
     const gw = await start((_req, res) => sendJson(res, 401, { error: { message: "invalid key" } }));
-    const error = await failure(new TextCompleter().complete(target(gw.baseUrl), "x", call()));
+    const error = await failure(new TextCompleter(roomy).complete(target(gw.baseUrl), "x", call()));
     expect(error.message).toContain("HTTP 401 (invalid key)");
     expect(gw.requests).toHaveLength(1);
   });
@@ -458,11 +475,21 @@ describe("TextCompleter: authentication failures", () => {
       res.writeHead(403, { "content-type": "application/json" });
       res.write('{"error":{"message":"forbi');
     });
-    const startedAt = Date.now();
-    const error = await failure(
-      new TextCompleter({ errorBodyTimeoutMs: 200 }).complete(target(gw.baseUrl, { textModels: ["a", "b", "c"] }), "x", call()),
+    // The body never ends: the call must settle at the body-read limit (2.5 s, moved by hand), not wait for more.
+    useFakeTime();
+    const timers = watchTimers();
+    const pending = track(
+      new TextCompleter({ ...roomy, errorBodyTimeoutMs: 2500 }).complete(target(gw.baseUrl, { textModels: ["a", "b", "c"] }), "x", call()),
     );
-    expect(Date.now() - startedAt).toBeLessThan(1500);
+    await whileRunning(pending, eventually(() => timers.count(2500) === 1, "the body read to start"));
+    await vi.advanceTimersByTimeAsync(2499);
+    expect(pending.outcome().done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await eventually(() => pending.outcome().done, "the call to settle at the body-read limit", 5000);
+    const outcome = await pending.settled;
+    expect(outcome.ok).toBe(false);
+    const error = (outcome as { error: GatewayCompletionError }).error;
+    expect(error).toBeInstanceOf(GatewayCompletionError);
     expect(error.attempts).toHaveLength(1);
     expect(error.attempts[0]).toMatchObject({ status: 403, ok: false });
     expect(gw.requests).toHaveLength(1);
@@ -473,7 +500,7 @@ describe("TextCompleter: authentication failures", () => {
       res.writeHead(401, { "content-type": "text/plain" });
       res.end("x".repeat(2 * 1024 * 1024));
     });
-    const error = await failure(new TextCompleter().complete(target(gw.baseUrl, { textModels: ["a", "b", "c"] }), "x", call()));
+    const error = await failure(new TextCompleter(roomy).complete(target(gw.baseUrl, { textModels: ["a", "b", "c"] }), "x", call()));
     expect(error.attempts).toHaveLength(1);
     expect(error.attempts[0]!.status).toBe(401);
     expect(gw.requests).toHaveLength(1);
@@ -500,55 +527,113 @@ describe("TextCompleter: secret redaction", () => {
         ? sendJson(res, 500, { error: { message: `${"x".repeat(190)} key=${API_KEY}` } })
         : sendJson(res, 200, responsesReply(`Title with ${API_KEY} inside`)),
     );
-    const result = await new TextCompleter().complete(target(gw.baseUrl), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl), "x", call());
     expect(result.text).toBe("Title with *** inside");
     expect(JSON.stringify(result)).not.toContain(API_KEY.slice(0, 8));
   });
 });
 
 describe("TextCompleter: time budget", () => {
+  // Time is moved by hand: the hanging requests are real, the clock is not, so
+  // the shares of the budget are exact whatever the machine is doing.
+  const hangingRequests = (reply: (model: string, res: ServerResponse) => boolean = () => false) => {
+    const seen: string[] = [];
+    const handler: GatewayHandler = (req, res) => {
+      const model = String(req.body.model);
+      seen.push(model);
+      if (!reply(model, res)) hang();
+    };
+    return { seen, handler };
+  };
+
   it("stops a hanging first model in time for the fallback", async () => {
-    const gw = await start((req, res) =>
-      req.body.model === "model/primary" ? hang() : sendJson(res, 200, responsesReply("from fallback")),
-    );
-    const startedAt = Date.now();
-    const result = await new TextCompleter(fast).complete(target(gw.baseUrl), "x", call());
+    const { seen, handler } = hangingRequests((model, res) => {
+      if (model === "model/primary") return false;
+      sendJson(res, 200, responsesReply("from fallback"));
+      return true;
+    });
+    const gw = await start(handler);
+    useFakeTime();
+    const started = Date.now();
+    const pending = track(new TextCompleter(fast).complete(target(gw.baseUrl), "x", call()));
+    await whileRunning(pending, eventually(() => seen.length === 1, "the first model's request"));
+    // The first model gets half of budget - margin = 1000 ms, not all 2000 ms.
+    await vi.advanceTimersByTimeAsync(1000);
+    const result = await settledValue(pending);
     expect(result.model).toBe("model/fallback");
-    expect(result.attempts[0]!.message).toMatch(/^timed out after \d+ ms$/u);
-    // The first model got half of budget - margin = 725 ms.
-    expect(result.attempts[0]!.durationMs).toBeLessThan(900);
-    expect(Date.now() - startedAt).toBeLessThan(1500);
+    expect(result.attempts[0]).toMatchObject({ ok: false, message: "timed out after 1000 ms", durationMs: 1000 });
+    expect(Date.now() - started).toBe(1000);
   });
 
   it("reaches a healthy third model after two hanging ones", async () => {
-    const gw = await start((req, res) =>
-      req.body.model === "model/third" ? sendJson(res, 200, responsesReply("from third")) : hang(),
+    const { seen, handler } = hangingRequests((model, res) => {
+      if (model !== "model/third") return false;
+      sendJson(res, 200, responsesReply("from third"));
+      return true;
+    });
+    const gw = await start(handler);
+    useFakeTime();
+    const pending = track(
+      new TextCompleter(fast).complete(
+        target(gw.baseUrl, { textModels: ["model/one", "model/two", "model/third"] }),
+        "x",
+        call(),
+      ),
     );
-    const startedAt = Date.now();
-    const result = await new TextCompleter(fast).complete(
-      target(gw.baseUrl, { textModels: ["model/one", "model/two", "model/third"] }),
-      "x",
-      call(),
-    );
+    // Each hanging model gets a third, then half, of what is left of the 2000 ms.
+    await whileRunning(pending, eventually(() => seen.length === 1, "the first request"));
+    await vi.advanceTimersByTimeAsync(667);
+    await whileRunning(pending, eventually(() => seen.length === 2, "the second request"));
+    await vi.advanceTimersByTimeAsync(667);
+    const result = await settledValue(pending);
     expect(result).toMatchObject({ text: "from third", model: "model/third" });
-    expect(gw.requests.map((request) => request.body.model)).toEqual(["model/one", "model/two", "model/third"]);
-    expect(Date.now() - startedAt).toBeLessThan(1500);
+    expect(seen).toEqual(["model/one", "model/two", "model/third"]);
+    expect(result.attempts.map((attempt) => attempt.ok)).toEqual([false, false, true]);
   });
 
   it("gives up within the budget when every model hangs", async () => {
-    const gw = await start(() => hang());
+    const { seen, handler } = hangingRequests();
+    const gw = await start(handler);
+    useFakeTime();
+    const started = Date.now();
+    const pending = track(failure(new TextCompleter(fast).complete(target(gw.baseUrl), "x", call())));
+    await whileRunning(pending, eventually(() => seen.length === 1, "the first request"));
+    await vi.advanceTimersByTimeAsync(1000);
+    await whileRunning(pending, eventually(() => seen.length === 2, "the second request"));
+    await vi.advanceTimersByTimeAsync(1000);
+    await settledValue(pending);
+    expect(seen).toEqual(["model/primary", "model/fallback"]);
+    // Everything ended at the deadline, a full margin ahead of the budget.
+    expect(Date.now() - started).toBe(2000);
+    expect(Date.now() - started).toBeLessThan(fast.budgetMs);
+  });
+
+  it("ends before the budget on the real clock when every model hangs", async () => {
+    // The tests above move time by hand and so cannot see a timer that runs late; this one runs
+    // on the real clock. Its bound is a speed measure: tight on a quiet machine (BB_PERF_STRICT=1).
+    const { handler } = hangingRequests();
+    const gw = await start(handler);
     const startedAt = Date.now();
     await failure(new TextCompleter(fast).complete(target(gw.baseUrl), "x", call()));
-    expect(Date.now() - startedAt).toBeLessThan(1500);
-    expect(gw.requests.map((request) => request.body.model)).toEqual(["model/primary", "model/fallback"]);
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(1900);
+    expect(Date.now() - startedAt).toBeLessThan(perfLimit(fast.budgetMs, 30_000));
   });
 
   it("counts the budget from startedAt, not from the call", async () => {
-    const gw = await start(() => hang());
+    const { seen, handler } = hangingRequests();
+    const gw = await start(handler);
+    useFakeTime();
     const callAt = Date.now();
-    await failure(new TextCompleter(fast).complete(target(gw.baseUrl), "x", { ...call(), startedAt: callAt - 1000 }));
-    // Only 1450 - 1000 = 450 ms were left when complete() was called.
-    expect(Date.now() - callAt).toBeLessThan(700);
+    const pending = track(
+      failure(new TextCompleter(fast).complete(target(gw.baseUrl), "x", { ...call(), startedAt: callAt - 1000 })),
+    );
+    // Only 2000 - 1000 = 1000 ms were left when complete() was called: 500 ms per model.
+    await whileRunning(pending, eventually(() => seen.length === 1, "the first request"));
+    await vi.advanceTimersByTimeAsync(500);
+    await whileRunning(pending, eventually(() => seen.length === 2, "the second request"));
+    await vi.advanceTimersByTimeAsync(500);
+    await settledValue(pending);
+    expect(Date.now() - callAt).toBe(1000);
   });
 });
 
@@ -559,7 +644,7 @@ describe("TextCompleter: auto wire API", () => {
         ? sendJson(res, 404, { error: { message: "Not Found" } })
         : sendJson(res, 200, chatReply("via chat")),
     );
-    const completer = new TextCompleter();
+    const completer = new TextCompleter(roomy);
     const first = await completer.complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call());
     expect(first).toMatchObject({ text: "via chat", model: "model/primary", wireApi: "chat-completions" });
     expect(gw.requests.map((request) => request.path)).toEqual(["/v1/responses", "/v1/chat/completions"]);
@@ -581,7 +666,7 @@ describe("TextCompleter: auto wire API", () => {
       }
       return chatOnly ? sendJson(res, 200, chatReply("via chat")) : sendJson(res, 404, { error: "no chat for this model" });
     });
-    const completer = new TextCompleter();
+    const completer = new TextCompleter(roomy);
     await completer.complete(target(gw.baseUrl, { textWireApi: "auto", textModels: ["chat-only"] }), "x", call());
     const result = await completer.complete(
       target(gw.baseUrl, { textWireApi: "auto", textModels: ["responses-only"] }),
@@ -600,7 +685,7 @@ describe("TextCompleter: auto wire API", () => {
       }
       return responsesAvailable ? sendJson(res, 404, { error: "Not Found" }) : sendJson(res, 200, chatReply("via chat"));
     });
-    const completer = new TextCompleter();
+    const completer = new TextCompleter(roomy);
     const auto = target(gw.baseUrl, { textWireApi: "auto", textModels: ["model/primary"] });
     expect((await completer.complete(auto, "x", call())).wireApi).toBe("chat-completions");
 
@@ -619,7 +704,7 @@ describe("TextCompleter: auto wire API", () => {
         ? sendJson(res, 404, { error: { message: "unknown model" } })
         : sendJson(res, 200, responsesReply("second model")),
     );
-    const result = await new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call());
     expect(result).toMatchObject({ model: "model/fallback", wireApi: "responses" });
     expect(gw.requests.map((request) => `${request.body.model as string} ${request.path}`)).toEqual([
       "model/primary /v1/responses",
@@ -635,7 +720,7 @@ describe("TextCompleter: auto wire API", () => {
         ? sendJson(res, 404, { error: { message: "model not found" } })
         : sendJson(res, 405, { error: "Method Not Allowed" });
     });
-    const result = await new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call());
     expect(result).toMatchObject({ text: "from fallback", model: "model/fallback" });
     expect(gw.requests.map((request) => `${request.body.model as string} ${request.path}`)).toEqual([
       "model/primary /v1/responses",
@@ -652,7 +737,7 @@ describe("TextCompleter: auto wire API", () => {
           : sendJson(res, unavailable, { error: "Route not found" }),
       );
       const error = await failure(
-        new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "auto", textModels: ["a", "b", "c"] }), "x", call()),
+        new TextCompleter(roomy).complete(target(gw.baseUrl, { textWireApi: "auto", textModels: ["a", "b", "c"] }), "x", call()),
       );
       expect(gw.requests.map((request) => `${request.body.model as string} ${request.path}`)).toEqual([
         "a /v1/responses",
@@ -669,7 +754,7 @@ describe("TextCompleter: auto wire API", () => {
         ? sendJson(res, 404, { error: "model not found" })
         : sendJson(res, 200, chatReply("from fallback"));
     });
-    const result = await new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call());
     expect(result).toMatchObject({ text: "from fallback", model: "model/fallback" });
   });
 
@@ -680,7 +765,7 @@ describe("TextCompleter: auto wire API", () => {
         ? sendJson(res, 501, { error: { message: "Backend for this model is not implemented", param: "model" } })
         : sendJson(res, 405, { error: "Method Not Allowed" });
     });
-    const result = await new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call());
     expect(result).toMatchObject({ text: "from fallback", model: "model/fallback" });
     expect(gw.requests.map((request) => `${request.body.model as string} ${request.path}`)).toEqual([
       "model/primary /v1/responses",
@@ -693,7 +778,7 @@ describe("TextCompleter: auto wire API", () => {
     const gw = await start((req, res) =>
       req.path === "/v1/responses" ? sendJson(res, 405, { error: "Method Not Allowed" }) : sendJson(res, 501, { error: "Not Implemented" }),
     );
-    await failure(new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call()));
+    await failure(new TextCompleter(roomy).complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call()));
     expect(gw.requests).toHaveLength(2);
   });
 
@@ -703,7 +788,7 @@ describe("TextCompleter: auto wire API", () => {
       res.writeHead(302, { location: "https://elsewhere.example.com/" });
       res.end();
     });
-    await failure(new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call()));
+    await failure(new TextCompleter(roomy).complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call()));
     expect(gw.requests).toHaveLength(2);
   });
 
@@ -713,7 +798,7 @@ describe("TextCompleter: auto wire API", () => {
         ? sendJson(res, 429, { error: "rate limited" })
         : sendJson(res, 200, responsesReply("second model")),
     );
-    const result = await new TextCompleter().complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call());
+    const result = await new TextCompleter(roomy).complete(target(gw.baseUrl, { textWireApi: "auto" }), "x", call());
     expect(result.model).toBe("model/fallback");
     expect(gw.requests.map((request) => request.path)).toEqual(["/v1/responses", "/v1/responses"]);
   });
@@ -721,13 +806,16 @@ describe("TextCompleter: auto wire API", () => {
 
 describe("TextCompleter: abort", () => {
   it("rejects with the abort reason and does not fail over", async () => {
-    const gw = await start(() => hang());
+    let requestSeen: () => void = () => {};
+    const seen = new Promise<void>((resolve) => {
+      requestSeen = resolve;
+    });
+    const gw = await start(() => requestSeen());
     const controller = new AbortController();
     const reason = new Error("Timed out after 8000ms");
-    setTimeout(() => controller.abort(reason), 100);
-    const startedAt = Date.now();
-    await expect(new TextCompleter().complete(target(gw.baseUrl), "x", { signal: controller.signal })).rejects.toBe(reason);
-    expect(Date.now() - startedAt).toBeLessThan(1000);
+    // Abort once the first model's request is hanging at the gateway.
+    void seen.then(() => controller.abort(reason));
+    await expect(new TextCompleter(roomy).complete(target(gw.baseUrl), "x", { signal: controller.signal })).rejects.toBe(reason);
     expect(gw.requests).toHaveLength(1);
   });
 
@@ -735,7 +823,7 @@ describe("TextCompleter: abort", () => {
     const gw = await start((_req, res) => sendJson(res, 200, responsesReply("x")));
     const controller = new AbortController();
     controller.abort("stopped by user");
-    await expect(new TextCompleter().complete(target(gw.baseUrl), "x", { signal: controller.signal })).rejects.toBe(
+    await expect(new TextCompleter(roomy).complete(target(gw.baseUrl), "x", { signal: controller.signal })).rejects.toBe(
       "stopped by user",
     );
     expect(gw.requests).toHaveLength(0);
@@ -745,7 +833,7 @@ describe("TextCompleter: abort", () => {
     const gw = await start((_req, res) => sendJson(res, 200, responsesReply("x")));
     const controller = new AbortController();
     controller.abort();
-    await expect(new TextCompleter().complete(target(gw.baseUrl), "x", { signal: controller.signal })).rejects.toThrow();
+    await expect(new TextCompleter(roomy).complete(target(gw.baseUrl), "x", { signal: controller.signal })).rejects.toThrow();
     expect(gw.requests).toHaveLength(0);
   });
 });

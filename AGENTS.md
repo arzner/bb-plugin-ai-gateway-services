@@ -64,6 +64,25 @@ bb plugin publish --check
 
 CI (`.github/workflows/ci.yml`) is the gate on every pull request.
 
+## Test determinism
+
+The suite must pass on a machine under heavy load, without weakening what a
+test proves.
+
+- Synchronise on events, never on sleeps: use `omni.until(...)`, the `gate` and
+  `onStart` options of `fakeOmniRoute`, or explicit promises. Every dictation a
+  test starts is awaited (or its rejection asserted) before the fake gateway
+  closes.
+- Tests about deadlines and budgets move time by hand (`useFakeTime()` in
+  `tests/helpers/fake-time.ts`, or an injected `now`) instead of racing the
+  real clock. Tests not about a budget pass a budget a loaded machine cannot
+  exhaust.
+- Wall-clock bounds that measure speed (decode time, event-loop stall) go
+  through `perfLimit()` in `tests/helpers/perf.ts`: tight only with
+  `BB_PERF_STRICT=1` on a quiet machine, otherwise loose or off. Bounds of the
+  form "must not wait for X" use a long X and `PROMPT_MS`.
+- `testTimeout` and `hookTimeout` (60 s) only detect hangs.
+
 ## Never touch the bb you work in
 
 The bb that runs this agent listens on port `38886`. Do not install, reload or

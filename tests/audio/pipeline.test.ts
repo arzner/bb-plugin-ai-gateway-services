@@ -3,6 +3,7 @@
 // decoded, split and wrapped as WAV. Prints the time each format takes.
 
 import { afterAll, describe, expect, it } from "vitest";
+import { perfLimit } from "../helpers/perf";
 import { demuxAudio, encodeWav, planTranscription, splitRecording, type SplitRecording } from "../../src/audio";
 import {
   buildFragmentedMp4,
@@ -128,13 +129,26 @@ describe("5-minute recordings, end to end", () => {
       const { bytes, mimeType } = c.build();
 
       // How long the event loop is held, from planning through the first timer tick after the last WAV chunk.
+      // The wall-clock gap between ticks says how long the loop was held on a quiet machine; under
+      // load a descheduled process looks the same. The CPU time spent between ticks does not: it
+      // is the work done without yielding, whatever else the machine runs.
       let longestStall = 0;
+      let longestCpuStall = 0;
+      const cpuMs = () => {
+        const { user, system } = process.cpuUsage();
+        return (user + system) / 1000;
+      };
       let last = performance.now();
+      let lastCpu = cpuMs();
+      const cpuStart = lastCpu;
       let onTick: (() => void) | null = null;
       const ticker = setInterval(() => {
         const now = performance.now();
+        const cpu = cpuMs();
         longestStall = Math.max(longestStall, now - last);
+        longestCpuStall = Math.max(longestCpuStall, cpu - lastCpu);
         last = now;
+        lastCpu = cpu;
         onTick?.();
         onTick = null;
       }, 1);
@@ -149,6 +163,7 @@ describe("5-minute recordings, end to end", () => {
         clearInterval(ticker);
       }
       const elapsed = performance.now() - started;
+      const cpuElapsed = cpuMs() - cpuStart;
       timings.push(
         `  ${c.name.padEnd(36)} ${(bytes.length / 1024).toFixed(0).padStart(6)} KiB  ${elapsed.toFixed(0).padStart(5)} ms  ` +
           `${result.chunks.length} chunks  longest event-loop stall ${longestStall.toFixed(0)} ms (planning to last chunk)`,
@@ -174,9 +189,13 @@ describe("5-minute recordings, end to end", () => {
           expect(chunk.cut).toBe("silence");
         }
       }
-      // Generous bounds for slow CI machines; the printed timings are the real measure.
-      expect(elapsed).toBeLessThan(20_000);
-      expect(longestStall).toBeLessThan(100);
+      // CPU-time bounds hold on any machine: a decoder that stopped yielding shows as seconds of CPU
+      // between two ticks. The wall-clock ones are speed measures, tight with BB_PERF_STRICT=1 on a
+      // quiet machine, only generous otherwise (load stretches them). The printed timings are the real measure.
+      expect(longestCpuStall).toBeLessThan(1000);
+      expect(cpuElapsed).toBeLessThan(30_000);
+      expect(longestStall).toBeLessThan(perfLimit(100, 20_000));
+      expect(elapsed).toBeLessThan(perfLimit(20_000, 55_000));
     });
   }
 
