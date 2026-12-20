@@ -31,27 +31,55 @@ export function overBudget(check: Pick<Check, "ms" | "budgetMs">): boolean {
   return check.ms !== undefined && check.budgetMs !== undefined && check.ms > check.budgetMs * BUDGET_SHARE;
 }
 
-/** Replaces every secret (keys, a live gateway's URL and host name) with a placeholder. */
-export class Redactor {
-  private readonly secrets: Array<[string, string]> = [];
+/** Keys shorter than this cannot be found reliably (they could occur by chance); the live check refuses them. */
+export const MIN_KEY_LENGTH = 8;
 
-  add(value: string | null | undefined, placeholder: string): void {
-    if (value === null || value === undefined || value.length < 4) return;
-    if (this.secrets.some(([secret]) => secret === value)) return;
-    this.secrets.push([value, placeholder]);
-    // Longest first, so a URL is replaced before the host name inside it.
-    this.secrets.sort((a, b) => b[0].length - a[0].length);
+/** The forms a secret takes in text bb or a tool may write: as is, JSON-escaped, URL-encoded. */
+export function secretForms(value: string): string[] {
+  return [...new Set([value, JSON.stringify(value).slice(1, -1), encodeURIComponent(value)])];
+}
+
+/**
+ * Finds and replaces secrets (keys, a live gateway's URL and host name) in
+ * every form they may be written in. Keys must be at least
+ * `MIN_KEY_LENGTH` characters: a shorter one is refused, never skipped.
+ */
+export class Redactor {
+  /** [form, placeholder], longest first, so a URL is replaced before the host name inside it. */
+  private forms: Array<[string, string]> = [];
+
+  /** Add a key; throws when it is too short to be found reliably. */
+  addKey(value: string, placeholder: string): void {
+    if (value.length < MIN_KEY_LENGTH) {
+      throw new Error(`${placeholder} has ${value.length} characters; the leak scan needs at least ${MIN_KEY_LENGTH} to find it reliably`);
+    }
+    this.add(value, placeholder);
+  }
+
+  /** Add a value that is redacted where found (a URL, a host name); returns false when it is too short to search for. */
+  add(value: string, placeholder: string): boolean {
+    if (value.length < 4) return false;
+    for (const form of secretForms(value)) {
+      if (!this.forms.some(([known]) => known === form)) this.forms.push([form, placeholder]);
+    }
+    this.forms.sort((a, b) => b[0].length - a[0].length);
+    return true;
   }
 
   redact(text: string): string {
     let out = text;
-    for (const [secret, placeholder] of this.secrets) out = out.split(secret).join(placeholder);
+    for (const [form, placeholder] of this.forms) out = out.split(form).join(placeholder);
     return out;
   }
 
   /** Names of the secrets found in `text`. */
   find(text: string): string[] {
-    return this.secrets.filter(([secret]) => text.includes(secret)).map(([, placeholder]) => placeholder);
+    return [...new Set(this.forms.filter(([form]) => text.includes(form)).map(([, placeholder]) => placeholder))];
+  }
+
+  /** Names of the secrets found in raw bytes (a log, a database page, a binary file). */
+  findInBytes(bytes: Buffer): string[] {
+    return [...new Set(this.forms.filter(([form]) => bytes.includes(form, 0, "utf8")).map(([, placeholder]) => placeholder))];
   }
 }
 

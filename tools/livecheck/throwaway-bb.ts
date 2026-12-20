@@ -1,9 +1,14 @@
 // A throwaway bb for the live check: its own ports, data directory, HOME and
 // environment, so it can never reach the bb an agent works in, nor read this
 // machine's real keys (~/.config/bb/omniroute-runtime.env, ~/.codex, ...).
+//
+// Lifecycle: `prepare()` finds bb-app and creates the work directory and
+// returns the instance, so the caller owns it before anything runs;
+// `launch()` starts bb; `stop()` stops every process of it and deletes
+// nothing, so its files can be inspected; `remove()` deletes them.
 
-import { execFile, execFileSync, spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { accessSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join, resolve, sep } from "node:path";
@@ -32,11 +37,8 @@ export function checkPort(raw: string): number {
 /** Variables passed through to the throwaway bb; everything else (BB_*, provider keys, XDG_*, GIT_*, ...) is dropped. */
 const KEPT_ENV = /^(PATH|LANG|LANGUAGE|LC_[A-Z_]+|TZ|TMPDIR|TEMP|TMP|SHELL|USER|LOGNAME|TERM|CI)$/u;
 
-/** The environment of every process of the throwaway bb: allow-listed, then pointed at the fake HOME. */
-export function isolatedEnv(
-  source: NodeJS.ProcessEnv,
-  setup: { home: string; base: string; dataDir: string; hostDaemonPort: number; extra?: Record<string, string> },
-): Record<string, string> {
+/** The allow-listed variables, with every directory of the real ~/.bb removed from PATH. */
+function allowListed(source: NodeJS.ProcessEnv): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(source)) {
     if (value !== undefined && KEPT_ENV.test(key)) env[key] = value;
@@ -48,7 +50,16 @@ export function isolatedEnv(
       .filter((entry) => entry !== "" && resolve(entry) !== realBb && !resolve(entry).startsWith(realBb + sep))
       .join(delimiter);
   }
-  Object.assign(env, {
+  return env;
+}
+
+/** The environment of every process of the throwaway bb: allow-listed, then pointed at the fake HOME. */
+export function isolatedEnv(
+  source: NodeJS.ProcessEnv,
+  setup: { home: string; base: string; dataDir: string; hostDaemonPort: number; extra?: Record<string, string> },
+): Record<string, string> {
+  return {
+    ...allowListed(source),
     HOME: setup.home,
     XDG_CONFIG_HOME: join(setup.home, ".config"),
     XDG_DATA_HOME: join(setup.home, ".local", "share"),
@@ -60,8 +71,22 @@ export function isolatedEnv(
     BB_HOST_DAEMON_PORT: String(setup.hostDaemonPort),
     BB_CLI_ERROR_LOG: "0",
     ...setup.extra,
-  });
-  return env;
+  };
+}
+
+/** The first executable called `name` on `path`, or null. */
+export function which(name: string, path: string | undefined): string | null {
+  for (const dir of (path ?? "").split(delimiter)) {
+    if (dir === "") continue;
+    const candidate = join(dir, name);
+    try {
+      if (statSync(candidate).isFile()) {
+        accessSync(candidate, constants.X_OK);
+        return candidate;
+      }
+    } catch {}
+  }
+  return null;
 }
 
 /** True when something accepts TCP connections on 127.0.0.1:<port>. No HTTP is sent. */
@@ -78,21 +103,49 @@ export function portInUse(port: number): Promise<boolean> {
   });
 }
 
-/** The unpacked `bb-app` package of `version`: --bb-app, the global install when it matches, or a private npm cache. */
-export function findBbApp(version: string, explicit: string | undefined, log: (line: string) => void): string {
-  if (explicit !== undefined) return resolve(explicit);
-  try {
-    const global = join(execFileSync("npm", ["root", "-g"], { encoding: "utf8" }).trim(), "bb-app");
-    if ((JSON.parse(readFileSync(join(global, "package.json"), "utf8")) as { version?: string }).version === version) return global;
-  } catch {}
-  const cache = join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), CACHE_NAME, `bb-app-${version}`);
-  const pkg = join(cache, "node_modules", "bb-app");
-  if (!existsSync(join(pkg, "package.json"))) {
-    log(`installing bb-app@${version} into ${cache}`);
-    mkdirSync(cache, { recursive: true });
-    execFileSync("npm", ["install", "--prefix", cache, `bb-app@${version}`, "--no-audit", "--no-fund", "--loglevel=error"], {
-      stdio: "inherit",
+function run(command: string, args: string[], env: Record<string, string>, timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise((done) => {
+    execFile(command, args, { encoding: "utf8", env, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+      done({ code: error === null ? 0 : typeof error.code === "number" ? error.code : 1, stdout, stderr });
     });
+  });
+}
+
+/**
+ * The unpacked `bb-app` package of `version`: --bb-app, the global install
+ * when it matches, or a private cache. npm runs with the allow-listed
+ * environment, its own HOME and npm cache inside the private cache, and
+ * piped output: no BB_* variable, no key, no real ~/.npmrc.
+ */
+export async function findBbApp(version: string, explicit: string | undefined, log: (line: string) => void): Promise<string> {
+  if (explicit !== undefined) return resolve(explicit);
+  const cache = join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"), CACHE_NAME);
+  const npmHome = join(cache, "npm-home");
+  mkdirSync(npmHome, { recursive: true, mode: 0o700 });
+  const env = {
+    ...allowListed(process.env),
+    HOME: npmHome,
+    npm_config_cache: join(cache, "npm-cache"),
+    npm_config_update_notifier: "false",
+    npm_config_fund: "false",
+    npm_config_audit: "false",
+  };
+  const root = await run("npm", ["root", "-g"], env, 60_000);
+  if (root.code === 0) {
+    const global = join(root.stdout.trim(), "bb-app");
+    try {
+      if ((JSON.parse(readFileSync(join(global, "package.json"), "utf8")) as { version?: string }).version === version) return global;
+    } catch {}
+  }
+  const dir = join(cache, `bb-app-${version}`);
+  const pkg = join(dir, "node_modules", "bb-app");
+  if (!existsSync(join(pkg, "package.json"))) {
+    log(`installing bb-app@${version} into ${dir}`);
+    mkdirSync(dir, { recursive: true });
+    const installed = await run("npm", ["install", "--prefix", dir, `bb-app@${version}`, "--loglevel=error"], env, 600_000);
+    if (installed.code !== 0) {
+      throw new Error(`npm install bb-app@${version} failed (${installed.code}): ${(installed.stderr || installed.stdout).trim().split("\n").slice(-5).join(" ")}`);
+    }
   }
   return pkg;
 }
@@ -105,12 +158,14 @@ export interface CliResult {
   ms: number;
 }
 
-export interface StartOptions {
+export interface BbOptions {
   port: number;
   version: string;
   appDir?: string | undefined;
   /** Extra variables for the bb server (live mode: the gateway URL and key, nothing else). */
   serverEnv?: Record<string, string>;
+  /** How long bb may take to answer after the launch (default 120 s). */
+  startTimeoutMs?: number;
   log: (line: string) => void;
 }
 
@@ -121,15 +176,14 @@ export class ThrowawayBb {
   readonly logPath: string;
   private pid: number | null = null;
   private exited: string | null = null;
-  private shutdown: Promise<boolean> | null = null;
+  private stopping: Promise<boolean> | null = null;
+  private stoppedCleanly = false;
 
   private constructor(
     readonly app: string,
-    readonly version: string,
     readonly port: number,
     readonly work: string,
-    private readonly serverEnv: Record<string, string>,
-    private readonly log: (line: string) => void,
+    private readonly options: BbOptions,
   ) {
     this.base = `http://127.0.0.1:${port}`;
     this.home = join(work, "home");
@@ -137,18 +191,11 @@ export class ThrowawayBb {
     this.logPath = join(work, "bb.log");
   }
 
-  static async start(options: StartOptions): Promise<ThrowawayBb> {
-    const { port } = options;
-    if ((await portInUse(port)) || (await portInUse(port + 1))) {
-      throw new Error(
-        `port ${port} or ${port + 1} is in use (a bb left over from an earlier live check?); stop it or pass another --port`,
-      );
-    }
-    const app = findBbApp(options.version, options.appDir, options.log);
-    const work = mkdtempSync(join(tmpdir(), "bb-aigws-livecheck-"));
-    const bb = new ThrowawayBb(app, options.version, port, work, options.serverEnv ?? {}, options.log);
-    await bb.launch();
-    return bb;
+  /** Finds bb-app and creates the work directory; nothing runs yet, so the caller owns the instance before `launch()`. */
+  static async prepare(options: BbOptions): Promise<ThrowawayBb> {
+    const app = await findBbApp(options.version, options.appDir, options.log);
+    // No await between creating the directory and handing the instance over.
+    return new ThrowawayBb(app, options.port, mkdtempSync(join(tmpdir(), "bb-aigws-livecheck-")), options);
   }
 
   /** Environment for the bb CLI: the isolated one, without the server-only gateway variables. */
@@ -156,9 +203,11 @@ export class ThrowawayBb {
     return isolatedEnv(process.env, { home: this.home, base: this.base, dataDir: this.dataDir, hostDaemonPort: this.port + 1 });
   }
 
-  private async launch(): Promise<void> {
+  async launch(): Promise<void> {
+    if ((await portInUse(this.port)) || (await portInUse(this.port + 1))) {
+      throw new Error(`port ${this.port} or ${this.port + 1} is in use (a bb left over from an earlier live check?); stop it or pass another --port`);
+    }
     // Key-file checks refuse group- or world-writable ancestors: keep the fake HOME private.
-    mkdirSync(this.home, { mode: 0o700 });
     mkdirSync(join(this.home, ".config", "bb"), { recursive: true, mode: 0o700 });
     mkdirSync(this.dataDir, { mode: 0o700 });
     // Commits made by `bb environment commit` need an identity; never the real one, never signed.
@@ -186,7 +235,7 @@ export class ThrowawayBb {
           base: this.base,
           dataDir: this.dataDir,
           hostDaemonPort: this.port + 1,
-          extra: this.serverEnv,
+          extra: this.options.serverEnv ?? {},
         }),
       },
     );
@@ -196,9 +245,12 @@ export class ThrowawayBb {
       this.exited = code !== null ? String(code) : (signal ?? "unknown");
     });
     child.unref();
-    this.log(`bb ${this.version} starting on ${this.base}`);
-    for (let second = 0; second < 120; second += 1) {
-      if (this.exited !== null) throw new Error(`bb exited during start (${this.exited}); see ${this.logPath}`);
+    const timeoutMs = this.options.startTimeoutMs ?? 120_000;
+    this.options.log(`bb ${this.options.version} starting on ${this.base}`);
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (this.exited !== null) throw new Error(`bb exited during start (${this.exited}); see bb-log-tail.txt`);
+      if (this.stopping !== null) throw new Error("stopped while starting");
       if (await portInUse(this.port)) {
         try {
           // Own port only, and never follow a redirect elsewhere.
@@ -206,9 +258,9 @@ export class ThrowawayBb {
           return;
         } catch {}
       }
-      await sleep(1000);
+      await sleep(500);
     }
-    throw new Error(`bb did not answer on ${this.base} within 120 s`);
+    throw new Error(`bb did not answer on ${this.base} within ${Math.round(timeoutMs / 1000)} s`);
   }
 
   get launcherExited(): string | null {
@@ -219,7 +271,7 @@ export class ThrowawayBb {
   async waitUntilAnswering(timeoutMs: number): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (this.exited !== null) return false;
+      if (this.exited !== null || this.stopping !== null) return false;
       try {
         await fetch(`${this.base}/`, { redirect: "manual", signal: AbortSignal.timeout(2000) });
         return true;
@@ -231,9 +283,9 @@ export class ThrowawayBb {
 
   /** The last lines of the launcher's, server's, host daemon's and this plugin's logs, for a failed run. */
   logTails(lines: number, pluginId: string): string {
-    const wanted = this.logFiles().filter((file) => {
+    const wanted = this.files().filter((file) => {
       const relative = file.slice(this.work.length + 1);
-      return relative === "bb.log" || /^data\/logs\//u.test(relative) || relative.includes(`/plugins/${pluginId}/`);
+      return relative === "bb.log" || /^data\/logs\//u.test(relative) || (relative.includes(`/plugins/${pluginId}/`) && relative.includes("/logs/"));
     });
     return wanted
       .map((file) => `==> ${file.slice(this.work.length + 1)} <==\n${readFileSync(file, "utf8").split("\n").slice(-lines).join("\n")}`)
@@ -243,38 +295,29 @@ export class ThrowawayBb {
   /** Run the throwaway bb's own CLI (never the one on PATH). Asynchronous: the mock gateway lives in this process. */
   cli(args: string[], options: { timeoutMs?: number } = {}): Promise<CliResult> {
     const started = performance.now();
-    return new Promise((done) => {
-      execFile(
-        process.execPath,
-        [join(this.app, "dist", "bb.js"), ...args],
-        { encoding: "utf8", env: this.env(), maxBuffer: 64 * 1024 * 1024, timeout: options.timeoutMs ?? 120_000 },
-        (error, stdout, stderr) => {
-          const code = error === null ? 0 : typeof error.code === "number" ? error.code : 1;
-          done({ code, stdout, stderr, ms: performance.now() - started });
-        },
-      );
-    });
+    return run(process.execPath, [join(this.app, "dist", "bb.js"), ...args], this.env(), options.timeoutMs ?? 120_000).then((result) => ({
+      ...result,
+      ms: performance.now() - started,
+    }));
   }
 
-  /** Run a CLI command with `--json` and parse its output; throws with stderr on failure. */
-  async json<T = unknown>(args: string[], options: { timeoutMs?: number } = {}): Promise<T> {
-    const result = await this.cli([...args, "--json"], options);
-    if (result.code !== 0) throw new Error(`bb ${args.slice(0, 3).join(" ")} failed (${result.code}): ${(result.stderr || result.stdout).trim().slice(0, 400)}`);
-    return JSON.parse(result.stdout) as T;
-  }
-
-  /** Every log bb wrote: launcher output, server, host daemon, plugins. */
-  logFiles(): string[] {
-    const files = existsSync(this.logPath) ? [this.logPath] : [];
+  /** Every regular file under the work directory (data, HOME, logs, recordings), without following symlinks. */
+  files(): string[] {
+    const files: string[] = [];
     const walk = (dir: string) => {
-      if (!existsSync(dir)) return;
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      let entries;
+      try {
+        entries = readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
         const path = join(dir, entry.name);
         if (entry.isDirectory()) walk(path);
-        else if (entry.isFile() && (/\.(log|jsonl)(\.\d+)?$/u.test(entry.name) || path.includes(`${sep}logs${sep}`))) files.push(path);
+        else if (entry.isFile()) files.push(path);
       }
     };
-    walk(this.dataDir);
+    walk(this.work);
     return files;
   }
 
@@ -294,36 +337,31 @@ export class ThrowawayBb {
   }
 
   /**
-   * Stop bb and delete its files. Idempotent: every exit path, signals
-   * included, awaits the same promise. The fake HOME (which may hold a key)
-   * is always deleted; the rest only once bb is gone, unless `keepData`.
+   * Stop every process of this bb: `bb-app stop`, then SIGTERM and SIGKILL
+   * to its process group. Deletes nothing. Idempotent: every exit path,
+   * signals included, awaits the same promise. True when nothing is left.
    */
-  stop(options: { keepData?: boolean } = {}): Promise<boolean> {
-    this.shutdown ??= (async () => {
-      try {
-        execFileSync(process.execPath, [join(this.app, "dist", "bb-app.js"), "stop", "--data-dir", this.dataDir], {
-          stdio: "ignore",
-          timeout: 60_000,
-          env: this.env(),
-        });
-      } catch {}
+  stop(): Promise<boolean> {
+    this.stopping ??= (async () => {
+      if (this.pid === null) return (this.stoppedCleanly = true);
+      await run(process.execPath, [join(this.app, "dist", "bb-app.js"), "stop", "--data-dir", this.dataDir], this.env(), 60_000);
       for (const signal of ["SIGTERM", "SIGKILL"] as const) {
         if (!(await this.remains())) break;
-        if (this.pid !== null) {
-          try {
-            process.kill(-this.pid, signal);
-          } catch {}
-        }
-        for (let i = 0; i < 20 && (await this.remains()); i += 1) await sleep(500);
+        try {
+          process.kill(-this.pid, signal);
+        } catch {}
+        for (let i = 0; i < 20 && (await this.remains()); i += 1) await sleep(250);
       }
-      rmSync(this.home, { recursive: true, force: true });
-      if (await this.remains()) {
-        this.log(`bb did not stop (ports ${this.port}/${this.port + 1}); its data stays in ${this.work}`);
-        return false;
-      }
-      if (!options.keepData) rmSync(this.work, { recursive: true, force: true });
-      return true;
+      this.stoppedCleanly = !(await this.remains());
+      if (!this.stoppedCleanly) this.options.log(`bb did not stop (ports ${this.port}/${this.port + 1}); its data stays in ${this.work}`);
+      return this.stoppedCleanly;
     })();
-    return this.shutdown;
+    return this.stopping;
+  }
+
+  /** Delete the fake HOME (it may hold a key) always, the rest once bb has stopped. */
+  remove(): void {
+    rmSync(this.home, { recursive: true, force: true });
+    if (this.stoppedCleanly || this.pid === null) rmSync(this.work, { recursive: true, force: true });
   }
 }

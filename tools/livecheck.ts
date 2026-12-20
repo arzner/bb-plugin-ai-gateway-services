@@ -13,15 +13,16 @@
 //   --bb-app <dir>      use this unpacked bb-app package instead of npm
 //   --out <dir>         report directory (default: livecheck-report)
 //   --keep              mock: leave the throwaway bb running afterwards
+//   --start-timeout <s> how long bb may take to answer after the launch (120)
 //
 // Writes <out>/report.md and <out>/report.json. Exit code 0: every check
 // passed; 1: a check failed or something could not be checked.
 
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -30,7 +31,7 @@ import { checkUpstream, liveCredentials } from "./livecheck/credentials.js";
 import { NO_FFMPEG_MESSAGE, startGateway, type Gateway, type GatewayRequest } from "./livecheck/gateway.js";
 import { checkChunks, longRecordings, parseTranscript, shortRecordings, writeRecording, type Recording } from "./livecheck/recordings.js";
 import { BUDGET_MS, BUDGET_SHARE, overBudget, Redactor, renderReport, writeReport, type Area, type Check } from "./livecheck/report.js";
-import { checkPort, DEFAULT_PORT, ThrowawayBb, type CliResult } from "./livecheck/throwaway-bb.js";
+import { checkPort, DEFAULT_PORT, ThrowawayBb, which, type CliResult } from "./livecheck/throwaway-bb.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ID = "ai-gateway-services";
@@ -53,6 +54,7 @@ const { values } = parseArgs({
     "bb-app": { type: "string" },
     out: { type: "string", default: "livecheck-report" },
     keep: { type: "boolean", default: false },
+    "start-timeout": { type: "string", default: "120" },
   },
 });
 
@@ -63,6 +65,9 @@ if (mode === "mock" && (values["env-file"] !== undefined || values["long-voice"]
   throw new Error("--env-file and --long-voice belong to --mode live (mock mode always runs every recording)");
 }
 if (mode === "live" && values.keep) throw new Error("--keep cannot be combined with --mode live: the proxy holding the key ends with this process");
+
+const startTimeoutSeconds = Number(values["start-timeout"]);
+if (!Number.isFinite(startTimeoutSeconds) || startTimeoutSeconds <= 0) throw new Error(`invalid --start-timeout: ${values["start-timeout"]}`);
 
 const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string; engines: { bb: string } };
 const bbVersion = values["bb-version"] ?? /(\d+\.\d+\.\d+)/u.exec(pkg.engines.bb)?.[1];
@@ -365,6 +370,9 @@ async function checkShortVoice(recording: Recording, path: string): Promise<void
       const answered = run.requests.filter((request) => request.status === 200);
       const others = run.requests.filter((request) => request.status !== 200 && !refusals.includes(request));
       assert(others.length === 0 && refusals.length <= 1 && answered.length > 0, `gateway statuses ${statuses(run.requests)}`);
+      // The answered uploads, as the gateway decoded them, are exactly the recording.
+      const decoded = answered.reduce((sum, request) => sum + (request.upload?.seconds ?? Number.NaN), 0);
+      assert(Math.abs(decoded - recording.seconds!) <= 0.01 * (answered.length + 1), `the gateway got ${decoded.toFixed(2)} s of ${recording.seconds!.toFixed(2)} s`);
       const whole = answered.length === 1 && !/^chunk-\d{3}\.wav$/u.test(answered[0]!.upload?.name ?? "");
       const route = whole
         ? `sent whole as ${answered[0]!.upload?.name} (${answered[0]!.upload?.type})`
@@ -385,13 +393,17 @@ async function checkLongVoice(recording: Recording, path: string, options: { bus
   const name = `${recording.label}, ${(recording.seconds! / 60).toFixed(0)} min${options.busyFor !== undefined ? ", gateway busy (503)" : ""}`;
   await check(options.busyFor !== undefined ? "Resilience" : "Voice", name, voiceTrigger(recording), async (timing) => {
     if (options.busyFor !== undefined) gateway!.occupyOnNextRequest(options.busyFor);
-    const run = await transcribe(recording, path);
+    // The mock answers chunk-001 only after a later chunk: the join must restore the order.
+    gateway!.holdFirstChunk = mode === "mock";
+    let run: VoiceRun;
+    try {
+      run = await transcribe(recording, path);
+    } finally {
+      gateway!.holdFirstChunk = false;
+    }
     Object.assign(timing, { ms: run.result.ms, budgetMs: BUDGET_MS.voice, measured: voiceTime });
     assert(run.error === null, `transcription failed: ${run.error}`);
-    const answered = run.requests.filter((request) => request.status === 200).sort((a, b) => a.upload!.name.localeCompare(b.upload!.name));
-    const chunks = answered.map((request) => request.upload!);
-    assert(chunks.every((chunk) => /^chunk-\d{3}\.wav$/u.test(chunk.name) && chunk.type === "audio/wav"), "a chunk is not a WAV chunk");
-    assert(chunks.every((chunk) => (chunk.seconds ?? Infinity) <= 110), "a chunk is over 110 s");
+    const answered = run.requests.filter((request) => request.status === 200);
     const refused = run.requests.filter((request) => request.status !== 200);
     if (options.busyFor !== undefined) {
       assert(refused.some((request) => request.status === 503), `no 503 while the gateway was busy (${statuses(run.requests)})`);
@@ -399,28 +411,34 @@ async function checkLongVoice(recording: Recording, path: string, options: { bus
     } else {
       assert(refused.length === 0, `unexpected statuses ${statuses(refused)}`);
     }
+    // What reached the gateway, as it decoded it: WAV chunks chunk-001 ... chunk-N, each
+    // answered once, at most 110 s, together exactly the recording.
+    assert(answered.length > 0, "no chunk reached the gateway");
+    assert(answered.every((request) => request.upload?.type === "audio/wav" && request.upload.seconds !== null), "an answered upload is not a decodable WAV chunk");
+    const uploads = [...answered].sort((a, b) => a.upload!.name.localeCompare(b.upload!.name)).map((request) => ({ name: request.upload!.name, seconds: request.upload!.seconds! }));
+    const sent = checkChunks(recording, uploads);
+    assert(sent.ok, `uploads: ${sent.problems.join("; ")}`);
     if (mode === "live") {
       return {
         ok: true,
-        details: `${chunks.length} chunks of ${chunks.map((chunk) => chunk.seconds?.toFixed(1)).join(" + ")} s; ${run.text!.length} characters back`,
+        details: `${uploads.length} WAV chunks of ${sent.chunks.map((seconds) => seconds.toFixed(1)).join(" + ")} s covering the recording; ${run.text!.length} characters back`,
         ...timing,
       };
     }
+    // The transcript bb returned: the mock's replies in chunk order.
     const parts = parseTranscript(run.text!);
     assert(parts !== null, `unexpected transcript: ${run.text?.slice(0, 200)}`);
     const verdict = checkChunks(recording, parts);
-    assert(verdict.ok, verdict.problems.join("; "));
-    // The first chunk takes longest at the mock, so answers arrive out of order and the join must restore it.
-    const byName = new Map(answered.map((request) => [request.upload!.name, request]));
-    const first = byName.get("chunk-001.wav");
-    const second = byName.get("chunk-002.wav");
-    const outOfOrder = first !== undefined && second !== undefined && second.endedAt! < first.endedAt!;
+    assert(verdict.ok, `transcript: ${verdict.problems.join("; ")}`);
+    const first = answered.find((request) => request.upload!.name === "chunk-001.wav")!;
+    const later = answered.filter((request) => request !== first);
+    assert(later.some((request) => request.endedAt! <= first.endedAt!), "the gateway answered the chunks in order, so the order of the join was not tested");
     return {
       ok: true,
       details:
         `${parts.length} chunks of ${verdict.chunks.map((seconds) => seconds.toFixed(2)).join(" + ")} s` +
         (recording.pauses !== null ? `, every cut in a pause (${verdict.cuts.map((cut) => cut.toFixed(1)).join(", ")} s)` : `, cuts at ${verdict.cuts.map((cut) => cut.toFixed(1)).join(", ")} s`) +
-        (outOfOrder ? "; answered out of order, joined in order" : "") +
+        "; chunk-001 answered last, transcript in order" +
         (refused.length > 0 ? `; ${refused.length}× 503 retried` : ""),
       ...timing,
     };
@@ -533,38 +551,60 @@ async function checkAiServiceTest(task: "thread-title" | "commit-message", failo
   });
 }
 
+interface ThreadView {
+  title?: string | null;
+  status?: string;
+  runtime?: { displayStatus?: string };
+}
+
+async function showThread(id: string): Promise<ThreadView> {
+  const shown = await cliJson<ThreadView & { thread?: ThreadView }>(["thread", "show", id]);
+  return shown.thread ?? shown;
+}
+
 async function checkAutoTitle(workspace: Workspace): Promise<void> {
   await check("Text", "Title of a new thread", "bb thread spawn --prompt … (no --title)", async () => {
-    const before = gateway!.requests.length;
     // bb names a thread while it prepares it. The pi provider with an explicit model needs no
-    // model catalog, and with no pi binary (none here, none in CI) no agent ever runs.
+    // model catalog; without a pi binary the thread fails to start and no agent ever runs.
+    const pi = which("pi", bb!.env().PATH);
+    assert(pi === null, "a pi binary is on the throwaway bb's PATH, so this check would start a real agent; refusing");
+    const before = gateway!.requests.length;
     const thread = await cliJson<{ id: string }>([
       "thread", "spawn", "--project", workspace.projectId, "--environment", workspace.environmentId,
       "--provider", "pi", "--model", "livecheck-no-agent", "--prompt", TITLE_PROMPT,
     ]);
-    let title: string | null = null;
+    let view: ThreadView = {};
     const deadline = Date.now() + 20_000;
-    while (Date.now() < deadline && title === null) {
-      const shown = await cliJson<{ title?: string | null; thread?: { title?: string | null } }>(["thread", "show", thread.id]);
-      title = shown.thread?.title ?? shown.title ?? null;
-      if (title === null) await sleep(500);
+    while (Date.now() < deadline && !view.title) {
+      view = await showThread(thread.id);
+      if (!view.title) await sleep(500);
     }
+    const title = view.title ?? null;
     assert(title !== null, "the thread got no title within 20 s");
+    // Proof that no agent ran: the thread ends in an error (no pi binary).
+    let state = view.runtime?.displayStatus ?? view.status ?? "unknown";
+    while (Date.now() < deadline + 10_000 && state !== "error") {
+      await sleep(500);
+      const next = await showThread(thread.id);
+      state = next.runtime?.displayStatus ?? next.status ?? "unknown";
+    }
+    assert(state === "error", `the thread is ${state}, not failed: an agent may be running`);
     const requests = since(before).filter((request) => request.kind !== "transcription");
     const route = textRequestsOk(requests, "title");
     const answer = requests.find((request) => request.status === 200)!;
     if (mode === "mock") assert(title === answer.reply, `the title is "${title}", the gateway said "${answer.reply}"`);
     return {
       ok: true,
-      details: `"${title}" from ${route}`,
+      details: `"${title}" from ${route}; the thread then failed to start (no agent ran)`,
       ms: answer.endedAt! - requests[0]!.startedAt,
-      budgetMs: BUDGET_MS.text,
       measured: GATEWAY_TIME,
     };
   });
 }
 
-const GATEWAY_TIME = "new thread title and real commit: at the gateway, from the first request to the answer";
+/** Not a budget gate: bb's own task time is gated by the `bb settings ai-services test` rows. */
+const GATEWAY_TIME =
+  "new thread title and real commit: observed at the gateway, first request to answer, not a budget gate (bb's own task time is gated by the ai-services test rows)";
 let commitCount = 0;
 async function checkCommit(workspace: Workspace, failover: boolean): Promise<void> {
   await check("Text", `Commit message of a real commit${failover ? `, ${PRIMARY_TEXT_MODEL} hangs` : ""}`, "bb environment commit <environment>", async () => {
@@ -584,7 +624,6 @@ async function checkCommit(workspace: Workspace, failover: boolean): Promise<voi
       ok: true,
       details: `"${subject}" from ${route}`,
       ms: answer.endedAt! - requests[0]!.startedAt,
-      budgetMs: BUDGET_MS.text,
       measured: GATEWAY_TIME,
     };
   });
@@ -594,19 +633,51 @@ async function checkCommit(workspace: Workspace, failover: boolean): Promise<voi
 // Keys
 // ---------------------------------------------------------------------------
 
-async function checkNoLeaks(): Promise<void> {
-  await check("Keys", "No key in bb's logs, settings, status or CLI output", "bb plugin config, bb plugin logs, bb logs, every CLI output", async () => {
-    const config = await cli(["plugin", "config", PLUGIN_ID, "--json"]);
-    const logs = await cli(["plugin", "logs", PLUGIN_ID]);
-    await cli([PLUGIN_ID, "status"]);
-    await cli(["settings", "ai-services", "--json"]);
-    const files = bb!.logFiles();
-    const found: string[] = [];
-    for (const output of outputs) for (const name of redactor.find(output.text)) found.push(`${name} in the output of ${output.command}`);
-    for (const file of files) for (const name of redactor.find(readFileSync(file, "utf8"))) found.push(`${name} in ${file.slice(bb!.work.length + 1)}`);
-    assert(found.length === 0, `leaked: ${[...new Set(found)].join(", ")}`);
-    assert(config.code === 0 && logs.code === 0, "bb plugin config or bb plugin logs failed");
-    return { ok: true, details: `checked ${outputs.length} CLI outputs (settings and plugin log included) and ${files.length} bb log files` };
+/** While bb runs: the outputs the leak scan reads besides every other CLI output of the run. */
+async function collectLeakOutputs(): Promise<void> {
+  await cli(["plugin", "config", PLUGIN_ID, "--json"]);
+  await cli(["plugin", "logs", PLUGIN_ID]);
+  await cli([PLUGIN_ID, "status"]);
+  await cli([PLUGIN_ID, "status", "--json"]);
+  await cli(["settings", "ai-services", "--json"]);
+}
+
+/** bb's store for secret settings: the one place a configured key belongs (checked for mode 0600 instead). */
+const SECRET_STORE = `${sep}data${sep}plugins${sep}${PLUGIN_ID}${sep}secrets${sep}`;
+
+/**
+ * After bb stopped (its shutdown output included) and before its files are
+ * deleted: every file of the run (data directory, temporary HOME, logs,
+ * recordings), every CLI output and what the gateway recorded must be free of
+ * the keys in every form, except bb's own secret store, which must be 0600.
+ */
+function scanForLeaks(): void {
+  const started = performance.now();
+  const files = bb!.files();
+  const found: string[] = [];
+  const stored: string[] = [];
+  for (const file of files) {
+    const relative = file.slice(bb!.work.length + 1);
+    if (file.includes(SECRET_STORE)) {
+      const mode = statSync(file).mode & 0o777;
+      if ((mode & 0o077) !== 0) found.push(`bb's secret store file ${relative} has mode ${mode.toString(8)}`);
+      stored.push(relative);
+      continue;
+    }
+    for (const name of redactor.findInBytes(readFileSync(file))) found.push(`${name} in ${relative}`);
+  }
+  for (const output of outputs) for (const name of redactor.find(output.text)) found.push(`${name} in the output of ${output.command}`);
+  for (const name of redactor.find(JSON.stringify(gateway?.requests ?? []))) found.push(`${name} in the gateway's request log`);
+  record({
+    area: "Keys",
+    name: "No key in any file, log or output of the run",
+    trigger: "every file of the run after bb stopped, every CLI output, the gateway's log",
+    ok: found.length === 0,
+    details:
+      found.length > 0
+        ? `leaked: ${[...new Set(found)].join(", ")}`
+        : `scanned ${files.length - stored.length} files (data directory, temporary HOME, bb's logs incl. shutdown), ${outputs.length} CLI outputs and ${gateway?.requests.length ?? 0} gateway records for the keys as is, JSON-escaped and URL-encoded in ${(performance.now() - started).toFixed(0)} ms` +
+          (stored.length > 0 ? `; the settings key only in bb's secret store (mode 0600)` : ""),
   });
 }
 
@@ -614,23 +685,37 @@ async function checkNoLeaks(): Promise<void> {
 // Runs
 // ---------------------------------------------------------------------------
 
+/** Prepare the throwaway bb (the run owns it from here on, signals included), then start it. */
+async function launchBb(serverEnv?: Record<string, string>): Promise<ThrowawayBb> {
+  bb = await ThrowawayBb.prepare({
+    port,
+    version: bbVersion!,
+    appDir: values["bb-app"],
+    startTimeoutMs: startTimeoutSeconds * 1000,
+    ...(serverEnv !== undefined ? { serverEnv } : {}),
+    log,
+  });
+  work = bb.work;
+  await bb.launch();
+  return bb;
+}
+
 async function runMock(): Promise<void> {
   const settingsKey = `sk-livecheck-settings-${randomBytes(12).toString("hex")}`;
   const fileKey = `sk-livecheck-file-${randomBytes(12).toString("hex")}`;
-  redactor.add(settingsKey, "<settings key>");
-  redactor.add(fileKey, "<file key>");
+  redactor.addKey(settingsKey, "<settings key>");
+  redactor.addKey(fileKey, "<file key>");
   gateway = await startGateway({
     apiKeys: [settingsKey, fileKey],
-    // About 1 s per 95 s chunk; the first chunk is slowest, so answers come back out of order.
-    voiceDelayMs: ({ name, seconds }) => 100 + 8 * seconds + (name === "chunk-001.wav" ? 700 : 0),
+    // About 1 s per 95 s chunk; chunk-001 waits for a later chunk (gateway.holdFirstChunk).
+    voiceDelayMs: ({ seconds }) => 100 + 8 * seconds,
   });
   log(`mock gateway on ${gateway.baseUrl}`);
+  await launchBb();
   log("building recordings");
   const short = shortRecordings();
   const long = await longRecordings();
-  bb = await ThrowawayBb.start({ port, version: bbVersion!, appDir: values["bb-app"], log });
-  work = bb.work;
-  const dir = join(work, "recordings");
+  const dir = join(work!, "recordings");
   const files = new Map([...short, ...long].map((recording) => [recording.id, { recording, path: writeRecording(dir, recording) }]));
 
   await installPlugin();
@@ -676,32 +761,26 @@ async function runMock(): Promise<void> {
     assert(gateway!.problems.length === 0, gateway!.problems.join("; "));
     return { ok: true, details: `${gateway!.requests.length} requests` };
   });
-  await checkNoLeaks();
+  await collectLeakOutputs();
 }
 
 async function runLive(): Promise<void> {
   const credentials = await liveCredentials(values["env-file"]);
   checkUpstream(credentials.baseUrl, port);
   const upstream = new URL(credentials.baseUrl);
-  redactor.add(credentials.apiKey, "<api key>");
+  // Refuses a key too short for the leak scan to find, instead of skipping it.
+  redactor.addKey(credentials.apiKey, "<api key>");
   redactor.add(credentials.baseUrl, "<gateway>");
   redactor.add(upstream.origin, "<gateway>");
   redactor.add(upstream.host, "<gateway host>");
-  redactor.add(upstream.hostname, "<gateway host>");
+  if (!redactor.add(upstream.hostname, "<gateway host>")) notes.push("the gateway's host name is too short to search for in the outputs");
   gateway = await startGateway({ apiKeys: [credentials.apiKey], upstream: credentials.baseUrl });
   log(`recording proxy on ${gateway.baseUrl} (credentials from ${credentials.origin})`);
+  // Only the URL and the key reach the throwaway bb, as the server environment; the URL is the local proxy.
+  await launchBb({ AI_GATEWAY_BASE_URL: gateway.baseUrl, AI_GATEWAY_API_KEY: credentials.apiKey });
   const short = shortRecordings().filter((recording) => LIVE_SHORT.has(recording.id));
   const long = values["long-voice"] ? await longRecordings(new Set(["long-webm-opus"])) : [];
-  // Only the URL and the key reach the throwaway bb, as the server environment; the URL is the local proxy.
-  bb = await ThrowawayBb.start({
-    port,
-    version: bbVersion!,
-    appDir: values["bb-app"],
-    serverEnv: { AI_GATEWAY_BASE_URL: gateway.baseUrl, AI_GATEWAY_API_KEY: credentials.apiKey },
-    log,
-  });
-  work = bb.work;
-  const dir = join(work, "recordings");
+  const dir = join(work!, "recordings");
 
   await installPlugin();
   await check("Credentials", "Gateway URL and key from the bb server environment", "AI_GATEWAY_BASE_URL / AI_GATEWAY_API_KEY", async () => {
@@ -726,23 +805,40 @@ async function runLive(): Promise<void> {
     assert(gateway!.problems.length === 0, gateway!.problems.join("; "));
     return { ok: true, details: `${gateway!.requests.length} requests` };
   });
-  await checkNoLeaks();
+  await collectLeakOutputs();
 }
 
 // ---------------------------------------------------------------------------
 
+const keepRunning = values.keep && mode === "mock";
 let exiting = false;
-async function cleanup(): Promise<boolean> {
+
+/**
+ * Stop bb (unless --keep), delete its files and close the gateway.
+ * Unconditional: every step runs even when another one fails, and it is
+ * safe to call twice (stop() is idempotent).
+ */
+async function teardown(): Promise<boolean> {
   let stopped = true;
   if (bb !== null) {
-    if (values.keep && mode === "mock") {
+    if (keepRunning) {
       log(`bb is still running on ${bb.base} (data in ${bb.work}); the mock gateway ends with this run`);
       // A clean environment: BB_CLI would re-exec into the working bb's CLI.
       log(`stop it with: env -i PATH="$PATH" HOME=${bb.home} ${process.execPath} ${join(bb.app, "dist", "bb-app.js")} stop --data-dir ${bb.dataDir}`);
+    } else {
+      try {
+        stopped = await bb.stop();
+      } catch {
+        stopped = false;
+      }
+      try {
+        bb.remove();
+      } catch {}
     }
-    else stopped = await bb.stop();
   }
-  await gateway?.close();
+  try {
+    await gateway?.close();
+  } catch {}
   return stopped;
 }
 
@@ -751,58 +847,88 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
     if (exiting) return;
     exiting = true;
     log(`${signal}: stopping the throwaway bb`);
-    void cleanup().finally(() => process.exit(signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 129));
+    void teardown().finally(() => process.exit(signal === "SIGINT" ? 130 : signal === "SIGTERM" ? 143 : 129));
   });
 }
 
 // A report or log tail of an earlier run must not pass for this one.
-for (const file of ["report.md", "report.json", "bb-log-tail.txt"]) rmSync(join(values.out, file), { force: true });
+for (const file of ["report.md", "report.json", "bb-log-tail.txt"]) {
+  try {
+    rmSync(join(values.out, file), { force: true });
+  } catch {}
+}
 
 try {
-  if (mode === "mock") await runMock();
-  else await runLive();
-  const launched = bb as ThrowawayBb | null;
-  if (launched?.launcherExited != null) problems.push(`the bb launcher exited during the check (${launched.launcherExited})`);
-} catch (error) {
-  // The message only: a stack names paths of this machine.
-  problems.push(`aborted: ${error instanceof Error ? error.message : String(error)}`);
-  console.error(error);
-} finally {
-  // For a failed run, keep the end of bb's own log next to the report (CI uploads it).
-  if (bb !== null && (problems.length > 0 || checks.some((item) => !item.ok))) {
-    mkdirSync(values.out, { recursive: true });
-    // Keys redacted; the machine's name too (bb names its machine after the host).
-    const host = hostname();
-    const raw = redactor.redact((bb as ThrowawayBb).logTails(150, PLUGIN_ID));
-    const tails = host.length >= 4 ? raw.split(host).join("<hostname>") : raw;
-    writeFileSync(join(values.out, "bb-log-tail.txt"), tails + "\n");
+  try {
+    if (mode === "mock") await runMock();
+    else await runLive();
+    const launched = bb as ThrowawayBb | null;
+    if (launched?.launcherExited != null) problems.push(`the bb launcher exited during the check (${launched.launcherExited})`);
+  } catch (error) {
+    // The message only: a stack names paths of this machine.
+    problems.push(`aborted: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(error);
   }
-  if (!(await cleanup())) problems.push("the throwaway bb did not stop");
+  const owned = bb as ThrowawayBb | null;
+  if (owned !== null && !exiting) {
+    // bb stops first and keeps its files: the scan sees its shutdown output too.
+    if (keepRunning) notes.push("--keep: bb is still running, so its shutdown output was not scanned");
+    else if (!(await owned.stop())) problems.push("the throwaway bb did not stop");
+    try {
+      scanForLeaks();
+    } catch (error) {
+      problems.push(`the leak scan failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (problems.length > 0 || checks.some((item) => !item.ok)) {
+      try {
+        // For a failed run, the end of bb's own logs next to the report (CI uploads it), keys and
+        // the machine's name redacted (bb names its machine after the host).
+        const host = hostname();
+        const raw = redactor.redact(owned.logTails(150, PLUGIN_ID));
+        mkdirSync(values.out, { recursive: true });
+        writeFileSync(join(values.out, "bb-log-tail.txt"), (host.length >= 4 ? raw.split(host).join("<hostname>") : raw) + "\n");
+      } catch (error) {
+        problems.push(`could not keep bb's log tail: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+} finally {
+  if (!(await teardown())) problems.push("the throwaway bb did not stop");
 }
 
-const report = renderReport({
-  mode,
-  bbVersion,
-  pluginVersion: pkg.version,
-  checks,
-  problems: problems.map((problem) => redactor.redact(problem)),
-  notes: [...new Set(notes)].map((note) => redactor.redact(note)),
-  gateway,
-  startedAt,
-  options: { longVoice: values["long-voice"] },
-});
-let markdown = report.markdown;
-let json = JSON.stringify(report.json);
-const leaked = [...redactor.find(markdown), ...redactor.find(json)];
-if (leaked.length > 0) {
-  // Never write a secret; the run fails instead.
-  markdown = redactor.redact(markdown) + `\n**Failed**: the report contained ${[...new Set(leaked)].join(", ")} (redacted).\n`;
-  json = redactor.redact(json);
+// A signal is handling the exit; nothing more to report.
+if (exiting) await new Promise(() => {});
+
+let passed = false;
+try {
+  const report = renderReport({
+    mode,
+    bbVersion,
+    pluginVersion: pkg.version,
+    checks,
+    problems: problems.map((problem) => redactor.redact(problem)),
+    notes: [...new Set(notes)].map((note) => redactor.redact(note)),
+    gateway,
+    startedAt,
+    options: { longVoice: values["long-voice"] },
+  });
+  let markdown = report.markdown;
+  let json = JSON.stringify(report.json);
+  const leaked = [...redactor.find(markdown), ...redactor.find(json)];
+  if (leaked.length > 0) {
+    // Never write a secret; the run fails instead.
+    markdown = redactor.redact(markdown) + `\n**Failed**: the report contained ${[...new Set(leaked)].join(", ")} (redacted).\n`;
+    json = redactor.redact(json);
+  }
+  const parsedJson = JSON.parse(json) as Record<string, unknown>;
+  if (leaked.length > 0) parsedJson.passed = false;
+  passed = parsedJson.passed === true;
+  console.log("\n" + markdown);
+  writeReport(values.out, markdown, parsedJson);
+  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, markdown);
+  log(`report: ${join(values.out, "report.md")}`);
+} catch (error) {
+  passed = false;
+  console.error(`[livecheck] could not write the report: ${redactor.redact(error instanceof Error ? error.message : String(error))}`);
 }
-const parsedJson = JSON.parse(json) as Record<string, unknown>;
-if (leaked.length > 0) parsedJson.passed = false;
-writeReport(values.out, markdown, parsedJson);
-if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, markdown);
-console.log("\n" + markdown);
-log(`report: ${join(values.out, "report.md")}`);
-process.exit(parsedJson.passed === true && !exiting ? 0 : 1);
+process.exit(passed ? 0 : 1);

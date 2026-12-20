@@ -72,9 +72,11 @@ to a gateway, also run the live mode against the real gateway
 recording) and put only a sanitized summary in the pull request.
 
 CI (`.github/workflows/ci.yml`) is the gate on every pull request: job
-`check`, and job `livecheck` (mock mode), which keeps one pull-request comment
-with the report. A version that reaches `main` is tagged `vX.Y.Z` with a
-GitHub release from `CHANGELOG.md` (`docs/RELEASE.md`).
+`check` (tests with `BB_PERF_STRICT=1`), and job `livecheck` (mock mode,
+read-only); `livecheck-comment` keeps one pull-request comment with its
+report without running the pull request's code. A version that reaches
+`main` is tagged `vX.Y.Z` on the tested commit with a GitHub release from
+`CHANGELOG.md` (`docs/RELEASE.md`).
 
 ## Test determinism
 

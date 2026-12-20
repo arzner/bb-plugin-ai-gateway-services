@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { checkUpstream, liveCredentials } from "../../tools/livecheck/credentials.js";
 import { checkChunks, parseTranscript, type Recording } from "../../tools/livecheck/recordings.js";
 import { overBudget, Redactor, renderReport, type Check } from "../../tools/livecheck/report.js";
-import { checkPort, isolatedEnv } from "../../tools/livecheck/throwaway-bb.js";
+import { checkPort, isolatedEnv, which } from "../../tools/livecheck/throwaway-bb.js";
 
 function longRecording(overrides: Partial<Recording> = {}): Recording {
   return {
@@ -70,10 +70,26 @@ describe("budgets, redaction and the report", () => {
     const redactor = new Redactor();
     redactor.add("gateway.example.com", "<host>");
     redactor.add("https://gateway.example.com/v1", "<gateway>");
-    redactor.add("sk-secret-123", "<key>");
-    redactor.add("", "<empty>");
+    redactor.addKey("sk-secret-123", "<key>");
+    expect(redactor.add("gw", "<short>")).toBe(false);
     expect(redactor.redact("POST https://gateway.example.com/v1/x on gateway.example.com with sk-secret-123")).toBe("POST <gateway>/x on <host> with <key>");
     expect(redactor.find("Bearer sk-secret-123")).toEqual(["<key>"]);
+  });
+
+  it("finds a key JSON-escaped, URL-encoded and in raw bytes", () => {
+    const key = 'sk-a"b\\c/d+e=f&g';
+    const redactor = new Redactor();
+    redactor.addKey(key, "<key>");
+    expect(redactor.find(JSON.stringify({ token: key }))).toEqual(["<key>"]);
+    expect(redactor.find(`https://x.invalid/?key=${encodeURIComponent(key)}`)).toEqual(["<key>"]);
+    expect(redactor.findInBytes(Buffer.concat([Buffer.from([0, 255, 1]), Buffer.from(`Authorization: Bearer ${key}`)]))).toEqual(["<key>"]);
+    expect(redactor.redact(JSON.stringify({ token: key }))).toBe('{"token":"<key>"}');
+    expect(redactor.find("sk-a b c")).toEqual([]);
+  });
+
+  it("refuses a key too short to be found reliably instead of skipping it", () => {
+    expect(() => new Redactor().addKey("sk-1234", "<api key>")).toThrow(/at least 8/u);
+    expect(() => new Redactor().addKey("sk-12345", "<api key>")).not.toThrow();
   });
 
   it("renders a table and fails when a check failed or something was not checked", () => {
@@ -101,6 +117,19 @@ describe("the throwaway bb's isolation", () => {
     expect(() => checkPort("38886")).toThrow(/bb you work in/u);
     expect(() => checkPort("38885")).toThrow(/bb you work in/u);
     expect(() => checkPort("80")).toThrow(/invalid/u);
+  });
+
+  it("finds an executable on a PATH, as the title check's preflight for pi does", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "aigws-which-"));
+    try {
+      await writeFile(path.join(dir, "pi"), "#!/bin/sh\n");
+      expect(which("pi", dir)).toBeNull();
+      await chmod(path.join(dir, "pi"), 0o755);
+      expect(which("pi", ["/nonexistent", dir].join(path.delimiter))).toBe(path.join(dir, "pi"));
+      expect(which("pi", "/nonexistent")).toBeNull();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it("passes only an allow-list of variables and points everything at the fake HOME", () => {

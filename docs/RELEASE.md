@@ -28,21 +28,26 @@ section. The bb marketplace lists the plugin from these tags.
    see [LIVECHECK.md](LIVECHECK.md). Put only a sanitized summary of its
    `report.md` into the pull request: no URLs, host names or keys (the report
    contains none, but check before pasting).
-5. CI must be green: `check`, and `livecheck`, which keeps a comment with the
-   mock report on the pull request.
+5. CI must be green: `check` and `livecheck`; `livecheck-comment` keeps a
+   comment with the mock report on the pull request.
 
 ## After the merge
 
 The maintainer squash-merges. On the push to `main` the `release` job runs
-after `check` and `livecheck` passed for that commit:
+after `check` and `livecheck` passed for that commit, and only ever releases
+that commit:
 
-- it creates the annotated tag `vX.Y.Z` on the merge commit, or accepts an
-  existing tag on an ancestor whose `package.json` has the same version;
-- it creates the GitHub release with the changelog section, unless it exists.
+- when the version's GitHub release exists already, it does nothing (later
+  pushes with the same version publish nothing);
+- otherwise it creates the annotated tag `vX.Y.Z` on the tested commit, or
+  accepts an existing tag only when it points at that same commit (a tag on
+  any other commit fails the job: check that commit and release it by hand,
+  or bump the version);
+- it creates the GitHub release with the changelog section of the tested
+  commit.
 
-Re-running the job is safe: it creates only what is missing. A version that
-is already tagged needs no new release; bump the version for every change
-that should reach users.
+Re-running the job is safe. Bump the version for every change that should
+reach users.
 
 ## Settings only the maintainer can change
 

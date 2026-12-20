@@ -82,6 +82,12 @@ export interface Gateway {
   hangingModels: Set<string>;
   /** Mock: the gateway host has no FFmpeg, so only WAV uploads can be transcribed. */
   withoutFfmpeg: boolean;
+  /**
+   * Mock: hold the answer to `chunk-001.wav` until a later chunk has been
+   * answered (at most 30 s), so a split recording is always answered out of
+   * order and only a correct join yields an ordered transcript.
+   */
+  holdFirstChunk: boolean;
   /** Mock: the next transcription answers with this instead (after the form checks). */
   inject(reply: InjectedReply): void;
   /** Mock: when the next transcription arrives, another client takes one slot for `ms`. */
@@ -160,6 +166,11 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
   let inFlight = 0;
   let open = 0;
   let occupyNext: number | null = null;
+  let holding = false;
+  /** A later chunk was answered since holding began: chunk-001 need not wait (it may come late, after a 503). */
+  let laterChunkSeen = false;
+  /** Wakes held first chunks once a later chunk was answered. */
+  let laterChunkAnswered: Array<() => void> = [];
   let nextId = 1;
   const replies = { title: 0, commit: 0, other: 0 };
 
@@ -171,6 +182,13 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
     maxOpen: 0,
     hangingModels: new Set(),
     withoutFfmpeg: false,
+    get holdFirstChunk() {
+      return holding;
+    },
+    set holdFirstChunk(on: boolean) {
+      holding = on;
+      laterChunkSeen = false;
+    },
     inject(reply) {
       injected.push(reply);
     },
@@ -288,7 +306,22 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
       gateway.maxInFlight = Math.max(gateway.maxInFlight, inFlight);
       let closed: boolean;
       try {
-        closed = await waitOrClose(res, voiceDelayMs({ name: file.name, seconds: seconds ?? 0 }));
+        closed = false;
+        if (file.name === "chunk-001.wav" && holding && !laterChunkSeen) {
+          closed = await new Promise<boolean>((resolve) => {
+            const timer = setTimeout(() => resolve(false), 30_000);
+            laterChunkAnswered.push(() => {
+              clearTimeout(timer);
+              resolve(false);
+            });
+            res.on("close", () => {
+              if (res.writableEnded) return;
+              clearTimeout(timer);
+              resolve(true);
+            });
+          });
+        }
+        if (!closed) closed = await waitOrClose(res, voiceDelayMs({ name: file.name, seconds: seconds ?? 0 }));
       } finally {
         inFlight -= 1;
       }
@@ -298,6 +331,12 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
       }
       const text = `[${file.name} ${(seconds ?? 0).toFixed(2)}s]`;
       finish(200, text);
+      if (/^chunk-\d{3}\.wav$/u.test(file.name) && file.name !== "chunk-001.wav") {
+        if (holding) laterChunkSeen = true;
+        const waiting = laterChunkAnswered;
+        laterChunkAnswered = [];
+        for (const wake of waiting) wake();
+      }
       if (format === "text") {
         res.writeHead(200, { "content-type": "text/plain" });
         res.end(text);

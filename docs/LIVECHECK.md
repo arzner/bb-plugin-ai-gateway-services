@@ -8,8 +8,10 @@ the live check proves the plugin works in bb, through bb's own code paths and
 time budgets.
 
 CI runs it in mock mode on every pull request and push to `main` (job
-`livecheck`, a required gate). Run the live mode yourself before opening a
-pull request that changes how the plugin talks to a gateway.
+`livecheck`, read-only, uploads the report as an artifact); job
+`livecheck-comment` posts that report as one pull-request comment without
+checking out or running the pull request's code. Run the live mode yourself
+before opening a pull request that changes how the plugin talks to a gateway.
 
 ## Usage
 
@@ -28,7 +30,8 @@ npm run livecheck -- --mode live --env-file <file> --long-voice
 | `--bb-version <v>` | bb version to run (default: `engines.bb` in `package.json`). |
 | `--bb-app <dir>` | Use this unpacked `bb-app` package instead of downloading one. |
 | `--out <dir>` | Report directory (default `livecheck-report`). |
-| `--keep` | Mock mode: leave the throwaway bb running (the command to stop it is printed). |
+| `--keep` | Mock mode: leave the throwaway bb running (the command to stop it is printed); its shutdown output is then not scanned for keys. |
+| `--start-timeout <s>` | How long bb may take to answer after the launch (default `120`). |
 
 Exit code `0`: every check passed. `1`: a check failed or something could
 not be checked. Both write `report.md` (the pull request summary) and
@@ -51,7 +54,9 @@ The live check never touches the bb you work in.
   port stops the run with a hint to pass `--port`.
 - bb itself: `bb-app` of the targeted version is taken from the global npm
   install when the versions match, else downloaded once into
-  `~/.cache/bb-plugin-ai-gateway-services/bb-app-<version>`. It runs with
+  `~/.cache/bb-plugin-ai-gateway-services/bb-app-<version>`. npm runs with the
+  same allow-listed environment, its own HOME and npm cache inside that
+  directory (no real `~/.npmrc`) and piped output. bb runs with
   `--bundled --no-in-app-updates` and a temporary data directory.
 - Environment: every bb process gets an allow-list of variables (`PATH`,
   locale, `TMPDIR`, ...): no `BB_*`, no provider or gateway keys, no `XDG_*`,
@@ -64,9 +69,13 @@ The live check never touches the bb you work in.
   The proxy forwards only the three gateway endpoints, only with that key,
   never follows redirects, and keeps the real URL inside the live check
   process. The report never contains the key, the gateway's URL or host name.
-- Cleanup: the throwaway bb (its whole process group) is stopped on exit and
-  on `SIGINT`/`SIGTERM`/`SIGHUP`; the temporary home is always deleted, the
-  data directory once bb has stopped.
+- Cleanup: the run owns the throwaway bb from the moment its work directory
+  exists, before bb starts. bb (its whole process group) is stopped on every
+  exit path: a failed or timed-out start, a failed check, a failed leak scan
+  or log copy, a report that cannot be written, and `SIGINT`/`SIGTERM`/
+  `SIGHUP` while waiting for bb. The temporary home is always deleted, the
+  rest once bb has stopped. `tests/livecheck/lifecycle.test.ts` proves it with
+  a fake bb-app: no process is left on the ports in any of these cases.
 
 ## What it checks
 
@@ -78,11 +87,18 @@ The live check never touches the bb you work in.
 | Voice | `bb voice transcribe <file> --type <mime>`: every short fixture of `tests/fixtures` (WebM/Opus, WebM/PCM, MP4/Opus, Ogg/Opus, fragmented MP4/AAC, M4A/AAC, ADTS AAC, MP3, WAV) is sent whole; Ogg/Vorbis is refused before any request with a clear message. 5-minute recordings in WebM/Opus, Ogg/Opus, fragmented MP4/AAC, M4A/AAC, WAV, MP3 and ADTS AAC, built in memory from the fixtures' packets on a known schedule of pauses: every chunk is a WAV of at most 110 s, the chunks cover the whole recording, every cut is in a pause, and the transcript is in order although the mock answers the first chunk last. Live: four short formats, and one 5-minute WebM/Opus recording with `--long-voice`. |
 | Text | `bb settings ai-services test thread-title\|commit-message` (bb's sample prompts and bb's own duration); the title bb gives a new thread (`bb thread spawn` without `--title`); the message of a real commit (`bb environment commit`), checked in `git log`. Mock: also with the first text model hanging, so the second one answers. The gateway must see `stream: false`, `store: false` and `reasoning.effort: "none"`. |
 | Resilience | Mock: a `413` on a whole recording (split and retried as WAV), `429` with `Retry-After: 1` (retried after a second), `503 busy` while another client holds a slot during a 5-minute recording (retried), a gateway without FFmpeg (`503 Codex transcription requires FFmpeg` for WebM, Ogg and MP4; the plugin must send WAV instead and not retry that answer; issue #11), and never more than 2 transcription requests open at once. |
-| Keys | The keys never appear in any CLI output (status, settings, `bb plugin config`, `bb plugin logs`, ...), any bb log file, or the report. |
+| Keys | After bb has stopped (so its shutdown output counts) and before anything is deleted: no key, as is, JSON-escaped or URL-encoded, in any file of the run (data directory, temporary HOME, bb's logs, the demo repository, the recordings), any CLI output (status, settings, `bb plugin config`, `bb plugin logs`, ...), the gateway's request log, or the report. The one exception is bb's own store for secret settings (`data/plugins/ai-gateway-services/secrets/`), which must be mode `0600`. Live mode refuses a key shorter than 8 characters, which the scan could not find reliably. |
 
 The new thread for the title check uses the `pi` provider with an explicit
-model: bb names the thread while it prepares it, and since no `pi` binary is
-installed (none on CI runners), no agent ever runs.
+model: bb names the thread while it prepares it. The check refuses to run when
+a `pi` binary is on the throwaway bb's `PATH`, and passes only when the thread
+then fails to start, which proves that no agent ran.
+
+The 5-minute recordings prove the join: the mock answers `chunk-001.wav` only
+after a later chunk was answered, the check requires that, and the transcript
+must still list the chunks in order. The uploads the gateway decoded must be
+WAV chunks `chunk-001` ... `chunk-N`, each at most 110 s, together exactly the
+recording (live mode checks the same from the proxy's records).
 
 ### Budgets
 
@@ -92,8 +108,10 @@ A task fails when it uses more than 80 % of bb's budget (`8000 ms` for text,
 - `bb settings ai-services test`: bb's own task duration (`durationMs`).
 - Voice: the wall time of `bb voice transcribe`, CLI start-up and upload
   included, so an upper bound.
-- New thread title and real commit: at the gateway, from the first request
-  of the task to the answer.
+- New thread title and real commit: observed at the gateway, from the first
+  request of the task to the answer, and shown without a gate: the work bb
+  does before the first request and after the answer is not in it. bb's own
+  task time for the same code path is gated by the `ai-services test` rows.
 
 ### The mock gateway
 

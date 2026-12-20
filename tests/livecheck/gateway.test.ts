@@ -24,6 +24,11 @@ afterEach(async () => {
   }
 });
 
+/** Resolves once `predicate` holds; the test timeout catches a hang. */
+async function until(predicate: () => boolean): Promise<void> {
+  while (!predicate()) await new Promise((resolve) => setImmediate(resolve));
+}
+
 function wav(seconds: number): Blob {
   return new Blob([encodeWav(new Int16Array(Math.round(seconds * 16000))) as Uint8Array<ArrayBuffer>], { type: "audio/wav" });
 }
@@ -73,11 +78,40 @@ describe("mock gateway", () => {
   });
 
   it("answers 503 above two transcriptions in flight, counting another client's slot", async () => {
-    gateway = await startGateway({ apiKeys: [KEY], voiceDelayMs: () => 300 });
-    gateway.occupyOnNextRequest(1000);
-    const [first, second] = await Promise.all([transcribe(gateway.baseUrl, wav(1), "chunk-001.wav"), transcribe(gateway.baseUrl, wav(1), "chunk-002.wav")]);
-    expect([first.status, second.status].sort()).toEqual([200, 503]);
+    gateway = await startGateway({ apiKeys: [KEY], voiceDelayMs: ({ name }) => (name === "slow.wav" ? 60_000 : 0) });
+    gateway.occupyOnNextRequest(60_000);
+    const slow = transcribe(gateway.baseUrl, wav(1), "slow.wav").catch(() => null);
+    await until(() => gateway!.requests.some((request) => request.upload?.name === "slow.wav" && request.inFlight === 2));
+    const busy = await transcribe(gateway.baseUrl, wav(1), "busy.wav");
+    expect(busy.status).toBe(503);
+    expect(((await busy.json()) as { error: { message: string } }).error.message).toBe("Codex transcription is busy");
     expect(gateway.maxOpen).toBe(2);
+    await gateway.close();
+    await slow;
+  });
+
+  it("answers chunk-001 only after a later chunk when holding the first chunk", async () => {
+    gateway = await startGateway({ apiKeys: [KEY], voiceDelayMs: () => 0 });
+    gateway.holdFirstChunk = true;
+    const order: string[] = [];
+    const send = (name: string) => transcribe(gateway!.baseUrl, wav(1), name).then(() => order.push(name));
+    const first = send("chunk-001.wav");
+    await until(() => gateway!.requests.some((request) => request.upload?.name === "chunk-001.wav" && request.inFlight > 0));
+    await send("chunk-002.wav");
+    await first;
+    expect(order).toEqual(["chunk-002.wav", "chunk-001.wav"]);
+  });
+
+  it("does not hold chunk-001 when a later chunk was answered before it arrived (a 503 retry)", async () => {
+    gateway = await startGateway({ apiKeys: [KEY], voiceDelayMs: () => 0 });
+    gateway.holdFirstChunk = true;
+    expect((await transcribe(gateway.baseUrl, wav(1), "chunk-002.wav")).status).toBe(200);
+    // Held, it would wait 30 s for another later chunk.
+    const answered = await Promise.race([
+      transcribe(gateway.baseUrl, wav(1), "chunk-001.wav").then((response) => response.status),
+      new Promise<string>((resolve) => setTimeout(() => resolve("held"), 15_000).unref()),
+    ]);
+    expect(answered).toBe(200);
   });
 
   it("injects a reply once, with its headers", async () => {
@@ -114,8 +148,12 @@ describe("mock gateway", () => {
   it("lets a hanging model wait until the client gives up", async () => {
     gateway = await startGateway({ apiKeys: [KEY] });
     gateway.hangingModels.add("codex/gpt-6-luna");
-    await expect(respond(gateway.baseUrl, "codex/gpt-6-luna", "x", AbortSignal.timeout(200))).rejects.toThrow();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    const controller = new AbortController();
+    const reply = respond(gateway.baseUrl, "codex/gpt-6-luna", "x", controller.signal);
+    await until(() => gateway!.requests[0]?.text !== null && gateway!.requests[0]?.text !== undefined);
+    controller.abort();
+    await expect(reply).rejects.toThrow();
+    await until(() => gateway!.requests[0]!.aborted);
     expect(gateway.requests[0]).toMatchObject({ aborted: true, status: 499 });
   });
 });
