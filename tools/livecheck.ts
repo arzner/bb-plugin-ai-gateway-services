@@ -7,7 +7,7 @@
 //                       (AI_GATEWAY_* / OMNIROUTE_*); default: those variables
 //                       from the environment
 //   --long-voice        live: also send one 5-minute recording
-//   --port <n>          server port of the throwaway bb (default 39906; the host
+//   --port <n>          server port of the throwaway bb (default 39926; the host
 //                       daemon gets the next one). 38886/38887 are refused.
 //   --bb-version <v>    bb-app version (default: engines.bb of package.json)
 //   --bb-app <dir>      use this unpacked bb-app package instead of npm

@@ -64,7 +64,7 @@ npm run livecheck
 ```
 
 `npm run livecheck` installs the plugin into a throwaway bb (ports
-`39906`/`39907`, own data directory and HOME) and runs voice, thread titles
+`39926`/`39927`, own data directory and HOME) and runs voice, thread titles
 and commit messages through it against a mock gateway; see
 `docs/LIVECHECK.md`. Before a pull request that changes how the plugin talks
 to a gateway, also run the live mode against the real gateway

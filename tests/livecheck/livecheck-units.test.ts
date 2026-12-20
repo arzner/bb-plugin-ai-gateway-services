@@ -97,7 +97,7 @@ describe("budgets, redaction and the report", () => {
 
 describe("the throwaway bb's isolation", () => {
   it("refuses the working bb's ports and the host daemon port next to them", () => {
-    expect(checkPort("39906")).toBe(39906);
+    expect(checkPort("39926")).toBe(39926);
     expect(() => checkPort("38886")).toThrow(/bb you work in/u);
     expect(() => checkPort("38885")).toThrow(/bb you work in/u);
     expect(() => checkPort("80")).toThrow(/invalid/u);
@@ -120,7 +120,7 @@ describe("the throwaway bb's isolation", () => {
         NODE_OPTIONS: "--require /x.js",
         HOME: "/home/me",
       },
-      { home: "/tmp/fake", base: "http://127.0.0.1:39906", dataDir: "/tmp/data", hostDaemonPort: 39907, extra: { AI_GATEWAY_BASE_URL: "http://127.0.0.1:1/v1" } },
+      { home: "/tmp/fake", base: "http://127.0.0.1:39926", dataDir: "/tmp/data", hostDaemonPort: 39927, extra: { AI_GATEWAY_BASE_URL: "http://127.0.0.1:1/v1" } },
     );
     expect(env).toEqual({
       PATH: ["/usr/bin", "/opt/tools"].join(path.delimiter),
@@ -131,9 +131,9 @@ describe("the throwaway bb's isolation", () => {
       XDG_STATE_HOME: "/tmp/fake/.local/state",
       XDG_CACHE_HOME: "/tmp/fake/.cache",
       GIT_CONFIG_NOSYSTEM: "1",
-      BB_SERVER_URL: "http://127.0.0.1:39906",
+      BB_SERVER_URL: "http://127.0.0.1:39926",
       BB_DATA_DIR: "/tmp/data",
-      BB_HOST_DAEMON_PORT: "39907",
+      BB_HOST_DAEMON_PORT: "39927",
       BB_CLI_ERROR_LOG: "0",
       AI_GATEWAY_BASE_URL: "http://127.0.0.1:1/v1",
     });
@@ -178,8 +178,8 @@ describe("live credentials", () => {
   });
 
   it("refuses a gateway on a bb port of this machine", () => {
-    expect(() => checkUpstream("http://127.0.0.1:38886/v1", 39906)).toThrow(/a bb on this machine/u);
-    expect(() => checkUpstream("http://localhost:39907/v1", 39906)).toThrow(/a bb on this machine/u);
-    expect(() => checkUpstream("https://gateway.example.com/v1", 39906)).not.toThrow();
+    expect(() => checkUpstream("http://127.0.0.1:38886/v1", 39926)).toThrow(/a bb on this machine/u);
+    expect(() => checkUpstream("http://localhost:39927/v1", 39926)).toThrow(/a bb on this machine/u);
+    expect(() => checkUpstream("https://gateway.example.com/v1", 39926)).not.toThrow();
   });
 });

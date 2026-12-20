@@ -24,7 +24,7 @@ npm run livecheck -- --mode live --env-file <file> --long-voice
 | `--mode mock\|live` | `mock` (default): a local OmniRoute mock. `live`: the real gateway. |
 | `--env-file <path>` | Live mode: a dotenv file with the gateway URL and key (`AI_GATEWAY_BASE_URL` + `AI_GATEWAY_API_KEY`, `OMNIROUTE_*`, or the plugin's other URL rules). Same checks as the plugin's runtime env file: a regular file owned by you with mode `0600` or `0400`, not a symlink. Without it, `AI_GATEWAY_*` and `OMNIROUTE_*` from your environment are used. |
 | `--long-voice` | Live mode: also send one 5-minute recording (4 chunks). |
-| `--port <n>` | Server port of the throwaway bb (default `39906`; the host daemon gets the next port). |
+| `--port <n>` | Server port of the throwaway bb (default `39926`; the host daemon gets the next port). |
 | `--bb-version <v>` | bb version to run (default: `engines.bb` in `package.json`). |
 | `--bb-app <dir>` | Use this unpacked `bb-app` package instead of downloading one. |
 | `--out <dir>` | Report directory (default `livecheck-report`). |
@@ -43,8 +43,10 @@ sockets, so run it outside a command sandbox.
 
 The live check never touches the bb you work in.
 
-- Ports: the throwaway bb listens on `39906` (host daemon `39907`), so it can
-  run next to `bb-plugin-i18n`'s live check (`39886`/`39887`). Ports `38886`
+- Ports: the throwaway bb listens on `39926` (host daemon `39927`), so it can
+  run at the same time as the live checks of `bb-plugin-i18n`
+  (`39886`/`39887`, `39890`) and `bb-plugin-ai-gateway-usage`
+  (`39906`/`39907`). Ports `38886`
   and `38887` (the working bb) are refused, also through `--port`, and a busy
   port stops the run with a hint to pass `--port`.
 - bb itself: `bb-app` of the targeted version is taken from the global npm

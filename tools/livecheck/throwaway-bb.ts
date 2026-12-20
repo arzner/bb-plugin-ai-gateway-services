@@ -11,8 +11,12 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 /** Server and host daemon ports of the bb you work in. Nothing here may touch them. */
 export const LIVE_PORTS: ReadonlySet<number> = new Set([38886, 38887]);
-/** Default server port; the host daemon gets the next one. `bb-plugin-i18n` uses 39886/39887. */
-export const DEFAULT_PORT = 39906;
+/**
+ * Default server port; the host daemon gets the next one. Other live checks
+ * on the same machine: `bb-plugin-i18n` 39886/39887 (and 39890),
+ * `bb-plugin-ai-gateway-usage` 39906/39907.
+ */
+export const DEFAULT_PORT = 39926;
 const CACHE_NAME = "bb-plugin-ai-gateway-services";
 
 /** Refuses ports of the working bb and anything outside 1024..65534 (the host daemon takes port + 1). */
