@@ -21,4 +21,6 @@ jobs:
       - name: Install the bb CLI the plugin targets
         run: npm install -g bb-app@0.52.0 --no-audit --no-fund
       - run: npm run build
+      - name: Every bundled package is in THIRD_PARTY_NOTICES.md
+        run: node scripts/bundle-inventory.mjs dist/server.js.map --check THIRD_PARTY_NOTICES.md
       - run: bb plugin publish --check

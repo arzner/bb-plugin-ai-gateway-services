@@ -109,33 +109,121 @@ To match built-in `provider-codex` quality and stay well inside BB's `8000 ms` t
 
 ## 4. Zero-Dependency Multi-Minute Voice Pipeline (Embedded WASM, Zero `ffmpeg`)
 
-To ensure a 5-minute (`300 s`) or 10-minute (`600 s`) voice note succeeds reliably on every OS and architecture (`Linux x86_64/arm64`, `macOS`, `Windows`) **without** installing system `ffmpeg` or native `.node` addons:
+To ensure a 5-minute (`300 s`) or 10-minute (`600 s`) voice note succeeds reliably on every OS and architecture (`Linux x86_64/arm64`, `macOS`, `Windows`) **without** installing system `ffmpeg` or native `.node` addons, the plugin carries its own audio library in `src/audio/`. Everything it needs is bundled into `dist/server.js` by `bb plugin build`: no files are loaded at runtime, there are no native addons, and the bundle imports nothing but Node built-ins.
 
 ### 4.1 Fast-Path vs Chunked-Path Decision
 
-1. **Fast path (`0 ms` decoding overhead for normal dictation)**:
-   - Typical `MediaRecorder` Opus/AAC bitrates in browsers are `24–64 kbps` (`~180–480 KB` per minute). A file under the conservative fast-path byte threshold (e.g. `<= 380 KB` for compressed `webm`/`ogg`/`mp4`, or `<= 105 s` calculated directly from WAV header bytes for `audio/wav`) cannot exceed `120 s` and is sent directly in a single request without invoking WASM decoding.
-   - Even if a low-bitrate recording above `120 s` slips under the byte heuristic and the gateway returns `HTTP 413` (`exceeds 120 seconds`), the plugin automatically catches `413` and falls through to the **WASM Silence-Splitting Pipeline** on the same in-memory `ArrayBuffer`!
+`await planTranscription(bytes, { mimeType, signal })` (`src/audio/fast-path.ts`) decides per recording without decoding a single packet. It walks the container in slices of about 15 ms and stops as soon as the answer is known:
 
-2. **WASM Silence-Splitting Pipeline (for recordings `> ~105 s` or on `413` fallback)**:
-   - **Embedded WASM Decoder**:
-     Implemented either as a tiny self-contained Rust → `wasm32-unknown-unknown` module (or pure-JS container demuxers + embedded WASM `libopus` / AAC decoders) bundled directly inside `dist/` with zero external runtime downloads and zero host binaries.
-     Supported inputs cover 100% of BB `MediaRecorder` and CLI formats:
-     - `audio/webm` / Matroska (`Opus`, `PCM`)
-     - `audio/mp4` / `audio/x-m4a` (`AAC`, `Opus`)
-     - `audio/ogg` (`Opus`, `Vorbis`)
-     - `audio/wav` / `audio/wave` (`PCM` 16/24/32-bit float/int)
-     - `audio/mpeg` (`MP3`)
-   - **Downmix & Resample in Memory**:
-     Mix channels to mono and downsample to `16,000 Hz` (`Float32Array` -> `Int16Array`). A 5-minute (`300 s`) mono `16 kHz` `Int16Array` occupies only **`9.15 MiB` of RAM**!
-   - **Silence-Aware Split Point Search (No Mid-Word Cuts)**:
-     Target chunk duration: `95 s`, hard maximum chunk duration: `110 s` (safely below OmniRoute's `120 s` PCM ceiling).
-     For each cut boundary, scan `[cursor + 75 s, min(total, cursor + 110 s)]` in `50 ms` (`800`-sample) windows, compute RMS energy, and pick the midpoint of the lowest-energy silence run (`>= 250 ms` below adaptive noise floor, or global RMS minimum in `[85 s, 108 s]` if the speaker never paused).
-   - **44-Byte Standard RIFF/WAVE Wrapping**:
-     Wrap each `16 kHz` mono `Int16Array` slice in a 44-byte RIFF `audio/wav` header (`chunk-001.wav`, `chunk-002.wav`, …) — `<= 3.52 MB` per chunk.
-   - **Bounded-Concurrency Dispatch & Stitch**:
-     Transcribe chunks with max concurrency `2` (respecting the semaphore and `503` backoff), preserve chunk order, trim and join non-empty segment transcripts with a single space.
-     - *Timing budget*: A 5-minute (`300 s`) recording produces `3` WAV chunks (`~100 s` each). At `2` concurrent slots (`~2.5 s` per batch), total wall-clock time is **`~5–7 s`**, leaving `> 60 s` of headroom inside BB's `70 s` `voice` timeout.
+1. **Fast path (one request, no decoding)** when the recording is at most `105 s` long. The length comes from:
+   - `audio/wav`: the header (`parseWavHeader`: it walks chunk headers only). It is trusted only when the layout is unambiguous: a second `data` or `fmt ` chunk, on which readers disagree, makes the file `unsupported_format`.
+   - everything else: the packets' own durations, walked lazily until the walk passes `105 s` (Opus TOC bytes, AAC frame counts at the AudioSpecificConfig's core rate, MP3 frame headers, PCM block sizes), plus real timestamp gaps, less encoder priming, discard padding and Ogg end trimming, cut by an MP4 edit list (section 4.2). Codec frames come before container timestamps because `MediaRecorder` writes jittery capture timestamps (Chrome's 60 ms packets carry `trun` durations of 2822-2956 ticks instead of 2880).
+2. **Byte rule** only when packets do not reveal their length (MP3 in MP4 without sample durations, or more packets than the planning work budget allows): `<= 380 KiB` goes the fast path. Walking packets beats the byte rule in both directions: a 60 s recording at 64 kbps (480 KB) needs no splitting, and 120 s of Opus with DTX silence can be under 100 KB.
+3. **Unreadable recordings** get `path: "unsupported"` with the typed error and `canSplit: false`: nothing proves they are short, and they could not be split after a gateway `413`. This covers a container, codec, sample rate or layout the plugin does not decode (Vorbis, AAC Main/LTP/960-sample frames), a chained Ogg file, an unsupported MP4 edit list and an ambiguous WAV layout. Planning runs the same format and decoder-configuration checks as decoding, so `canSplit: true` means the decoder accepts the recording.
+4. Planning is cancellable: the signal is checked on every slice and before any plan is returned.
+5. A gateway `HTTP 413` (`exceeds 120 seconds`) on the fast path still falls through to the chunked path on the same bytes (transcription client, issue #2).
+
+Everything else takes the **chunked path**: `splitRecording` decodes, splits at pauses and returns WAV chunks.
+
+### 4.2 Decoding to 16 kHz Mono PCM (`src/audio/`)
+
+| Module | Role |
+| --- | --- |
+| `format.ts` | Container sniffing from magic bytes; the MIME type is only a hint (browsers label recordings loosely). |
+| `containers/webm.ts` | EBML / Matroska demuxer: unknown-size Segment and Clusters (MediaRecorder streams them), SimpleBlock and BlockGroup (signed `DiscardPadding`, spread over a laced block's frames), Xiph/EBML/fixed lacing, truncated tails, at most 64 tracks, codec identifiers of at most 32 bytes (checked before any conversion). Reads only the selected track's blocks. |
+| `containers/mp4.ts` | ISO BMFF demuxer: progressive (`stsz`/`stz2`, `stsc`, `stco`/`co64`, read entry by entry) and fragmented (`moof`/`traf`/`trun`, `trex` defaults per track, `default-base-is-moof`) layouts; `mp4a`+`esds` (QuickTime v1/v2 sound descriptions and `wave` included), `Opus`+`dOps`, MP3 in MP4. Sample-to-chunk runs must start at chunk 1, increase strictly, hold at least one sample and use the first sample description. Every sample must lie inside a media data payload (for a fragment: the `mdat` that follows it), and the samples together may not use more bytes than the file holds. Other tracks' runs are stepped over by their total size (arithmetically for default-size runs), bounded by the bytes present. Edit lists: an optional leading empty edit (silence) followed by exactly one edit at normal speed (priming and duration); other shapes, including an empty edit alone, are refused. |
+| `containers/ogg.ts` | Ogg Opus demuxer: a header-only pass finds the first Opus stream and refuses chained files; packets are then assembled lazily across pages, CRC-checked, with resync after junk. End trimming follows RFC 7845, section 4.4: on the end-of-stream page, the previous page's granule plus the samples completed since, minus the final granule, is dropped; an end position before the previous page is `corrupt`. Vorbis streams are `unsupported_codec`. |
+| `containers/mpeg.ts` | MP3 and ADTS AAC: `@ts-audio` reads the first 64 KiB after any ID3 tag for the format and the Xing/LAME tag; frames are then walked lazily, resynchronising on junk. |
+| `wav.ts` | RIFF/RF64/BW64 parsing (PCM 8/16/24/32-bit, IEEE float 32/64-bit, `WAVE_FORMAT_EXTENSIBLE`; streaming writers' placeholder sizes clamped to the bytes present; a second `data` or `fmt ` chunk refused, also behind an empty or oversized first `data` chunk; metadata after the data allowed) and the 44-byte RIFF writer. |
+| `codecs.ts` | Packet decoders: libopus (WebAssembly) decoding straight to 16 kHz with the header's output gain applied, `@ts-audio` AAC-LC (HE-AAC core) and MP3 Layer III in TypeScript, raw PCM. `checkDecoderConfig` refuses AAC object types other than LC/SBR/PS, 960-sample AAC frames and impossible Opus layouts, for planning and decoding alike. |
+| `timeline.ts` | The packets' timeline shared by planning and decoding: playable length, gaps, the work budget, and the sample-rate and channel limits. |
+| `resample.ts` | Streaming polyphase Kaiser-windowed sinc resampler (exact phases for rational ratios such as 160:441, 256 interpolated phases otherwise). At 48 kHz -> 16 kHz: flat to 6 kHz, -2.2 dB at 7 kHz, at least 48 dB down from 9 kHz. |
+| `decode.ts` | Orchestration: demux -> decode packet -> mix to mono -> drop priming and discard padding -> fill gaps -> resample -> `Int16Array`. |
+| `splitter.ts` | Silence analysis, cut search, `chunkToWav` (section 4.4). |
+
+Pipeline properties:
+
+- **Lazy, bounded input**: demuxers never collect packets; they yield the selected track's packets one at a time (and an empty step after skipping other data, so the consumer can yield and stop). A **work budget** of `2000` packets per second of the limit bounds what a hostile file can make the plugin walk (`212 000` while planning, `3.6 million` while decoding 30 minutes) without failing real recordings (Opus packets are 2.5 ms or longer, PCM blocks of 0.5 ms still fit), and nothing is allocated in proportion to a file's tables. Sample offsets outside the media data, overlapping sample tables, more than 64 tracks or a damaged count fail as `corrupt`.
+- **Streaming memory**: packets are views into the input; decoded blocks are mixed, resampled and converted immediately, so memory stays at 32 KB per second of output (`9.6 MB` for 5 minutes) whatever the source rate and channel count. Silence for gaps is checked against the length limit before anything is allocated for it.
+- **Format limits at the decoder boundary**: sample rates of `4-384 kHz` and `1-8` channels, for the container's values and for every rate a decoder reports (HE-AAC, MP3); anything else is `unsupported_codec` before a filter or buffer is sized from it. A container's float rate within `0.01 Hz` of an integer is rounded to it (`48000.001` -> `48000`); other fractional rates are refused.
+- **Timing**: a packet that starts more than `100 ms` after the previous one ended follows a real gap (WebM block timestamps, MP4 `tfdt`), which is filled with silence; smaller differences are capture jitter and ignored. Matroska `DiscardPadding` trims the end (positive) or start (negative) of its block, spread over the block's laced frames. Opus output gain (`OpusHead`, `dOps`) is applied before quantisation.
+- **Encoder priming** is removed the way browsers remove it (AAC edit lists, Opus pre-skip, the LAME tag). End trimming follows MP4 edit durations and Ogg Opus end granules exactly; LAME padding may cut at most `1 s`, since a larger cut means the tag is wrong. Decoding stops shortly after the end of an MP4 media edit. Decoded lengths match Chrome's `decodeAudioData` to within one sample for every fixture.
+- **Never blocks the BB server**: planning, decoding (gap silence included), silence analysis and WAV wrapping run in slices of about 15 ms with `setImmediate` yields in between; `signal` is checked on every slice. Measured from planning to the first timer tick after the last WAV chunk, the event loop is held for at most about 50 ms (section 4.6).
+- **Length limit**: `maxDurationSeconds` (default 30 minutes) applies to playable audio: it is checked against the WAV header before decoding, against the playable timeline while decoding, and against the output once every trim is done (`AudioDecodeError` code `too_long`), so a recording exactly at the limit passes. Output past the end of an MP4 edit is dropped as it arrives; while decoding, the output may exceed the limit by 0.5 s plus a known Ogg end trim. The work budget is separate.
+- **Typed errors** (`AudioDecodeError` with `unsupported_format`, `unsupported_codec`, `corrupt`, `too_long`, `empty`) carry messages that can be shown in BB's composer banner.
+
+Supported inputs:
+
+| MIME type | Container | Codecs |
+| --- | --- | --- |
+| `audio/webm`, `video/webm`, `audio/x-matroska` | Matroska | Opus, AAC, MP3, PCM (int LE/BE, float) |
+| `audio/mp4`, `audio/x-m4a`, `video/mp4` | ISO BMFF (progressive and fragmented) | AAC-LC (HE-AAC decodes its core), Opus, MP3 |
+| `audio/ogg`, `audio/opus`, `application/ogg` | Ogg (one logical stream; chained files are refused) | Opus |
+| `audio/wav`, `audio/wave`, `audio/x-wav` | RIFF / RF64 / BW64 (one `fmt ` and one `data` chunk) | PCM 8/16/24/32-bit, float 32/64-bit |
+| `audio/mpeg`, `audio/mp3` | MPEG audio | MP3 (MPEG-1/2/2.5 Layer III) |
+| `audio/aac` | ADTS | AAC-LC |
+
+Vorbis (Ogg or WebM) is not decoded: no browser `MediaRecorder` records it (Firefox records Opus in Ogg), and the available TypeScript decoder sizes its codebooks from header-declared counts before validating them. Such files are `unsupported_codec` and take the `unsupported` plan.
+
+### 4.3 Decoder Choice and License Audit
+
+Only MIT / BSD / Apache-2.0 / zlib code may be bundled. The inventory below is derived from the built output: `node scripts/bundle-inventory.mjs dist/server.js.map` lists every npm package whose code the source map attributes generated code to (packages esbuild tree-shook away entirely are listed in `sources` but contribute nothing, so they do not count). CI runs it with `--check THIRD_PARTY_NOTICES.md` after the build. The audio packages were inventoried from a build whose server entry imports `src/audio`; the plugin's own entry bundles them once the transcription client (issue #2) imports the library. Audited in December 2026:
+
+| Package (version) | License | Contains | Decision |
+| --- | --- | --- | --- |
+| `opus-decoder` (0.7.12) | MIT | libopus (BSD-3-Clause) and opusfile's stereo downmix (BSD-3-Clause), compiled to WebAssembly and embedded as a compressed string | **Used** for Opus: the reference decoder, decoding natively at 16 kHz. |
+| `@wasm-audio-decoders/common` (9.0.7) | MIT | Loader; puff inflater (zlib) as WebAssembly | Used (dependency of `opus-decoder`). |
+| `simple-yenc` (1.0.4) | MIT | yEnc decoding of the embedded module | Used (dependency). |
+| `@eshaz/web-worker` (1.2.2) | Apache-2.0 | Web Worker shim | Bundled through the loader, unused at runtime (the plugin decodes on the main thread with yields). |
+| `@ts-audio/aac` (0.3.0) | MIT (tables derived from PacketVideo, Apache-2.0) | AAC-LC decoder in TypeScript | **Used** for AAC: the only permissively licensed AAC decoder found. |
+| `@ts-audio/mp3` (0.3.0) | MIT (tables derived from PacketVideo, Apache-2.0) | MP3 Layer III decoder in TypeScript | **Used** for MP3. |
+| `@ts-audio/core` (0.3.0) | MIT | Shared IMDCT, bit readers, ID3 helpers | Used (peer dependency). |
+| `@ts-audio/ogg`, `@ts-audio/flac`, `@ts-audio/wav` (0.3.0) | MIT | Ogg, FLAC and WAV readers | Bundled through `@ts-audio/core`'s format registry, unused. |
+| `@ts-audio/vorbis` (0.3.0) | MIT | Vorbis decoder in TypeScript | Dropped: it allocates codebooks from header-declared counts before validating them, and no browser records Vorbis. Not bundled. |
+| `@ts-audio/opus` (0.3.0) | MIT | Opus decoder ported to TypeScript | Not used: libopus itself is the reference and faster. |
+| `mpg123-decoder` (1.0.3) | MIT wrapper | mpg123, **LGPL-2.1** | Rejected. |
+| `@wasm-audio-decoders/ogg-vorbis` (0.1.20), `ogg-opus-decoder` (1.7.5) | MIT wrappers | depend on `codec-parser`, **LGPL-3.0** | Rejected. |
+| `@wasm-audio-decoders/aac` (0.0.1) | "MIT" | FAAD2, **GPL-2.0** | Rejected. |
+| `@audio/decode-aac` (1.6.0) | **GPL-2.0** | FAAD2 | Rejected. |
+| FDK-AAC based packages | Fraunhofer FDK license | FDK-AAC | Rejected (not MIT/BSD/Apache/zlib). |
+
+`THIRD_PARTY_NOTICES.md` at the repository root carries the full texts every bundled component's license requires: the MIT permission notice with each copyright holder, libopus and opusfile (BSD-3-Clause), puff (zlib), the PacketVideo notice and the complete Apache License 2.0. It ships with the plugin's source, from which `bb` builds the installed bundle.
+
+**Quality**, measured against Chrome 159's `decodeAudioData` (FFmpeg) on the same bitstreams, sample by sample at the native rate: AAC-LC `138.6 dB` SNR, MP3 `128.3 dB`, Opus (libopus) `88.8 dB`, i.e. identical up to floating-point rounding. On the committed fixtures (`tests/fixtures/`), the tests compare the RMS level of every 20 ms window at 16 kHz with Chrome's, without time shift, in three bands of Chrome's level: within `0.5 dB` above `-40 dBFS` (speech; measured at most `0.23 dB`), within `1 dB` between `-60` and `-40 dBFS` (measured `0.07 dB`), and within `3 dB` below `-60 dBFS` (room noise around `-75 dBFS`; measured `1.24 dB`).
+
+**Bundle size**: the audio library adds about `298 KB` (minified) to `dist/server.js`, most of it the embedded libopus module.
+
+### 4.4 Silence-Aware Split Point Search (`splitter.ts`)
+
+OmniRoute rejects clips over `120 s`, so chunks target `95 s` and never exceed `110 s`; options asking for longer chunks are refused (`RangeError`), in `splitPcm` and `splitRecording` alike.
+
+1. Measure the RMS level of every `50 ms` (`800`-sample) window.
+2. **Noise floor**: the quietest `250 ms` of the recording, ignoring digital silence (below `-100 dBFS`, common at the start of a recording); fluent dictation may pause for only about one percent of the time, so a percentile would land in speech. **Speech level**: the 95th percentile. **Silence threshold**: floor + `0.25 x (speech - floor)`, clamped to `6..15 dB` above the floor. With less than `15 dB` between floor and speech nothing but digital silence counts as silence.
+3. For each cut, search `[cursor + 75 s, cursor + 110 s]`. A run of windows below the threshold qualifies when the whole run lasts at least `250 ms`. Its **core** (the windows within `6 dB` of the run's quietest one) ranks it and places the cut, so soft speech just under the threshold never drags a cut out of the pause, and a single window of digital silence inside a long pause does not disqualify the pause. The quietest core wins, and among cores within `3 dB` of it the one nearest the `95 s` target. The cut goes in the middle of the core.
+4. **Fallback** when the speaker never pauses for `250 ms`: the quietest `150 ms` (three windows) of the search range.
+5. A recording of at most `110 s` stays whole. Chunks are contiguous and cover every sample exactly once.
+6. Each chunk reports how its end was chosen (`silence`, `quietest`, `end`) and a `silent` flag when no window rises above the threshold (nothing to transcribe, or a speech model's hallucination). A chunk of digital silence only (a muted microphone) is always `silent`; steady audible input without contrast never is.
+
+### 4.5 WAV Wrapping & Bounded-Concurrency Dispatch
+
+- **44-byte RIFF/WAVE wrapping**: each `16 kHz` mono `Int16Array` slice gets the canonical 44-byte header (`chunk-001.wav`, `chunk-002.wav`, ...), at most `3.52 MB` per chunk. `splitRecording(bytes, options)` returns them in order with their start times.
+- **Dispatch & stitch** (transcription client, issue #2): transcribe chunks with max concurrency `2` (respecting the semaphore and `503` backoff), preserve chunk order, trim and join non-empty segment transcripts with a single space.
+
+### 4.6 Performance
+
+Plan, decode, split and wrap a 5-minute recording (tests in `tests/audio/pipeline.test.ts` print these numbers; development machine, Node 24). The stall is the longest time the event loop was held, measured from the start of planning to the first timer tick after the last WAV chunk:
+
+| Recording | Size | Time | Longest stall |
+| --- | --- | --- | --- |
+| WebM/Opus (Chrome, Edge, Android) | 1.2 MiB | `0.8 s` | `36 ms` |
+| Ogg/Opus (Firefox) | 1.1 MiB | `0.7 s` | `41 ms` |
+| Fragmented MP4/AAC-LC (Safari) | 1.1 MiB | `1.8 s` | `42 ms` |
+| WAV 48 kHz stereo 16-bit | 55 MiB | `0.6 s` | `34 ms` |
+| WAV 16 kHz mono 16-bit | 9.2 MiB | `0.06 s` | `31 ms` |
+| WAV 16 kHz mono 16-bit, 12 minutes | 22 MiB | `0.13 s` | `33 ms` |
+| MP3 44.1 kHz stereo | 1.7 MiB | `3.6 s` | `37 ms` |
+
+*Timing budget*: a 5-minute recording produces `3`-`4` WAV chunks. With decoding under `2 s` for browser formats and `2` concurrent slots (`~2.5 s` per batch), the total wall-clock time is about `5-8 s`, leaving more than `60 s` of headroom inside BB's `70 s` `voice` timeout.
 
 ---
 
