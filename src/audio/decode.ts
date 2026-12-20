@@ -179,6 +179,9 @@ interface PcmSinkOptions {
 /** Encoder padding the end trims remove later (LAME padding, decoder delay): 0.5 s of output. */
 const TRIM_SLACK_SAMPLES = PCM_SAMPLE_RATE / 2;
 
+/** Silence written past the end of an MP4 edit, so the resampler's delay line reaches the edge. */
+const GAP_EDGE_SECONDS = 0.01;
+
 /** Silence is fed in pieces of at most this many input samples, so a long gap allocates little. */
 const SILENCE_PIECE = 16384;
 
@@ -217,7 +220,13 @@ export class PcmSink {
    * signal) after each.
    */
   async writeGap(seconds: number, between: () => Promise<void>): Promise<void> {
-    // Check the limit before allocating anything for the gap.
+    // Only the part of the gap before the end of an MP4 edit is played; a little more feeds
+    // the resampler's delay line. Clip first, then check the limit, then allocate.
+    if (this.options.endSample !== undefined) {
+      const room = Math.max(0, this.options.endSample - this.length) / PCM_SAMPLE_RATE;
+      seconds = Math.min(seconds, room > 0 ? room + GAP_EDGE_SECONDS : 0);
+      if (seconds <= 0) return;
+    }
     this.ensure(Math.round(seconds * PCM_SAMPLE_RATE));
     if (!this.resampler) {
       this.writeSilence(seconds);

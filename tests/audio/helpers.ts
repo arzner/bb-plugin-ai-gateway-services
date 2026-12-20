@@ -591,6 +591,10 @@ export interface Mp4Spec {
   frameTicks?: number;
   /** A video track whose fragment data precedes the audio in every fragment, with its own trex default size. */
   videoFirst?: { defaultSize: number };
+  /** Edit list entries; durations in the movie timescale (1000), media times in the media timescale. */
+  edits?: Array<{ duration: number; mediaTime: number }>;
+  /** Shift the decode time (tfdt) of every fragment after `fragment` by `ticks`: a gap in the recording. */
+  gap?: { fragment: number; ticks: number };
 }
 
 export function buildFragmentedMp4(spec: Mp4Spec): Uint8Array {
@@ -626,7 +630,10 @@ export function buildFragmentedMp4(spec: Mp4Spec): Uint8Array {
     box("hdlr", u32(0), u32(0), Array.from("soun", (c) => c.charCodeAt(0)), u32(0), u32(0), u32(0), [0]),
     minf,
   );
-  const trak = box("trak", box("tkhd", u32(3), u32(0), u32(0), u32(1), u32(0), u32(0), new Array(60).fill(0)), mdia);
+  const edts = spec.edits
+    ? [box("edts", box("elst", u32(0), u32(spec.edits.length), spec.edits.flatMap((e) => [...u32(e.duration), ...u32(e.mediaTime >>> 0), ...u32(0x10000)])))]
+    : [];
+  const trak = box("trak", box("tkhd", u32(3), u32(0), u32(0), u32(1), u32(0), u32(0), new Array(60).fill(0)), ...edts, mdia);
   const moov = box(
     "moov",
     box("mvhd", u32(0), u32(0), u32(0), u32(1000), u32(0), new Array(80).fill(0)),
@@ -644,7 +651,8 @@ export function buildFragmentedMp4(spec: Mp4Spec): Uint8Array {
     const sizes = frames.flatMap((f) => u32(f.length));
     const mfhd = box("mfhd", u32(0), u32(sequence));
     const tfhd = box("tfhd", u32(0x020000), u32(1));
-    const tfdt = box("tfdt", u32(0x01000000), u32(0), u32(first * (spec.frameTicks ?? 1024)));
+    const shift = spec.gap && sequence > spec.gap.fragment + 1 ? spec.gap.ticks : 0;
+    const tfdt = box("tfdt", u32(0x01000000), u32(0), u32(first * (spec.frameTicks ?? 1024) + shift));
     if (spec.videoFirst) {
       // Video samples of the trex default size come first; the audio trun has no data offset,
       // so its data follows the video data (computed with the video track's own default).

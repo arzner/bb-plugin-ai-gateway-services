@@ -386,3 +386,18 @@ describe("third review", () => {
     expect(tone.every((chunk) => !chunk.silent)).toBe(true);
   });
 });
+
+describe("final check", () => {
+  it("clips a gap that crosses the end of an MP4 edit before counting it against the limit", async () => {
+    const frames = packetData(aacTrack());
+    // 2 s edit; fragments of 47 frames (about 1 s); a 3 s gap after the first fragment crosses the edit end.
+    const file = buildFragmentedMp4({ ...aac(), frames, framesPerFragment: 47, edits: [{ duration: 2000, mediaTime: 1024 }], gap: { fragment: 0, ticks: 3 * 48000 } });
+    const decoded = await decodeAudio(file, { maxDurationSeconds: 2 });
+    expect(decoded.samples.length).toBe(32000);
+    // Media until the gap, then silence up to the edit end.
+    const mediaEnd = Math.round(((47 - 1) * 1024 * 16000) / 48000);
+    expect(Math.max(...decoded.samples.subarray(mediaEnd + 400).map(Math.abs))).toBe(0);
+    expect(levelsDb(decoded.samples.subarray(0, mediaEnd), 1600).some((level) => level > -30)).toBe(true);
+    expect((await planTranscription(file)).durationSeconds).toBeCloseTo(2, 6);
+  });
+});
