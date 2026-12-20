@@ -1,5 +1,7 @@
 # AI Gateway Services (`bb-plugin-ai-gateway-services`)
 
+![Settings → AI services in bb: AI Gateway chosen for thread titles, commit messages and voice input, with both tests answered by the gateway](docs/hero.png)
+
 Route BB's background helper tasks — **Voice input**, **Thread titles**, and **Commit messages** — through a central AI gateway using virtual API keys, with zero host-local upstream OAuth tokens and zero external system binaries.
 
 When coding agents (`Codex`, `Claude Code`, `Antigravity` ACP, etc.) connect through a self-hosted or managed AI gateway (`OmniRoute`, `LiteLLM`, `OpenRouter`, `New-API / One-API`, `Bifrost`) instead of storing raw subscription OAuth tokens in `~/.codex/auth.json`, BB's built-in `provider-codex` helper service reports `Run 'codex login' on the primary machine to sign in` for voice dictation, thread naming, and commit message drafting.
@@ -18,6 +20,21 @@ When coding agents (`Codex`, `Claude Code`, `Antigravity` ACP, etc.) connect thr
   - Supports BB server-side secret settings (`secret: true`) as well as automatic discovery from the BB server environment (`AI_GATEWAY_API_KEY` / `OMNIROUTE_API_KEY`, `AI_GATEWAY_BASE_URL` / `OMNIROUTE_BASE_URL`) or a mode-`0600` local runtime environment file verified with `lstat`.
 - **CLI & settings diagnostics**:
   - `bb ai-gateway-services status` and `bb ai-gateway-services test` for headless verification and declarative provisioning (`bb settings ai-services set voice ai-gateway`).
+
+## Screenshots
+
+From a throwaway bb with a demo gateway (`npm run repo-images`, see [docs/RELEASE.md](docs/RELEASE.md)); the same images are the marketplace gallery (`bbMarketplace.screenshots` in `package.json`).
+
+<table>
+  <tr>
+    <td><a href="screenshots/ai-services-test.png"><img src="screenshots/ai-services-test.png" width="280" alt="Settings, AI services: AI Gateway for all three tasks, both tests answered"></a><br>Settings → AI services: AI Gateway for every task, tests answered</td>
+    <td><a href="screenshots/ai-services-choice.png"><img src="screenshots/ai-services-choice.png" width="280" alt="The service list of a task: bb cloud, AI Gateway and Codex with their state"></a><br>The service list: AI Gateway is ready where Codex needs a login</td>
+  </tr>
+  <tr>
+    <td><a href="screenshots/voice-input.png"><img src="screenshots/voice-input.png" width="280" alt="A new thread's prompt dictated through the gateway"></a><br>Voice input: a prompt dictated through the gateway</td>
+    <td><a href="screenshots/plugin-settings.png"><img src="screenshots/plugin-settings.png" width="280" alt="The plugin's settings with a gateway URL and a masked virtual key"></a><br>The plugin's settings: gateway URL, masked virtual key, models</td>
+  </tr>
+</table>
 
 ## Architecture & Design Specification
 
@@ -85,5 +102,7 @@ npm run livecheck
 Tests run against a local fake HTTP gateway and the SDK's fake plugin host; no real gateway is needed.
 
 `npm run livecheck` installs the plugin from the checkout into a throwaway bb (`bb-app` of the version in `engines.bb`, ports `39926`/`39927`, its own data directory and HOME), selects `ai-gateway` for all three tasks and runs them through bb's own CLI (`bb voice transcribe`, `bb thread spawn`, `bb environment commit`, `bb settings ai-services test`) against a local OmniRoute mock: every recording format short and 5 minutes long, gateway errors, bb's time budgets and a key-leak scan. CI runs it on every pull request. `--mode live --env-file <file>` checks a real gateway instead. See [docs/LIVECHECK.md](docs/LIVECHECK.md).
+
+The screenshots and repository images come from that throwaway bb: `npm run livecheck -- --keep`, then `npm run repo-images` ([docs/RELEASE.md](docs/RELEASE.md#screenshots-and-repository-images)).
 
 Releases: [CHANGELOG.md](CHANGELOG.md) and [docs/RELEASE.md](docs/RELEASE.md). A version that reaches `main` is tagged `vX.Y.Z` with a GitHub release.

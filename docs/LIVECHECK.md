@@ -30,7 +30,7 @@ npm run livecheck -- --mode live --env-file <file> --long-voice
 | `--bb-version <v>` | bb version to run (default: `engines.bb` in `package.json`). |
 | `--bb-app <dir>` | Use this unpacked `bb-app` package instead of downloading one. |
 | `--out <dir>` | Report directory (default `livecheck-report`). |
-| `--keep` | Mock mode: leave the throwaway bb running (the command to stop it is printed); its shutdown output is then not scanned for keys. |
+| `--keep` | Mock mode: leave the throwaway bb running (the command to stop it is printed); its shutdown output is then not scanned for keys. Once bb has started, holds its demo project and still serves at the end, it also writes `<out>/kept-bb.json` atomically (mode `0600`: port, work and data directories, and a random nonce that is also in the demo project's name `livecheck-demo-<nonce>`), from which `npm run repo-images` recognises this bb; a run that fails before stops its bb and leaves an earlier marker as it was ([RELEASE.md](RELEASE.md#screenshots-and-repository-images)). |
 | `--start-timeout <s>` | How long bb may take to answer after the launch (default `120`). |
 
 Exit code `0`: every check passed. `1`: a check failed or something could

@@ -45,7 +45,7 @@ export function checkPort(raw: string): number {
 const KEPT_ENV = /^(PATH|LANG|LANGUAGE|LC_[A-Z_]+|TZ|TMPDIR|TEMP|TMP|SHELL|USER|LOGNAME|TERM|CI)$/u;
 
 /** The allow-listed variables, with every directory of the real ~/.bb removed from PATH. */
-function allowListed(source: NodeJS.ProcessEnv): Record<string, string> {
+export function allowListed(source: NodeJS.ProcessEnv): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(source)) {
     if (value !== undefined && KEPT_ENV.test(key)) env[key] = value;
@@ -124,7 +124,7 @@ function killGroup(pid: number, signal: NodeJS.Signals): void {
  * `stopChildren()` kills it (and whatever it started) on teardown, so a
  * signal during an npm install or a CLI call leaves nothing running.
  */
-function run(command: string, args: string[], env: Record<string, string>, timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }> {
+export function run(command: string, args: string[], env: Record<string, string>, timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((done) => {
     const child = spawn(command, args, { env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";

@@ -32,6 +32,7 @@ import { NO_FFMPEG_MESSAGE, startGateway, type Gateway, type GatewayRequest } fr
 import { checkChunks, longRecordings, parseTranscript, shortRecordings, writeRecording, type Recording } from "./livecheck/recordings.js";
 import { BUDGET_MS, BUDGET_SHARE, overBudget, Redactor, renderReport, writeReport, type Area, type Check } from "./livecheck/report.js";
 import { collectOutputs, scanFiles, type Exemption } from "./livecheck/leaks.js";
+import { keepOrStop, KEPT_MARKER, keptProjectName, stillServing } from "./livecheck/kept-bb.js";
 import { checkPort, DEFAULT_PORT, stopChildren, ThrowawayBb, which, type CliResult } from "./livecheck/throwaway-bb.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -68,6 +69,15 @@ if (mode === "mock" && (values["env-file"] !== undefined || values["long-voice"]
   throw new Error("--env-file and --long-voice belong to --mode live (mock mode always runs every recording)");
 }
 if (mode === "live" && values.keep) throw new Error("--keep cannot be combined with --mode live: the proxy holding the key ends with this process");
+
+/**
+ * --keep: a random nonce in the demo project's name and in <out>/kept-bb.json,
+ * so tools/repo-images.ts can tell this bb from any other before it writes.
+ */
+const keepNonce = randomBytes(8).toString("hex");
+const DEMO_PROJECT = values.keep && mode === "mock" ? keptProjectName(keepNonce) : "livecheck-demo";
+/** Set once bb started and the demo project exists: only then does --keep keep bb and write its marker. */
+let demoProjectCreated = false;
 
 const startTimeoutSeconds = Number(values["start-timeout"]);
 if (!Number.isFinite(startTimeoutSeconds) || startTimeoutSeconds <= 0) throw new Error(`invalid --start-timeout: ${values["start-timeout"]}`);
@@ -231,7 +241,9 @@ async function createWorkspace(): Promise<Workspace | null> {
     const machines = await cliJson<Array<{ id: string }>>(["machine", "list"]);
     const machine = machines[0]?.id;
     assert(machine !== undefined, "the throwaway bb has no machine");
-    const project = await cliJson<{ id: string }>(["project", "create", "--name", "livecheck-demo", "--root", repo, "--machine", machine]);
+    const project = await cliJson<{ id: string }>(["project", "create", "--name", DEMO_PROJECT, "--root", repo, "--machine", machine]);
+    assert(typeof project.id === "string" && project.id !== "", "bb project create returned no id");
+    demoProjectCreated = true;
     const environment = await cliJson<{ id: string }>(["environment", "create", "--project", project.id, "--provider", "project-checkout"]);
     const deadline = Date.now() + 30_000;
     let status = "";
@@ -802,7 +814,26 @@ async function runLive(): Promise<void> {
 
 // ---------------------------------------------------------------------------
 
-const keepRunning = values.keep && mode === "mock";
+/**
+ * --keep keeps bb (and writes its marker) only once it started, holds the
+ * demo project and is still serving at the end; otherwise bb is stopped as
+ * usual and an earlier marker is left as it was. Decided once.
+ */
+let keepVerdict: Promise<boolean> | null = null;
+function keepRunning(): Promise<boolean> {
+  keepVerdict ??= (async () => {
+    if (!values.keep || mode !== "mock" || bb === null) return false;
+    if (!demoProjectCreated) {
+      log("--keep: bb has no demo project (the run failed before), so it is stopped and no marker is written");
+      return false;
+    }
+    const reason = await stillServing(bb);
+    if (reason === null) return true;
+    log(`--keep: bb is not serving any more (${reason}), so it is stopped and the marker is left as it was`);
+    return false;
+  })();
+  return keepVerdict;
+}
 let exiting = false;
 
 /**
@@ -819,10 +850,35 @@ async function teardown(): Promise<boolean> {
     clean = false;
   }
   if (bb !== null) {
-    if (keepRunning) {
-      log(`bb is still running on ${bb.base} (data in ${bb.work}); the mock gateway ends with this run`);
-      // A clean environment: BB_CLI would re-exec into the working bb's CLI.
-      log(`stop it with: env -i PATH="$PATH" HOME=${bb.home} ${process.execPath} ${join(bb.app, "dist", "bb-app.js")} stop --data-dir ${bb.dataDir}`);
+    if (await keepRunning()) {
+      try {
+        mkdirSync(values.out, { recursive: true });
+      } catch {} // keepOrStop() then fails to write and stops bb.
+      const marker = join(values.out, KEPT_MARKER);
+      const kept = await keepOrStop(bb, marker, {
+        version: 1,
+        base: bb.base,
+        port: bb.port,
+        work: bb.work,
+        dataDir: bb.dataDir,
+        home: bb.home,
+        app: bb.app,
+        nonce: keepNonce,
+        project: { name: DEMO_PROJECT, path: join(bb.work, "demo") },
+      });
+      for (const problem of kept.problems) {
+        clean = false;
+        problems.push(problem);
+        log(problem);
+      }
+      // Stopped and removed: a later teardown (a signal) has nothing to keep.
+      if (!kept.kept) keepVerdict = Promise.resolve(false);
+      else {
+        log(`bb is still running on ${bb.base} (data in ${bb.work}); the mock gateway ends with this run`);
+        log(`marker for npm run repo-images: ${marker}`);
+        // A clean environment: BB_CLI would re-exec into the working bb's CLI.
+        log(`stop it with: env -i PATH="$PATH" HOME=${bb.home} ${process.execPath} ${join(bb.app, "dist", "bb-app.js")} stop --data-dir ${bb.dataDir}`);
+      }
     } else {
       let stopped = false;
       try {
@@ -856,6 +912,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
 }
 
 // A report or log tail of an earlier run must not pass for this one.
+// A --keep marker stays: only a kept run replaces it.
 for (const file of ["report.md", "report.json", "bb-log-tail.txt"]) {
   try {
     rmSync(join(values.out, file), { force: true });
@@ -876,7 +933,7 @@ try {
   const owned = bb as ThrowawayBb | null;
   if (owned !== null && !exiting) {
     // bb stops first and keeps its files: the scan sees its shutdown output too.
-    if (keepRunning) notes.push("--keep: bb is still running, so its shutdown output was not scanned");
+    if (await keepRunning()) notes.push("--keep: bb is still running, so its shutdown output was not scanned");
     else await owned.stop();
     try {
       scanForLeaks();

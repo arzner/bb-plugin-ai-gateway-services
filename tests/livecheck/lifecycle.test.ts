@@ -5,7 +5,8 @@
 // host daemon port, so only a stop of the whole group frees both.
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -14,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { chmodSync } from "node:fs";
 
+import { answers, keepOrStop, KEPT_MARKER, keptProjectName, publishKeptMarker, stillServing, writeKeptMarker, type KeptMarker } from "../../tools/livecheck/kept-bb.js";
 import { findBbApp, portInUse, stopChildren, ThrowawayBb } from "../../tools/livecheck/throwaway-bb.js";
 import { freePortPair } from "../helpers/ports.js";
 
@@ -44,6 +46,36 @@ if (args[0] === "--child") {
       env: Object.keys(process.env),
     }));
   });
+}
+`;
+
+/**
+ * A fake bb that serves: the launcher writes bb-app-runtime.json (its own
+ * pid) and host-id, and a child in its process group answers HTTP on the
+ * server port and holds the host daemon port, so the server outlives a
+ * launcher that dies.
+ */
+const SERVING_LAUNCHER = `
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const http = require("node:http");
+const net = require("node:net");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const arg = (name) => args[args.indexOf(name) + 1];
+if (args[0] === "--child") {
+  http.createServer((_req, res) => res.end("bb")).listen(Number(args[1]), "127.0.0.1");
+  net.createServer(() => {}).listen(Number(args[2]), "127.0.0.1");
+} else if (args[0] === "stop") {
+  process.exit(0);
+} else {
+  const dataDir = arg("--data-dir");
+  const port = arg("--server-port");
+  fs.writeFileSync(path.join(dataDir, "bb-app-runtime.json"), JSON.stringify({ serverUrl: "http://127.0.0.1:" + port, pid: process.pid }));
+  fs.writeFileSync(path.join(dataDir, "host-id"), "host_fake1\\n");
+  const child = spawn(process.execPath, [__filename, "--child", port, arg("--host-daemon-port")], { stdio: "ignore" });
+  fs.writeFileSync(path.join(__dirname, "..", "state.json"), JSON.stringify({ launcher: process.pid, child: child.pid, dataDir, home: process.env.HOME, env: [] }));
+  setInterval(() => {}, 1000);
 }
 `;
 
@@ -232,5 +264,140 @@ describe("the throwaway bb's lifecycle", () => {
     const state = readState()!;
     await nothingLeft(state, port);
     expect(existsSync(path.dirname(state.dataDir))).toBe(false);
+  });
+
+  /** A valid marker of an earlier kept run in `out`. */
+  function earlierMarker(out: string): string {
+    mkdirSync(out, { recursive: true });
+    const nonce = "00112233445566aa";
+    const work = path.join(dir, "earlier");
+    const file = path.join(out, KEPT_MARKER);
+    writeKeptMarker(file, {
+      version: 1,
+      base: "http://127.0.0.1:41000",
+      port: 41000,
+      work,
+      dataDir: path.join(work, "data"),
+      home: path.join(work, "home"),
+      app: fakeApp,
+      nonce,
+      project: { name: keptProjectName(nonce), path: path.join(work, "demo") },
+    });
+    return file;
+  }
+
+  it("--keep on a busy port fails and leaves an earlier marker as it was", async () => {
+    const port = await freePortPair();
+    const busy = net.createServer(() => {});
+    await new Promise<void>((resolve) => busy.listen(port, "127.0.0.1", () => resolve()));
+    try {
+      const out = path.join(dir, "out");
+      const marker = earlierMarker(out);
+      const before = readFileSync(marker, "utf8");
+      const run = runLivecheck(["--keep", "--bb-app", fakeApp, "--port", String(port), "--out", out]);
+      expect(await run.exited).toBe(1);
+      expect(run.output().stdout).toMatch(/is in use/u);
+      expect(readFileSync(marker, "utf8")).toBe(before);
+      expect(statSync(marker).mode & 0o777).toBe(0o600);
+    } finally {
+      await new Promise<void>((resolve) => busy.close(() => resolve()));
+    }
+  });
+
+  it("--keep with a bb that never answers stops it and writes no marker", async () => {
+    const port = await freePortPair();
+    const out = path.join(dir, "out");
+    const run = runLivecheck(["--keep", "--bb-app", fakeApp, "--port", String(port), "--start-timeout", "2", "--out", out]);
+    expect(await run.exited).toBe(1);
+    expect(run.output().stdout).toContain("--keep: bb has no demo project");
+    const state = readState()!;
+    await nothingLeft(state, port);
+    expect(existsSync(path.join(out, KEPT_MARKER))).toBe(false);
+    expect(existsSync(path.dirname(state.dataDir))).toBe(false);
+  });
+
+  /** A ThrowawayBb of the serving fake, started; its marker as --keep would write it. */
+  async function servingBb(): Promise<{ bb: ThrowawayBb; port: number; marker: KeptMarker }> {
+    writeFileSync(path.join(fakeApp, "dist", "bb-app.js"), SERVING_LAUNCHER);
+    const port = await freePortPair();
+    const bb = await ThrowawayBb.prepare({ port, version: "0.0.0-fake", appDir: fakeApp, startTimeoutMs: 30_000, log: () => {} });
+    await bb.launch();
+    const nonce = "0a1b2c3d4e5f6789";
+    return {
+      bb,
+      port,
+      marker: { version: 1, base: bb.base, port, work: bb.work, dataDir: bb.dataDir, home: bb.home, app: fakeApp, nonce, project: { name: keptProjectName(nonce), path: path.join(bb.work, "demo") } },
+    };
+  }
+
+  it("does not count a bb as serving when only its launcher died and the server still answers", async () => {
+    const { bb, port } = await servingBb();
+    try {
+      expect(await stillServing(bb)).toBeNull();
+      const state = readState()!;
+      process.kill(state.launcher, "SIGKILL");
+      await until(() => !alive(state.launcher) && bb.launcherExited !== null);
+      expect(await answers(bb.base)).toBe(true);
+      expect(await stillServing(bb)).toMatch(/launcher exited|is not running/u);
+      expect(await portInUse(port + 1)).toBe(true);
+    } finally {
+      await bb.stop();
+      bb.remove();
+    }
+  });
+
+  it("checks the processes again right before the rename: a launcher that died after the serving check leaves the earlier marker", async () => {
+    const { bb, marker } = await servingBb();
+    const out = path.join(dir, "out");
+    const file = earlierMarker(out);
+    const before = readFileSync(file, "utf8");
+    try {
+      const state = readState()!;
+      // The serving check passes, then the launcher dies before the rename.
+      const reason = await publishKeptMarker(file, marker, bb, async () => {
+        process.kill(state.launcher, "SIGKILL");
+        await until(() => !alive(state.launcher) && bb.launcherExited !== null);
+        return null;
+      });
+      expect(reason).toMatch(/launcher exited|is not running/u);
+      expect(readFileSync(file, "utf8")).toBe(before);
+    } finally {
+      await bb.stop();
+      bb.remove();
+    }
+  });
+
+  it("after a failed publication stops the whole group: no listener on the server or host daemon port, no run directory, earlier marker kept", async () => {
+    const { bb, port, marker } = await servingBb();
+    const out = path.join(dir, "out");
+    const file = earlierMarker(out);
+    const before = readFileSync(file, "utf8");
+    const state = readState()!;
+    process.kill(state.launcher, "SIGKILL");
+    await until(() => !alive(state.launcher) && bb.launcherExited !== null);
+    expect(await portInUse(port)).toBe(true);
+    expect(await portInUse(port + 1)).toBe(true);
+
+    const result = await keepOrStop(bb, file, marker);
+    expect(result.kept).toBe(false);
+    expect(result.problems[0]).toMatch(/^--keep: no marker for bb \(/u);
+    expect(result.problems).toHaveLength(1);
+    await nothingLeft(state, port);
+    expect(existsSync(bb.work)).toBe(false);
+    expect(readFileSync(file, "utf8")).toBe(before);
+  });
+
+  it("keeps a serving bb and publishes its marker", async () => {
+    const { bb, port, marker } = await servingBb();
+    const file = path.join(dir, "out", KEPT_MARKER);
+    mkdirSync(path.dirname(file), { recursive: true });
+    try {
+      expect(await keepOrStop(bb, file, marker)).toEqual({ kept: true, problems: [] });
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(marker);
+      expect(await portInUse(port)).toBe(true);
+    } finally {
+      await bb.stop();
+      bb.remove();
+    }
   });
 });

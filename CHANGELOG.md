@@ -2,6 +2,37 @@
 
 Each release notes the bb version it was checked against.
 
+## 0.1.1 (bb 0.52.0)
+
+Images for the marketplace listing and the repository page; the plugin's
+code is unchanged.
+
+- **Marketplace screenshots** (#15): four 1440×900 screens in `screenshots/`
+  (`bbMarketplace.screenshots`): Settings → AI services with AI Gateway for
+  all three tasks and both tests answered, the service list of a task, a
+  prompt dictated through the plugin, and the plugin's settings with
+  `https://gateway.example.com/v1` and a masked key.
+- **Repository images** (#15): `docs/hero.png` at the top of the README, a
+  "Screenshots" section, and `docs/social-preview.png` (1280×640) for the
+  GitHub social preview.
+- **`npm run repo-images`** (#15, [docs/RELEASE.md](docs/RELEASE.md)) captures
+  all of them with headless Chrome from the throwaway bb of
+  `npm run livecheck -- --keep`, through a local demo gateway with fixed
+  replies. It writes only to the bb that `--keep` identified in its `0600`
+  marker `livecheck-report/kept-bb.json` (a random nonce in the name of its
+  only project, the data directory's port and host id), refuses ports
+  38885-38887, and the bb CLI and Chrome (as its only proxy, WebSockets and
+  loopback included) reach bb only through a loopback proxy to that port that
+  refuses every redirect. The bb CLI and Chrome run with an allow-listed
+  environment and an empty HOME; remote-browser variables
+  (`SELENIUM_REMOTE_URL`, ...) are refused. A text preflight just before and after each capture (title, text,
+  input values, placeholders, `title`/`alt`/`aria-label`) fails the image when
+  it holds the machine's or user's name, the home directory, the git
+  identity, a temporary path, a local address or the key (complete values of
+  at least 4 characters only); every final PNG is still inspected by eye
+  before a release. `playwright-core` is a development
+  dependency only; it is not in the plugin bundle.
+
 ## 0.1.0 (bb 0.52.0)
 
 First release: one AI service, `ai-gateway`, for bb's voice input, thread
