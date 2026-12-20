@@ -57,6 +57,13 @@ const roomy = { budgetMs: 300_000 };
 // loaded machine may add in timer lag before a bound on the budget fails.
 const fast = { budgetMs: 3000, safetyMarginMs: 1000, minAttemptMs: 100 };
 
+/** The value a tracked call ended with, or its error. */
+async function settledValue<T>(call: { settled: Promise<{ done: true; ok: true; value: T } | { done: true; ok: false; error: unknown }> }): Promise<T> {
+  const outcome = await call.settled;
+  if (!outcome.ok) throw outcome.error;
+  return outcome.value;
+}
+
 async function failure(promise: Promise<unknown>): Promise<GatewayCompletionError> {
   const error = await promise.then(
     () => undefined,
@@ -548,12 +555,11 @@ describe("TextCompleter: time budget", () => {
     const gw = await start(handler);
     useFakeTime();
     const started = Date.now();
-    const pending = new TextCompleter(fast).complete(target(gw.baseUrl), "x", call());
-    pending.catch(() => {});
-    await eventually(() => seen.length === 1, "the first model's request");
+    const pending = track(new TextCompleter(fast).complete(target(gw.baseUrl), "x", call()));
+    await whileRunning(pending, eventually(() => seen.length === 1, "the first model's request"));
     // The first model gets half of budget - margin = 1000 ms, not all 2000 ms.
     await vi.advanceTimersByTimeAsync(1000);
-    const result = await pending;
+    const result = await settledValue(pending);
     expect(result.model).toBe("model/fallback");
     expect(result.attempts[0]).toMatchObject({ ok: false, message: "timed out after 1000 ms", durationMs: 1000 });
     expect(Date.now() - started).toBe(1000);
@@ -567,18 +573,19 @@ describe("TextCompleter: time budget", () => {
     });
     const gw = await start(handler);
     useFakeTime();
-    const pending = new TextCompleter(fast).complete(
-      target(gw.baseUrl, { textModels: ["model/one", "model/two", "model/third"] }),
-      "x",
-      call(),
+    const pending = track(
+      new TextCompleter(fast).complete(
+        target(gw.baseUrl, { textModels: ["model/one", "model/two", "model/third"] }),
+        "x",
+        call(),
+      ),
     );
-    pending.catch(() => {});
     // Each hanging model gets a third, then half, of what is left of the 2000 ms.
-    await eventually(() => seen.length === 1, "the first request");
+    await whileRunning(pending, eventually(() => seen.length === 1, "the first request"));
     await vi.advanceTimersByTimeAsync(667);
-    await eventually(() => seen.length === 2, "the second request");
+    await whileRunning(pending, eventually(() => seen.length === 2, "the second request"));
     await vi.advanceTimersByTimeAsync(667);
-    const result = await pending;
+    const result = await settledValue(pending);
     expect(result).toMatchObject({ text: "from third", model: "model/third" });
     expect(seen).toEqual(["model/one", "model/two", "model/third"]);
     expect(result.attempts.map((attempt) => attempt.ok)).toEqual([false, false, true]);
@@ -589,12 +596,12 @@ describe("TextCompleter: time budget", () => {
     const gw = await start(handler);
     useFakeTime();
     const started = Date.now();
-    const pending = failure(new TextCompleter(fast).complete(target(gw.baseUrl), "x", call()));
-    await eventually(() => seen.length === 1, "the first request");
+    const pending = track(failure(new TextCompleter(fast).complete(target(gw.baseUrl), "x", call())));
+    await whileRunning(pending, eventually(() => seen.length === 1, "the first request"));
     await vi.advanceTimersByTimeAsync(1000);
-    await eventually(() => seen.length === 2, "the second request");
+    await whileRunning(pending, eventually(() => seen.length === 2, "the second request"));
     await vi.advanceTimersByTimeAsync(1000);
-    await pending;
+    await settledValue(pending);
     expect(seen).toEqual(["model/primary", "model/fallback"]);
     // Everything ended at the deadline, a full margin ahead of the budget.
     expect(Date.now() - started).toBe(2000);
@@ -617,15 +624,15 @@ describe("TextCompleter: time budget", () => {
     const gw = await start(handler);
     useFakeTime();
     const callAt = Date.now();
-    const pending = failure(
-      new TextCompleter(fast).complete(target(gw.baseUrl), "x", { ...call(), startedAt: callAt - 1000 }),
+    const pending = track(
+      failure(new TextCompleter(fast).complete(target(gw.baseUrl), "x", { ...call(), startedAt: callAt - 1000 })),
     );
     // Only 2000 - 1000 = 1000 ms were left when complete() was called: 500 ms per model.
-    await eventually(() => seen.length === 1, "the first request");
+    await whileRunning(pending, eventually(() => seen.length === 1, "the first request"));
     await vi.advanceTimersByTimeAsync(500);
-    await eventually(() => seen.length === 2, "the second request");
+    await whileRunning(pending, eventually(() => seen.length === 2, "the second request"));
     await vi.advanceTimersByTimeAsync(500);
-    await pending;
+    await settledValue(pending);
     expect(Date.now() - callAt).toBe(1000);
   });
 });
