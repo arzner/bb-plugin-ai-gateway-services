@@ -56,7 +56,9 @@ The live check never touches the bb you work in.
   install when the versions match, else downloaded once into
   `~/.cache/bb-plugin-ai-gateway-services/bb-app-<version>`. npm runs with the
   same allow-listed environment, its own HOME and npm cache inside that
-  directory (no real `~/.npmrc`) and piped output. bb runs with
+  directory (no real `~/.npmrc`) and piped output, in its own process group
+  owned by the run: teardown stops it, and anything it started, like every
+  bb CLI call in flight. bb runs with
   `--bundled --no-in-app-updates` and a temporary data directory.
 - Environment: every bb process gets an allow-list of variables (`PATH`,
   locale, `TMPDIR`, ...): no `BB_*`, no provider or gateway keys, no `XDG_*`,
@@ -73,9 +75,12 @@ The live check never touches the bb you work in.
   exists, before bb starts. bb (its whole process group) is stopped on every
   exit path: a failed or timed-out start, a failed check, a failed leak scan
   or log copy, a report that cannot be written, and `SIGINT`/`SIGTERM`/
-  `SIGHUP` while waiting for bb. The temporary home is always deleted, the
-  rest once bb has stopped. `tests/livecheck/lifecycle.test.ts` proves it with
-  a fake bb-app: no process is left on the ports in any of these cases.
+  `SIGHUP` while waiting for bb or during the npm download of bb-app. The
+  temporary home is always deleted, the rest once bb has stopped; a run
+  directory that is left over (bb did not stop, or deleting failed) fails the
+  run and is named in the report. `tests/livecheck/lifecycle.test.ts` proves
+  it with a fake bb-app and a fake npm: no process is left in any of these
+  cases.
 
 ## What it checks
 
@@ -87,7 +92,7 @@ The live check never touches the bb you work in.
 | Voice | `bb voice transcribe <file> --type <mime>`: every short fixture of `tests/fixtures` (WebM/Opus, WebM/PCM, MP4/Opus, Ogg/Opus, fragmented MP4/AAC, M4A/AAC, ADTS AAC, MP3, WAV) is sent whole; Ogg/Vorbis is refused before any request with a clear message. 5-minute recordings in WebM/Opus, Ogg/Opus, fragmented MP4/AAC, M4A/AAC, WAV, MP3 and ADTS AAC, built in memory from the fixtures' packets on a known schedule of pauses: every chunk is a WAV of at most 110 s, the chunks cover the whole recording, every cut is in a pause, and the transcript is in order although the mock answers the first chunk last. Live: four short formats, and one 5-minute WebM/Opus recording with `--long-voice`. |
 | Text | `bb settings ai-services test thread-title\|commit-message` (bb's sample prompts and bb's own duration); the title bb gives a new thread (`bb thread spawn` without `--title`); the message of a real commit (`bb environment commit`), checked in `git log`. Mock: also with the first text model hanging, so the second one answers. The gateway must see `stream: false`, `store: false` and `reasoning.effort: "none"`. |
 | Resilience | Mock: a `413` on a whole recording (split and retried as WAV), `429` with `Retry-After: 1` (retried after a second), `503 busy` while another client holds a slot during a 5-minute recording (retried), a gateway without FFmpeg (`503 Codex transcription requires FFmpeg` for WebM, Ogg and MP4; the plugin must send WAV instead and not retry that answer; issue #11), and never more than 2 transcription requests open at once. |
-| Keys | After bb has stopped (so its shutdown output counts) and before anything is deleted: no key, as is, JSON-escaped or URL-encoded, in any file of the run (data directory, temporary HOME, bb's logs, the demo repository, the recordings), any CLI output (status, settings, `bb plugin config`, `bb plugin logs`, ...), the gateway's request log, or the report. The one exception is bb's own store for secret settings (`data/plugins/ai-gateway-services/secrets/`), which must be mode `0600`. Live mode refuses a key shorter than 8 characters, which the scan could not find reliably. |
+| Keys | After bb has stopped (so its shutdown output counts) and before anything is deleted: no key, as is, JSON-escaped, URL-encoded (also strict RFC 3986) or form-encoded (`+` for a space, `%7E`), in upper- or lower-case hex, in any file of the run (data directory, temporary HOME, bb's logs, the demo repository, the recordings), any CLI output (status, settings, `bb plugin config`, `bb plugin logs`, ...), the gateway's request log, or the report. A directory or file that cannot be read, or a collection command that fails, fails the check: it never calls unread data clean. The one exception, in mock mode only, is exactly bb's store file for the secret setting, `<data>/plugins/ai-gateway-services/secrets/apiKey`: a regular file (not a symlink) with mode exactly `0600` that may hold the settings key and nothing else. Live mode exempts nothing and refuses a key shorter than 8 characters, which the scan could not find reliably. |
 
 The new thread for the title check uses the `pi` provider with an explicit
 model: bb names the thread while it prepares it. The check refuses to run when
@@ -95,7 +100,8 @@ a `pi` binary is on the throwaway bb's `PATH`, and passes only when the thread
 then fails to start, which proves that no agent ran.
 
 The 5-minute recordings prove the join: the mock answers `chunk-001.wav` only
-after a later chunk was answered, the check requires that, and the transcript
+after a later chunk was answered (not held when a later chunk was answered
+before it arrived, for example after a `503` retry), the check requires that, and the transcript
 must still list the chunks in order. The uploads the gateway decoded must be
 WAV chunks `chunk-001` ... `chunk-N`, each at most 110 s, together exactly the
 recording (live mode checks the same from the proxy's records).

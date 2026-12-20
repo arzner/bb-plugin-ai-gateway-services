@@ -20,9 +20,9 @@
 
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -31,13 +31,16 @@ import { checkUpstream, liveCredentials } from "./livecheck/credentials.js";
 import { NO_FFMPEG_MESSAGE, startGateway, type Gateway, type GatewayRequest } from "./livecheck/gateway.js";
 import { checkChunks, longRecordings, parseTranscript, shortRecordings, writeRecording, type Recording } from "./livecheck/recordings.js";
 import { BUDGET_MS, BUDGET_SHARE, overBudget, Redactor, renderReport, writeReport, type Area, type Check } from "./livecheck/report.js";
-import { checkPort, DEFAULT_PORT, ThrowawayBb, which, type CliResult } from "./livecheck/throwaway-bb.js";
+import { collectOutputs, scanFiles, type Exemption } from "./livecheck/leaks.js";
+import { checkPort, DEFAULT_PORT, stopChildren, ThrowawayBb, which, type CliResult } from "./livecheck/throwaway-bb.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ID = "ai-gateway-services";
 const SERVICE_ID = "ai-gateway";
 const TASKS = ["voice", "thread-title", "commit-message"] as const;
 const PRIMARY_TEXT_MODEL = "codex/gpt-6-luna";
+/** Placeholder of the mock settings key, the one secret bb's secret store may hold. */
+const SETTINGS_KEY = "<settings key>";
 const FALLBACK_TEXT_MODEL = "codex/gpt-5.6-luna";
 const COMMIT_FALLBACK = "bb: automated commit";
 const TITLE_PROMPT = "Add a health check endpoint to the demo API server and document it in the README";
@@ -438,7 +441,7 @@ async function checkLongVoice(recording: Recording, path: string, options: { bus
       details:
         `${parts.length} chunks of ${verdict.chunks.map((seconds) => seconds.toFixed(2)).join(" + ")} s` +
         (recording.pauses !== null ? `, every cut in a pause (${verdict.cuts.map((cut) => cut.toFixed(1)).join(", ")} s)` : `, cuts at ${verdict.cuts.map((cut) => cut.toFixed(1)).join(", ")} s`) +
-        "; chunk-001 answered last, transcript in order" +
+        "; chunk-001 answered after a later chunk, transcript in order" +
         (refused.length > 0 ? `; ${refused.length}× 503 retried` : ""),
       ...timing,
     };
@@ -633,39 +636,28 @@ async function checkCommit(workspace: Workspace, failover: boolean): Promise<voi
 // Keys
 // ---------------------------------------------------------------------------
 
+/** Failures of the commands whose output the leak scan reads; any one fails the scan. */
+const collectFailures: string[] = [];
+
 /** While bb runs: the outputs the leak scan reads besides every other CLI output of the run. */
 async function collectLeakOutputs(): Promise<void> {
-  await cli(["plugin", "config", PLUGIN_ID, "--json"]);
-  await cli(["plugin", "logs", PLUGIN_ID]);
-  await cli([PLUGIN_ID, "status"]);
-  await cli([PLUGIN_ID, "status", "--json"]);
-  await cli(["settings", "ai-services", "--json"]);
+  collectFailures.push(...(await collectOutputs((args) => cli(args), PLUGIN_ID)));
 }
-
-/** bb's store for secret settings: the one place a configured key belongs (checked for mode 0600 instead). */
-const SECRET_STORE = `${sep}data${sep}plugins${sep}${PLUGIN_ID}${sep}secrets${sep}`;
 
 /**
  * After bb stopped (its shutdown output included) and before its files are
  * deleted: every file of the run (data directory, temporary HOME, logs,
  * recordings), every CLI output and what the gateway recorded must be free of
- * the keys in every form, except bb's own secret store, which must be 0600.
+ * the keys in every form. Mock mode exempts exactly bb's store file for the
+ * secret setting, which must be a regular 0600 file holding only the
+ * settings key; live mode stores no key and exempts nothing.
  */
 function scanForLeaks(): void {
   const started = performance.now();
-  const files = bb!.files();
-  const found: string[] = [];
-  const stored: string[] = [];
-  for (const file of files) {
-    const relative = file.slice(bb!.work.length + 1);
-    if (file.includes(SECRET_STORE)) {
-      const mode = statSync(file).mode & 0o777;
-      if ((mode & 0o077) !== 0) found.push(`bb's secret store file ${relative} has mode ${mode.toString(8)}`);
-      stored.push(relative);
-      continue;
-    }
-    for (const name of redactor.findInBytes(readFileSync(file))) found.push(`${name} in ${relative}`);
-  }
+  const exemptions: Exemption[] =
+    mode === "mock" ? [{ path: join(bb!.dataDir, "plugins", PLUGIN_ID, "secrets", "apiKey"), allowed: SETTINGS_KEY, mode: 0o600 }] : [];
+  const scan = scanFiles(bb!.work, redactor, exemptions);
+  const found = [...collectFailures, ...scan.problems];
   for (const output of outputs) for (const name of redactor.find(output.text)) found.push(`${name} in the output of ${output.command}`);
   for (const name of redactor.find(JSON.stringify(gateway?.requests ?? []))) found.push(`${name} in the gateway's request log`);
   record({
@@ -675,9 +667,9 @@ function scanForLeaks(): void {
     ok: found.length === 0,
     details:
       found.length > 0
-        ? `leaked: ${[...new Set(found)].join(", ")}`
-        : `scanned ${files.length - stored.length} files (data directory, temporary HOME, bb's logs incl. shutdown), ${outputs.length} CLI outputs and ${gateway?.requests.length ?? 0} gateway records for the keys as is, JSON-escaped and URL-encoded in ${(performance.now() - started).toFixed(0)} ms` +
-          (stored.length > 0 ? `; the settings key only in bb's secret store (mode 0600)` : ""),
+        ? `failed: ${[...new Set(found)].join(", ")}`
+        : `read all ${scan.scanned} files (data directory, temporary HOME, bb's logs incl. shutdown; ${scan.special} symlinks or sockets not followed), ${outputs.length} CLI outputs and ${gateway?.requests.length ?? 0} gateway records; no key as is, JSON-escaped, URL- or form-encoded (${(performance.now() - started).toFixed(0)} ms)` +
+          (scan.stored.length > 0 ? `; the settings key only in bb's secret store file (mode 0600)` : ""),
   });
 }
 
@@ -703,7 +695,7 @@ async function launchBb(serverEnv?: Record<string, string>): Promise<ThrowawayBb
 async function runMock(): Promise<void> {
   const settingsKey = `sk-livecheck-settings-${randomBytes(12).toString("hex")}`;
   const fileKey = `sk-livecheck-file-${randomBytes(12).toString("hex")}`;
-  redactor.addKey(settingsKey, "<settings key>");
+  redactor.addKey(settingsKey, SETTINGS_KEY);
   redactor.addKey(fileKey, "<file key>");
   gateway = await startGateway({
     apiKeys: [settingsKey, fileKey],
@@ -819,27 +811,39 @@ let exiting = false;
  * safe to call twice (stop() is idempotent).
  */
 async function teardown(): Promise<boolean> {
-  let stopped = true;
+  let clean = true;
+  // Helpers first (an npm install, a CLI call in flight), then bb.
+  try {
+    await stopChildren();
+  } catch {
+    clean = false;
+  }
   if (bb !== null) {
     if (keepRunning) {
       log(`bb is still running on ${bb.base} (data in ${bb.work}); the mock gateway ends with this run`);
       // A clean environment: BB_CLI would re-exec into the working bb's CLI.
       log(`stop it with: env -i PATH="$PATH" HOME=${bb.home} ${process.execPath} ${join(bb.app, "dist", "bb-app.js")} stop --data-dir ${bb.dataDir}`);
     } else {
+      let stopped = false;
       try {
         stopped = await bb.stop();
-      } catch {
-        stopped = false;
-      }
-      try {
-        bb.remove();
       } catch {}
+      if (!stopped) {
+        clean = false;
+        problems.push("the throwaway bb did not stop");
+      }
+      const left = bb.remove();
+      if (left !== null) {
+        clean = false;
+        problems.push(`the run directory was not removed: ${left}`);
+        log(`the run directory was not removed: ${left}`);
+      }
     }
   }
   try {
     await gateway?.close();
   } catch {}
-  return stopped;
+  return clean;
 }
 
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
@@ -873,7 +877,7 @@ try {
   if (owned !== null && !exiting) {
     // bb stops first and keeps its files: the scan sees its shutdown output too.
     if (keepRunning) notes.push("--keep: bb is still running, so its shutdown output was not scanned");
-    else if (!(await owned.stop())) problems.push("the throwaway bb did not stop");
+    else await owned.stop();
     try {
       scanForLeaks();
     } catch (error) {
@@ -893,7 +897,7 @@ try {
     }
   }
 } finally {
-  if (!(await teardown())) problems.push("the throwaway bb did not stop");
+  await teardown();
 }
 
 // A signal is handling the exit; nothing more to report.

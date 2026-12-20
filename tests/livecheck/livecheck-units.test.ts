@@ -10,7 +10,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { checkUpstream, liveCredentials } from "../../tools/livecheck/credentials.js";
 import { checkChunks, parseTranscript, type Recording } from "../../tools/livecheck/recordings.js";
 import { overBudget, Redactor, renderReport, type Check } from "../../tools/livecheck/report.js";
-import { checkPort, isolatedEnv, which } from "../../tools/livecheck/throwaway-bb.js";
+import { checkPort, isolatedEnv, touchesLivePorts, which } from "../../tools/livecheck/throwaway-bb.js";
+import { freePortPair } from "../helpers/ports.js";
 
 function longRecording(overrides: Partial<Recording> = {}): Recording {
   return {
@@ -87,6 +88,19 @@ describe("budgets, redaction and the report", () => {
     expect(redactor.find("sk-a b c")).toEqual([]);
   });
 
+  it("finds a key form-encoded, strictly percent-encoded and with lower-case hex digits", () => {
+    const key = "sk-live key~with!quote'and*star";
+    const redactor = new Redactor();
+    redactor.addKey(key, "<key>");
+    const form = new URLSearchParams([["api_key", key]]).toString();
+    expect(form).toContain("+key%7Ewith%21");
+    expect(redactor.find(`grant_type=x&${form}`)).toEqual(["<key>"]);
+    expect(redactor.find(form.toLowerCase().replace("api_key=", ""))).toEqual(["<key>"]);
+    const strict = encodeURIComponent(key).replace(/[!'()*]/gu, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+    expect(redactor.find(`?k=${strict}`)).toEqual(["<key>"]);
+    expect(redactor.redact(form)).toBe("api_key=<key>");
+  });
+
   it("refuses a key too short to be found reliably instead of skipping it", () => {
     expect(() => new Redactor().addKey("sk-1234", "<api key>")).toThrow(/at least 8/u);
     expect(() => new Redactor().addKey("sk-12345", "<api key>")).not.toThrow();
@@ -112,6 +126,21 @@ describe("budgets, redaction and the report", () => {
 });
 
 describe("the throwaway bb's isolation", () => {
+  it("never probes the working bb's ports when picking a free pair for tests", async () => {
+    expect([38884, 38885, 38886, 38887, 38888].map(touchesLivePorts)).toEqual([false, true, true, true, false]);
+    const offered = [38885, 38886, 38887, 41000];
+    const probed: number[] = [];
+    const port = await freePortPair(
+      async () => offered.shift()!,
+      async (candidate) => {
+        probed.push(candidate);
+        return false;
+      },
+    );
+    expect(port).toBe(41000);
+    expect(probed).toEqual([41001]);
+  });
+
   it("refuses the working bb's ports and the host daemon port next to them", () => {
     expect(checkPort("39926")).toBe(39926);
     expect(() => checkPort("38886")).toThrow(/bb you work in/u);

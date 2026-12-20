@@ -7,12 +7,14 @@
 // `launch()` starts bb; `stop()` stops every process of it and deletes
 // nothing, so its files can be inspected; `remove()` deletes them.
 
-import { execFile, spawn } from "node:child_process";
-import { accessSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { accessSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join, resolve, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+
+import { walkFiles } from "./leaks.js";
 
 /** Server and host daemon ports of the bb you work in. Nothing here may touch them. */
 export const LIVE_PORTS: ReadonlySet<number> = new Set([38886, 38887]);
@@ -24,11 +26,16 @@ export const LIVE_PORTS: ReadonlySet<number> = new Set([38886, 38887]);
 export const DEFAULT_PORT = 39926;
 const CACHE_NAME = "bb-plugin-ai-gateway-services";
 
+/** True when a server port or its host daemon port (port + 1) is one of the working bb's. */
+export function touchesLivePorts(port: number): boolean {
+  return LIVE_PORTS.has(port) || LIVE_PORTS.has(port + 1);
+}
+
 /** Refuses ports of the working bb and anything outside 1024..65534 (the host daemon takes port + 1). */
 export function checkPort(raw: string): number {
   const port = Number(raw);
   if (!Number.isInteger(port) || port < 1024 || port > 65534) throw new Error(`invalid --port: ${raw}`);
-  if (LIVE_PORTS.has(port) || LIVE_PORTS.has(port + 1)) {
+  if (touchesLivePorts(port)) {
     throw new Error(`ports ${[...LIVE_PORTS].join("/")} belong to the bb you work in; pass another --port`);
   }
   return port;
@@ -103,12 +110,61 @@ export function portInUse(port: number): Promise<boolean> {
   });
 }
 
+/** Every process the live check started besides bb (npm, the bb CLI), each in its own process group. */
+const children = new Map<number, Promise<void>>();
+
+function killGroup(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-pid, signal);
+  } catch {}
+}
+
+/**
+ * Run a helper command in its own process group, owned until it ends:
+ * `stopChildren()` kills it (and whatever it started) on teardown, so a
+ * signal during an npm install or a CLI call leaves nothing running.
+ */
 function run(command: string, args: string[], env: Record<string, string>, timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((done) => {
-    execFile(command, args, { encoding: "utf8", env, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
-      done({ code: error === null ? 0 : typeof error.code === "number" ? error.code : 1, stdout, stderr });
+    const child = spawn(command, args, { env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
+    const timer = setTimeout(() => {
+      if (child.pid !== undefined) killGroup(child.pid, "SIGKILL");
+    }, timeoutMs);
+    let finished!: () => void;
+    const ended = new Promise<void>((resolve) => (finished = resolve));
+    if (child.pid !== undefined) children.set(child.pid, ended);
+    const end = (code: number) => {
+      clearTimeout(timer);
+      if (child.pid !== undefined) {
+        children.delete(child.pid);
+        // Whatever it started in its group goes with it.
+        killGroup(child.pid, "SIGKILL");
+      }
+      finished();
+      done({ code, stdout, stderr });
+    };
+    child.on("error", (error) => {
+      stderr += String(error);
+      end(127);
     });
+    child.on("close", (code, signal) => end(code ?? (signal !== null ? 128 : 1)));
   });
+}
+
+/** Stop every helper process still running (SIGTERM, then SIGKILL); resolves when all have ended. */
+export async function stopChildren(): Promise<void> {
+  const running = [...children.entries()];
+  for (const [pid] of running) killGroup(pid, "SIGTERM");
+  const all = Promise.all(running.map(([, ended]) => ended));
+  const grace = await Promise.race([all.then(() => true), sleep(3000).then(() => false)]);
+  if (!grace) {
+    for (const [pid] of running) killGroup(pid, "SIGKILL");
+    await all;
+  }
 }
 
 /**
@@ -283,7 +339,7 @@ export class ThrowawayBb {
 
   /** The last lines of the launcher's, server's, host daemon's and this plugin's logs, for a failed run. */
   logTails(lines: number, pluginId: string): string {
-    const wanted = this.files().filter((file) => {
+    const wanted = walkFiles(this.work).files.filter((file) => {
       const relative = file.slice(this.work.length + 1);
       return relative === "bb.log" || /^data\/logs\//u.test(relative) || (relative.includes(`/plugins/${pluginId}/`) && relative.includes("/logs/"));
     });
@@ -299,26 +355,6 @@ export class ThrowawayBb {
       ...result,
       ms: performance.now() - started,
     }));
-  }
-
-  /** Every regular file under the work directory (data, HOME, logs, recordings), without following symlinks. */
-  files(): string[] {
-    const files: string[] = [];
-    const walk = (dir: string) => {
-      let entries;
-      try {
-        entries = readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const entry of entries) {
-        const path = join(dir, entry.name);
-        if (entry.isDirectory()) walk(path);
-        else if (entry.isFile()) files.push(path);
-      }
-    };
-    walk(this.work);
-    return files;
   }
 
   private alive(): boolean {
@@ -359,9 +395,20 @@ export class ThrowawayBb {
     return this.stopping;
   }
 
-  /** Delete the fake HOME (it may hold a key) always, the rest once bb has stopped. */
-  remove(): void {
-    rmSync(this.home, { recursive: true, force: true });
-    if (this.stoppedCleanly || this.pid === null) rmSync(this.work, { recursive: true, force: true });
+  /**
+   * Delete the fake HOME (it may hold a key) always, the rest once bb has
+   * stopped. Returns the run directory when anything of it is left (a
+   * failed deletion, or bb did not stop), else null.
+   */
+  remove(): string | null {
+    try {
+      rmSync(this.home, { recursive: true, force: true });
+    } catch {}
+    if (this.stoppedCleanly || this.pid === null) {
+      try {
+        rmSync(this.work, { recursive: true, force: true });
+      } catch {}
+    }
+    return existsSync(this.work) ? this.work : null;
   }
 }

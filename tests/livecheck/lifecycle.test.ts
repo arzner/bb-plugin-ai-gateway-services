@@ -6,14 +6,16 @@
 
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import { portInUse, ThrowawayBb } from "../../tools/livecheck/throwaway-bb.js";
+import { chmodSync } from "node:fs";
+
+import { findBbApp, portInUse, stopChildren, ThrowawayBb } from "../../tools/livecheck/throwaway-bb.js";
+import { freePortPair } from "../helpers/ports.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -96,29 +98,16 @@ async function until(predicate: () => boolean | Promise<boolean>): Promise<void>
   while (!(await predicate())) await new Promise((resolve) => setTimeout(resolve, 20));
 }
 
-/** A free port whose successor is free too (server and host daemon). */
-async function freePortPair(): Promise<number> {
-  for (;;) {
-    const port = await new Promise<number>((resolve) => {
-      const server = net.createServer().listen(0, "127.0.0.1", () => {
-        const { port } = server.address() as net.AddressInfo;
-        server.close(() => resolve(port));
-      });
-    });
-    if (port < 65000 && !(await portInUse(port + 1))) return port;
-  }
-}
-
 async function nothingLeft(state: FakeState, port: number): Promise<void> {
   await until(() => !alive(state.launcher) && !alive(state.child));
   expect(await portInUse(port)).toBe(false);
   expect(await portInUse(port + 1)).toBe(false);
 }
 
-function runLivecheck(args: string[]) {
+function runLivecheck(args: string[], env: Record<string, string> = {}) {
   const child = spawn(process.execPath, ["--import", path.join(ROOT, "tools", "register-ts.mjs"), path.join(ROOT, "tools", "livecheck.ts"), ...args], {
     cwd: ROOT,
-    env: { ...process.env, BB_CLI: "/nonexistent/bb" },
+    env: { ...process.env, BB_CLI: "/nonexistent/bb", ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stdout = "";
@@ -127,6 +116,24 @@ function runLivecheck(args: string[]) {
   child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
   const exited = new Promise<number | null>((resolve) => child.on("exit", (code, signal) => resolve(code ?? (signal === null ? null : -1))));
   return { child, exited, output: () => ({ stdout, stderr }) };
+}
+
+/** A fake npm: `root -g` names an empty directory, `install` starts a child and waits, recording both pids. */
+const FAKE_NPM = `#!/bin/sh
+dir=$(dirname "$0")
+if [ "$1" = "root" ]; then echo "$dir/no-global-modules"; exit 0; fi
+sleep 600 &
+echo "$$ $!" > "$dir/npm.pids"
+wait
+`;
+
+function fakeNpm(): { bin: string; pids: () => number[] | null } {
+  const bin = path.join(dir, "fake-npm-bin");
+  mkdirSync(bin);
+  writeFileSync(path.join(bin, "npm"), FAKE_NPM);
+  chmodSync(path.join(bin, "npm"), 0o755);
+  const file = path.join(bin, "npm.pids");
+  return { bin, pids: () => (existsSync(file) && readFileSync(file, "utf8").trim() !== "" ? readFileSync(file, "utf8").trim().split(" ").map(Number) : null) };
 }
 
 describe("the throwaway bb's lifecycle", () => {
@@ -163,6 +170,56 @@ describe("the throwaway bb's lifecycle", () => {
     expect(await run.exited).toBe(143);
     await nothingLeft(state, port);
     expect(existsSync(path.dirname(state.dataDir))).toBe(false);
+  });
+
+  it("reports the run directory when it cannot be removed", async () => {
+    const bb = await ThrowawayBb.prepare({ port: 40000, version: "0.0.0-fake", appDir: fakeApp, log: () => {} });
+    const locked = path.join(bb.work, "data", "locked");
+    mkdirSync(locked, { recursive: true });
+    writeFileSync(path.join(locked, "file"), "x");
+    chmodSync(locked, 0o500);
+    try {
+      expect(bb.remove()).toBe(bb.work);
+    } finally {
+      chmodSync(locked, 0o700);
+    }
+    expect(bb.remove()).toBeNull();
+    expect(existsSync(bb.work)).toBe(false);
+  });
+
+  it("stops an npm install of bb-app and everything it started on teardown", async () => {
+    const npm = fakeNpm();
+    const saved = { PATH: process.env.PATH, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
+    process.env.PATH = `${npm.bin}${path.delimiter}${process.env.PATH ?? ""}`;
+    process.env.XDG_CACHE_HOME = path.join(dir, "cache");
+    let install: Promise<string>;
+    try {
+      install = findBbApp("9.9.9-fake", undefined, () => {});
+      await until(() => npm.pids() !== null);
+    } finally {
+      process.env.PATH = saved.PATH;
+      if (saved.XDG_CACHE_HOME === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = saved.XDG_CACHE_HOME;
+    }
+    const [shell, child] = npm.pids()!;
+    expect(alive(shell!) && alive(child!)).toBe(true);
+    await stopChildren();
+    await expect(install!).rejects.toThrow(/npm install bb-app@9\.9\.9-fake failed/u);
+    await until(() => !alive(shell!) && !alive(child!));
+  });
+
+  it("stops an npm install of bb-app on SIGTERM", async () => {
+    const npm = fakeNpm();
+    const port = await freePortPair();
+    const run = runLivecheck(["--port", String(port), "--out", path.join(dir, "out")], {
+      PATH: `${npm.bin}${path.delimiter}${process.env.PATH ?? ""}`,
+      XDG_CACHE_HOME: path.join(dir, "cache"),
+    });
+    await until(() => npm.pids() !== null);
+    const [shell, child] = npm.pids()!;
+    run.child.kill("SIGTERM");
+    expect(await run.exited).toBe(143);
+    await until(() => !alive(shell!) && !alive(child!));
   });
 
   it("still stops bb and fails when the start times out and the report cannot be written", async () => {

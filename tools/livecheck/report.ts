@@ -34,9 +34,18 @@ export function overBudget(check: Pick<Check, "ms" | "budgetMs">): boolean {
 /** Keys shorter than this cannot be found reliably (they could occur by chance); the live check refuses them. */
 export const MIN_KEY_LENGTH = 8;
 
-/** The forms a secret takes in text bb or a tool may write: as is, JSON-escaped, URL-encoded. */
+/**
+ * The forms a secret takes in text bb or a tool may write: as is,
+ * JSON-escaped, URL-encoded (`encodeURIComponent`, strict RFC 3986 that also
+ * escapes `!'()*`) and form-encoded (`application/x-www-form-urlencoded`:
+ * `+` for a space, `%7E` for `~`), with upper- and lower-case hex digits.
+ */
 export function secretForms(value: string): string[] {
-  return [...new Set([value, JSON.stringify(value).slice(1, -1), encodeURIComponent(value)])];
+  const component = encodeURIComponent(value);
+  const strict = component.replace(/[!'()*]/gu, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+  const form = new URLSearchParams([["k", value]]).toString().slice(2);
+  const lowerHex = (text: string) => text.replace(/%[0-9A-F]{2}/gu, (escape) => escape.toLowerCase());
+  return [...new Set([value, JSON.stringify(value).slice(1, -1), component, strict, form].flatMap((form) => [form, lowerHex(form)]))];
 }
 
 /**
