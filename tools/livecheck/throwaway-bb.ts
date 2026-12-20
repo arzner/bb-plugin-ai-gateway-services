@@ -115,12 +115,18 @@ export function portInUse(port: number): Promise<boolean> {
  * True when a server could listen on 127.0.0.1:<port> right now. Stricter
  * than `!portInUse()`: a connection whose local end holds the port (any
  * outgoing connection the kernel gave that ephemeral port) accepts nothing,
- * yet makes `listen` fail with EADDRINUSE. Sends nothing to anyone.
+ * yet makes `listen` fail with EADDRINUSE (on Linux; macOS lets the same
+ * user bind over it). Sends nothing to anyone. EADDRINUSE and EACCES mean
+ * "not bindable"; any other error (EMFILE, ...) is thrown, not taken for a
+ * busy port.
  */
 export function portBindable(port: number): Promise<boolean> {
-  return new Promise((done) => {
+  return new Promise((done, fail) => {
     const server = net.createServer();
-    server.once("error", () => done(false));
+    server.once("error", (error: NodeJS.ErrnoException) => {
+      if (error.code === "EADDRINUSE" || error.code === "EACCES") done(false);
+      else fail(error);
+    });
     server.listen({ port, host: "127.0.0.1", exclusive: true }, () => server.close(() => done(true)));
   });
 }

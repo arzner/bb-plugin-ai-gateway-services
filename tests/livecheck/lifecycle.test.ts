@@ -17,7 +17,7 @@ import { chmodSync } from "node:fs";
 
 import { answers, keepOrStop, KEPT_MARKER, keptProjectName, publishKeptMarker, stillServing, writeKeptMarker, type KeptMarker } from "../../tools/livecheck/kept-bb.js";
 import { findBbApp, portBindable, portInUse, stopChildren, ThrowawayBb, touchesLivePorts } from "../../tools/livecheck/throwaway-bb.js";
-import { freePortPair } from "../helpers/ports.js";
+import { freePortPair, releasePortPair } from "../helpers/ports.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -29,23 +29,32 @@ const path = require("node:path");
 const args = process.argv.slice(2);
 const arg = (name) => args[args.indexOf(name) + 1];
 if (args[0] === "--child") {
-  // The "host daemon": holds its port until killed.
-  net.createServer(() => {}).listen(Number(args[1]), "127.0.0.1");
+  // The "host daemon": holds its port until killed, and says so once it is bound.
+  net.createServer(() => {}).listen(Number(args[1]), "127.0.0.1", () => process.send("bound", () => process.disconnect()));
 } else if (args[0] === "stop") {
   // A stop command that stops nothing: only the process-group kill can.
   process.exit(0);
 } else {
   const server = net.createServer(() => {}); // accepts, never answers
   server.listen(Number(arg("--server-port")), "127.0.0.1", () => {
-    // Its stderr goes where the launcher's does: bb.log.
-    const child = spawn(process.execPath, [__filename, "--child", arg("--host-daemon-port")], { stdio: "inherit" });
-    fs.writeFileSync(path.join(__dirname, "..", "state.json"), JSON.stringify({
-      launcher: process.pid,
-      child: child.pid,
-      dataDir: arg("--data-dir"),
-      home: process.env.HOME,
-      env: Object.keys(process.env),
-    }));
+    // Its stderr goes where the launcher's does: bb.log. A child that fails (EADDRINUSE) takes the launcher along.
+    const child = spawn(process.execPath, [__filename, "--child", arg("--host-daemon-port")], { stdio: ["inherit", "inherit", "inherit", "ipc"] });
+    child.on("exit", (code) => code !== null && code !== 0 && process.exit(code));
+    // Written at once, so a test can always clean up both pids; again with hostDaemonBound once the child listens.
+    const publish = (hostDaemonBound) => {
+      const file = path.join(__dirname, "..", "state.json");
+      fs.writeFileSync(file + ".tmp", JSON.stringify({
+        launcher: process.pid,
+        child: child.pid,
+        hostDaemonBound,
+        dataDir: arg("--data-dir"),
+        home: process.env.HOME,
+        env: Object.keys(process.env),
+      }));
+      fs.renameSync(file + ".tmp", file);
+    };
+    publish(false);
+    child.on("message", (message) => message === "bound" && publish(true));
   });
 }
 `;
@@ -75,6 +84,8 @@ if (args[0] === "--child") {
   fs.writeFileSync(path.join(dataDir, "bb-app-runtime.json"), JSON.stringify({ serverUrl: "http://127.0.0.1:" + port, pid: process.pid }));
   fs.writeFileSync(path.join(dataDir, "host-id"), "host_fake1\\n");
   const child = spawn(process.execPath, [__filename, "--child", port, arg("--host-daemon-port")], { stdio: "inherit" });
+  // A child that fails (EADDRINUSE) takes the launcher along, so the start fails at once.
+  child.on("exit", (code) => code !== null && code !== 0 && process.exit(code));
   fs.writeFileSync(path.join(__dirname, "..", "state.json"), JSON.stringify({ launcher: process.pid, child: child.pid, dataDir, home: process.env.HOME, env: [] }));
   setInterval(() => {}, 1000);
 }
@@ -83,6 +94,8 @@ if (args[0] === "--child") {
 interface FakeState {
   launcher: number;
   child: number;
+  /** The never-answering fake: its child listens on the host daemon port. */
+  hostDaemonBound?: boolean;
   dataDir: string;
   home: string;
   env: string[];
@@ -101,6 +114,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  releasePortPair();
   // Never leave a fake behind, whatever the test did.
   const state = readState();
   for (const pid of [state?.launcher, state?.child]) {
@@ -126,9 +140,9 @@ function alive(pid: number): boolean {
   }
 }
 
-/** Resolves once `predicate` holds; the test timeout catches a hang. */
-async function until(predicate: () => boolean | Promise<boolean>): Promise<void> {
-  while (!(await predicate())) await new Promise((resolve) => setTimeout(resolve, 20));
+/** Resolves once `predicate` holds, or once `signal` aborts (it lost a race); the test timeout catches a hang. */
+async function until(predicate: () => boolean | Promise<boolean>, signal?: AbortSignal): Promise<void> {
+  while (signal?.aborted !== true && !(await predicate())) await new Promise((resolve) => setTimeout(resolve, 20));
 }
 
 async function nothingLeft(state: FakeState, port: number): Promise<void> {
@@ -178,6 +192,7 @@ describe("the throwaway bb's lifecycle", () => {
     const bb = await ThrowawayBb.prepare({ port, version: "0.0.0-fake", appDir: fakeApp, startTimeoutMs: 1500, log: () => {} });
     try {
       await expect(bb.launch()).rejects.toThrow(/did not answer/u);
+      await until(() => readState() !== null);
     } finally {
       for (const [key, value] of Object.entries(saved)) {
         if (value === undefined) delete process.env[key];
@@ -194,7 +209,9 @@ describe("the throwaway bb's lifecycle", () => {
     expect(existsSync(bb.work)).toBe(false);
   });
 
-  it("refuses to start when a connection holds the host daemon port, though nothing listens there", async () => {
+  // Linux only: there a connected socket without SO_REUSEADDR blocks a bind of its local port. On
+  // macOS libuv's SO_REUSEADDR lets the same user bind over an established connection.
+  it.skipIf(process.platform !== "linux")("refuses to start when a connection holds the host daemon port, though nothing listens there (Linux)", async () => {
     const server = net.createServer((socket) => socket.on("error", () => {}));
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
     const clients: net.Socket[] = [];
@@ -227,12 +244,19 @@ describe("the throwaway bb's lifecycle", () => {
   it("stops bb and deletes its files on SIGTERM while waiting for bb to answer", async () => {
     const port = await freePortPair();
     const run = runLivecheck(["--bb-app", fakeApp, "--port", String(port), "--start-timeout", "60", "--out", path.join(dir, "out")]);
-    await Promise.race([
-      until(() => readState() !== null && run.output().stdout.includes("starting on")),
-      run.exited.then((code) => {
-        throw new Error(`the live check ended (${code}) before bb started: ${JSON.stringify(run.output())}`);
-      }),
-    ]);
+    // Until the host daemon port is really bound; a live check that ends first fails the test at once.
+    const raced = new AbortController();
+    try {
+      await Promise.race([
+        until(() => readState()?.hostDaemonBound === true && run.output().stdout.includes("starting on"), raced.signal),
+        run.exited.then((code) => {
+          if (!raced.signal.aborted) throw new Error(`the live check ended (${code}) before bb started: ${JSON.stringify(run.output())}`);
+        }),
+      ]);
+    } finally {
+      raced.abort();
+    }
+    expect(await portInUse(port + 1)).toBe(true);
     const state = readState()!;
     run.child.kill("SIGTERM");
     expect(await run.exited).toBe(143);
@@ -352,26 +376,33 @@ describe("the throwaway bb's lifecycle", () => {
     expect(existsSync(path.dirname(state.dataDir))).toBe(false);
   });
 
-  /** A ThrowawayBb of the serving fake, started; its marker as --keep would write it. */
+  /**
+   * A ThrowawayBb of the serving fake, started; its marker as --keep would write it. A start that
+   * fails with EADDRINUSE (another run bound a port after the pair was checked) gets one more pair.
+   */
   async function servingBb(): Promise<{ bb: ThrowawayBb; port: number; marker: KeptMarker }> {
     writeFileSync(path.join(fakeApp, "dist", "bb-app.js"), SERVING_LAUNCHER);
-    const port = await freePortPair();
-    const bb = await ThrowawayBb.prepare({ port, version: "0.0.0-fake", appDir: fakeApp, startTimeoutMs: 30_000, log: () => {} });
-    try {
-      await bb.launch();
-    } catch (error) {
-      // The fake's processes write to bb.log: a crash of the one that serves shows there.
-      const log = existsSync(bb.logPath) ? readFileSync(bb.logPath, "utf8").trim() : "";
-      await bb.stop();
-      bb.remove();
-      throw new Error(`${(error as Error).message}; bb.log: ${log === "" ? "(empty)" : log}`);
+    for (let attempt = 1; ; attempt += 1) {
+      const port = await freePortPair();
+      const bb = await ThrowawayBb.prepare({ port, version: "0.0.0-fake", appDir: fakeApp, startTimeoutMs: 30_000, log: () => {} });
+      try {
+        await bb.launch();
+      } catch (error) {
+        // The fake's processes write to bb.log: a crash of the one that serves shows there.
+        const log = existsSync(bb.logPath) ? readFileSync(bb.logPath, "utf8").trim() : "";
+        await bb.stop();
+        bb.remove();
+        releasePortPair(port);
+        if (attempt === 1 && log.includes("EADDRINUSE")) continue;
+        throw new Error(`${(error as Error).message}; bb.log: ${log === "" ? "(empty)" : log}`);
+      }
+      const nonce = "0a1b2c3d4e5f6789";
+      return {
+        bb,
+        port,
+        marker: { version: 1, base: bb.base, port, work: bb.work, dataDir: bb.dataDir, home: bb.home, app: fakeApp, nonce, project: { name: keptProjectName(nonce), path: path.join(bb.work, "demo") } },
+      };
     }
-    const nonce = "0a1b2c3d4e5f6789";
-    return {
-      bb,
-      port,
-      marker: { version: 1, base: bb.base, port, work: bb.work, dataDir: bb.dataDir, home: bb.home, app: fakeApp, nonce, project: { name: keptProjectName(nonce), path: path.join(bb.work, "demo") } },
-    };
   }
 
   it("does not count a bb as serving when only its launcher died and the server still answers", async () => {

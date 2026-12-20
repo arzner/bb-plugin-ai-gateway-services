@@ -5,6 +5,11 @@
  * so by default these only catch gross regressions (a hang, an algorithm that
  * stopped yielding). Set `BB_PERF_STRICT=1` on a quiet machine for the tight
  * limits that guard the real performance goals.
+ *
+ * Prefer the thread's CPU time (`process.threadCpuUsage()`) for the strict
+ * bound: load does not stretch it. It does not see a thread that blocks
+ * without computing (synchronous I/O, `Atomics.wait`, a sync child process),
+ * so keep a loose wall-clock bound beside it for those.
  */
 export const PERF_STRICT = process.env.BB_PERF_STRICT === "1";
 

@@ -195,8 +195,10 @@ describe("5-minute recordings, end to end", () => {
       }
       // The performance goals, in this thread's CPU time: load cannot stretch it, so the bounds stay
       // tight with BB_PERF_STRICT=1 on any machine. Without it they only catch a decoder that stopped
-      // yielding (seconds of CPU between two ticks). The wall-clock bounds only catch a hang: on a
-      // loaded machine wall time is mostly the time the process waited for a CPU.
+      // yielding (seconds of CPU between two ticks). CPU time does not see a thread that blocks
+      // without computing (synchronous I/O, Atomics.wait, a sync child process): that holds the loop
+      // as well, and only the wall-clock bounds catch it. They are hang guards: on a loaded machine
+      // wall time is mostly the time the process waited for a CPU.
       expect(longestCpuStall).toBeLessThan(perfLimit(100, 1000));
       expect(cpuElapsed).toBeLessThan(perfLimit(20_000, 30_000));
       expect(longestStall).toBeLessThan(20_000);

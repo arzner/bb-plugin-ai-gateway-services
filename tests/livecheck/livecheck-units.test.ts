@@ -13,7 +13,7 @@ import { overBudget, Redactor, renderReport, type Check } from "../../tools/live
 import net from "node:net";
 
 import { checkPort, isolatedEnv, portBindable, portInUse, touchesLivePorts, which } from "../../tools/livecheck/throwaway-bb.js";
-import { ephemeralRange, freePortPair, pairCandidate } from "../helpers/ports.js";
+import { ephemeralRange, freePortPair, MAX_ATTEMPTS, pairCandidate, releasePortPair } from "../helpers/ports.js";
 
 function longRecording(overrides: Partial<Recording> = {}): Recording {
   return {
@@ -128,6 +128,8 @@ describe("budgets, redaction and the report", () => {
 });
 
 describe("the throwaway bb's isolation", () => {
+  afterEach(() => releasePortPair());
+
   it("never probes the working bb's ports when picking a free pair for tests", async () => {
     expect([38884, 38885, 38886, 38887, 38888].map(touchesLivePorts)).toEqual([false, true, true, true, false]);
     const offered = [38885, 38886, 38887, 41000];
@@ -147,6 +149,45 @@ describe("the throwaway bb's isolation", () => {
     const offered = [30000, 30010, 30020];
     const busy = new Set([30000, 30011]);
     expect(await freePortPair(async () => offered.shift()!, async (candidate) => !busy.has(candidate))).toBe(30020);
+  });
+
+  it("never hands overlapping pairs to concurrent callers, and frees a pair on release", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "aigws-ports-"));
+    try {
+      // Both callers are offered the same candidates; 30101 is also the host daemon port of 30100.
+      const offers = () => {
+        const offered = [30100, 30101, 30102, 30103];
+        return async () => offered.shift()!;
+      };
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      // The first caller holds its reservation while the second one picks.
+      const first = freePortPair(offers(), async () => (await gate, true), dir);
+      const second = await freePortPair(offers(), async () => true, dir);
+      release();
+      expect(await first).toBe(30100);
+      expect(second).toBe(30102);
+      releasePortPair(30100);
+      expect(await freePortPair(offers(), async () => true, dir)).toBe(30100);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("gives up after a bounded number of candidates, and passes on errors other than a busy port", async () => {
+    await expect(freePortPair(async () => 38886, async () => true)).rejects.toThrow(`no free port pair after ${MAX_ATTEMPTS} attempts`);
+    await expect(freePortPair(async () => 30200, async () => false)).rejects.toThrow(/no free port pair/u);
+    const emfile = Object.assign(new Error("too many open files"), { code: "EMFILE" });
+    await expect(
+      freePortPair(
+        async () => 30300,
+        async () => {
+          throw emfile;
+        },
+      ),
+    ).rejects.toBe(emfile);
+    // The failed pick left no reservation behind.
+    expect(await freePortPair(async () => 30300, async () => true)).toBe(30300);
   });
 
   it("picks test pairs outside the range the kernel hands out for outgoing connections", () => {
@@ -170,7 +211,9 @@ describe("the throwaway bb's isolation", () => {
     }
   });
 
-  it("counts a port held by a connection's local end as not bindable, though nothing listens there", async () => {
+  // Linux only: there a connected socket without SO_REUSEADDR blocks a bind of its local port. On
+  // macOS libuv's SO_REUSEADDR lets the same user bind over an established connection.
+  it.skipIf(process.platform !== "linux")("counts a port held by a connection's local end as not bindable, though nothing listens there (Linux)", async () => {
     const server = net.createServer((socket) => socket.on("error", () => {}));
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
     const client = net.connect({ host: "127.0.0.1", port: (server.address() as net.AddressInfo).port });
