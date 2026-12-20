@@ -12,6 +12,10 @@ import { readFileSync } from "node:fs";
 const args = process.argv.slice(2);
 const checkIndex = args.indexOf("--check");
 const noticesPath = checkIndex >= 0 ? args[checkIndex + 1] : null;
+if (checkIndex >= 0 && (!noticesPath || noticesPath.startsWith("--"))) {
+  console.error("--check needs the notices file, for example --check THIRD_PARTY_NOTICES.md");
+  process.exit(2);
+}
 const mapPath =
   args.find((arg, i) => !arg.startsWith("--") && (checkIndex < 0 || i !== checkIndex + 1)) ?? "dist/server.js.map";
 
@@ -42,11 +46,43 @@ for (const line of map.mappings.split(";")) {
   }
 }
 
+/**
+ * The npm package a source path belongs to. Segments are read left to right:
+ * a segment that is exactly `node_modules` is followed by a package name (one
+ * segment, two for `@scope/name`), consumed whole, so a package named
+ * `node_modules` (`@demo/node_modules`) is not taken for a nested
+ * `node_modules` directory; the last package found wins (a nested dependency
+ * is its own package). Null outside node_modules.
+ */
+function packageOf(path) {
+  const segments = path.split(/[\\/]/u);
+  let found = null;
+  let i = 0;
+  while (i < segments.length) {
+    if (segments[i] !== "node_modules") {
+      i += 1;
+      continue;
+    }
+    const first = segments[i + 1];
+    if (!first) return found;
+    if (first.startsWith("@")) {
+      const second = segments[i + 2];
+      if (!second) return found;
+      found = `${first}/${second}`;
+      i += 3;
+    } else {
+      found = first;
+      i += 2;
+    }
+  }
+  return found;
+}
+
 const packages = new Map();
 map.sources.forEach((path, i) => {
-  const match = /node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(path);
-  if (!match || segmentsPerSource[i] === 0) return;
-  packages.set(match[1], (packages.get(match[1]) ?? 0) + segmentsPerSource[i]);
+  const name = packageOf(path);
+  if (!name || segmentsPerSource[i] === 0) return;
+  packages.set(name, (packages.get(name) ?? 0) + segmentsPerSource[i]);
 });
 const sorted = [...packages.entries()].sort(([a], [b]) => a.localeCompare(b));
 for (const [name, segments] of sorted) console.log(`${name}\t${segments} mapped segments`);
