@@ -617,10 +617,8 @@ describe("review regressions", () => {
       secondStarted = resolve;
     });
     const omni = fakeOmniRoute({ delayMs: 5000, onStart: () => secondStarted() });
-    let first = true;
     gateway = await startFakeGateway(async (req, res) => {
-      if (first) {
-        first = false;
+      if ((req.form!.get("file") as File).name === "chunk-001.wav") {
         await started;
         res.writeHead(403, { "content-type": "application/json" });
         res.write('{"error":{"message":"forbidden');
@@ -641,7 +639,7 @@ describe("review regressions", () => {
     expect(Date.now() - startedAt).toBeLessThan(1500);
     await new Promise((resolve) => setTimeout(resolve, 100));
     // Chunk 2 was cancelled in flight; chunks 3 and 4 never left the queue.
-    expect(gateway.requests.map((request) => (request.form!.get("file") as File).name)).toEqual(["chunk-001.wav", "chunk-002.wav"]);
+    expect(gateway.requests.map((request) => (request.form!.get("file") as File).name).sort()).toEqual(["chunk-001.wav", "chunk-002.wav"]);
     expect(omni.aborted).toBe(1);
     expect(omni.statuses).toEqual([]);
     expect(transcriber.semaphore.inFlight).toBe(0);
@@ -782,11 +780,45 @@ describe("review regressions", () => {
     expect(uploadIdentity("a.webm", "audio/webm;codecs=opus", "webm")).toEqual({ name: "a.webm", type: "audio/webm;codecs=opus" });
     expect(uploadIdentity("voice.m4a", "audio/webm", "mp4")).toEqual({ name: "voice.m4a", type: "audio/mp4" });
     expect(uploadIdentity("noext", "audio/webm", "ogg")).toEqual({ name: "noext.ogg", type: "audio/ogg" });
+    expect(uploadIdentity("speech.mka", "audio/x-matroska", "matroska")).toEqual({ name: "speech.mka", type: "audio/x-matroska" });
+    // Chrome labels its DocType-matroska PCM recordings audio/webm: kept.
+    expect(uploadIdentity("rec.webm", "audio/webm;codecs=pcm", "matroska")).toEqual({ name: "rec.webm", type: "audio/webm;codecs=pcm" });
+    expect(uploadIdentity("speech.mp3", "audio/mpeg", "matroska")).toEqual({ name: "speech.mka", type: "audio/x-matroska" });
+    expect(uploadIdentity("speech.mp3", "audio/mpeg", "webm")).toEqual({ name: "speech.webm", type: "audio/webm" });
+    expect(uploadIdentity("clip.mka", "audio/x-matroska", "webm")).toEqual({ name: "clip.mka", type: "audio/x-matroska" });
+    expect(defaultFileName("audio/x-matroska")).toBe("recording.mka");
     expect(uploadIdentity(null, null, null)).toEqual({ name: "recording.webm", type: null });
     expect(uploadIdentity("x.flac", "audio/flac", null)).toEqual({ name: "x.flac", type: "audio/flac" });
   });
 
+  it("keeps the prompt for later dictations after a structured value error", async () => {
+    const body = {
+      error: {
+        message: "Unsupported parameter value for 'prompt': maximum length is 224 tokens",
+        code: "invalid_value",
+        param: "prompt",
+      },
+    };
+    const { transcriber, target, gateway } = await setup({ inject: [{ status: 400, body }] }, {}, { voiceModel: "whisper-1" });
+    expect((await transcriber.transcribe(target, fakeRecording(10, "first"), { signal: signal(), hint: "x".repeat(2000) })).text).toBe(
+      "first",
+    );
+    expect((await transcriber.transcribe(target, fakeRecording(10, "next"), { signal: signal(), hint: "names" })).text).toBe(
+      "next [prompt: names]",
+    );
+    expect(gateway.requests.map((request) => request.form!.has("prompt"))).toEqual([true, false, true]);
+    expect(classifyPromptRejection(JSON.stringify(body))).toBe("hint");
+  });
+
   it("classifies prompt rejections", () => {
+    expect(classifyPromptRejection('{"error":{"message":"Unsupported parameter value for \'prompt\'","code":null,"param":null}}')).toBe("hint");
+    expect(classifyPromptRejection('{"error":{"message":"Unrecognized request argument supplied: prompt","code":"400","param":null}}')).toBe(
+      "unsupported",
+    );
+    expect(classifyPromptRejection('{"error":{"message":"Unsupported parameter: prompt","code":"unsupported_parameter","param":"language"}}')).toBe(
+      "none",
+    );
+    expect(classifyPromptRejection('{"error":{"message":"prompt is not supported","code":"string_too_long","param":"prompt"}}')).toBe("hint");
     expect(classifyPromptRejection('{"error":{"message":"Invalid parameter: prompt must be shorter than 224 tokens"}}')).toBe("hint");
     expect(classifyPromptRejection('{"error":{"message":"prompt is not allowed to exceed 224 tokens"}}')).toBe("hint");
     expect(classifyPromptRejection('{"error":{"message":"Invalid value for prompt"}}')).toBe("hint");

@@ -6,7 +6,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import { demuxAudio, encodeWav } from "../src/audio/index.js";
-import { embeddedRecordingAudio } from "../src/recording.js";
+import { ebmlDocType, embeddedRecordingAudio } from "../src/recording.js";
 import { GatewayTranscriptionError, Transcriber, VOICE_TASK_BUDGET_MS } from "../src/transcribe.js";
 import { buildWebm, fixture, packetData, packetPools, pausedSchedule, scheduledPackets, speechLike, toInt16 } from "./audio/helpers.js";
 import { startFakeGateway, type FakeGateway } from "./helpers/fake-gateway.js";
@@ -43,6 +43,24 @@ function longWebm(seconds = 300): Uint8Array {
   const track = demuxAudio(fixture("chrome-159-opus.webm"));
   const packets = scheduledPackets(packetPools(packetData(track), 0.06), 0.06, pausedSchedule(seconds, 41, 0.5), seconds);
   return buildWebm({ codecId: "A_OPUS", codecPrivate: track.codecPrivate, sampleRate: 48000, channels: 1, frameMs: 60, frames: packets });
+}
+
+/** The MP3 fixture's frames in a Matroska file whose EBML DocType is `matroska`. */
+function mp3InMatroska(): Uint8Array {
+  const frames = packetData(demuxAudio(fixture("mp3-44k-stereo.mp3")));
+  const webm = buildWebm({ codecId: "A_MPEG/L3", sampleRate: 44100, channels: 2, frameMs: (1152 / 44100) * 1000, frames });
+  // Replace buildWebm's EBML header (DocType "webm") with one declaring DocType "matroska".
+  expect(ebmlDocType(webm)).toBe("webm");
+  const sizeLength = Math.clz32(webm[4]!) - 23;
+  let size = webm[4]! & (0xff >> sizeLength);
+  for (let index = 1; index < sizeLength; index += 1) size = size * 256 + webm[4 + index]!;
+  const headerEnd = 4 + sizeLength + size;
+  const header = Uint8Array.of(0x1a, 0x45, 0xdf, 0xa3, 0x8b, 0x42, 0x82, 0x88, ...new TextEncoder().encode("matroska"));
+  const out = new Uint8Array(header.byteLength + webm.byteLength - headerEnd);
+  out.set(header);
+  out.set(webm.subarray(headerEnd), header.byteLength);
+  expect(ebmlDocType(out)).toBe("matroska");
+  return out;
 }
 
 const FAST_FIXTURES: Array<[string, string]> = [
@@ -119,8 +137,12 @@ describe("real recordings, end to end", () => {
     const samples = toInt16(speechLike(16000, 330, [[1, 100]], 7, false));
     const result = await transcriber.transcribe(target, file(encodeWav(samples), "cli.wav", "audio/wav"), { signal: signal() });
     expect(result.path).toBe("chunked");
-    expect(gateway.requests.length).toBeLessThan(3);
-    expect(result.chunks).toBe(gateway.requests.length);
+    const uploads = gateway.requests.map((request) => (request.form!.get("file") as File).name);
+    // The speech is uploaded and transcribed; only the silent tail is skipped.
+    expect(uploads).toContain("chunk-001.wav");
+    expect(uploads.length).toBeLessThan(3);
+    expect(result.chunks).toBe(uploads.length);
+    expect(result.text).toMatch(/^\[chunk-001\.wav \d+\.\d s\]/u);
   });
 
   it("corrects a WAV that BB labelled audio/webm", async () => {
@@ -130,6 +152,19 @@ describe("real recordings, end to end", () => {
     });
     const upload = gateway.requests[0]!.form!.get("file") as File;
     expect([upload.name, upload.type]).toEqual(["speech.wav", "audio/wav"]);
+  });
+
+  it("keeps Matroska names and types for an MP3-in-Matroska recording, and names a mislabelled one Matroska", async () => {
+    const { transcriber, target, gateway } = await setup();
+    const bytes = mp3InMatroska();
+    const first = await transcriber.transcribe(target, file(bytes, "speech.mka", "audio/x-matroska"), { signal: signal() });
+    await transcriber.transcribe(target, file(bytes, "speech.mp3", "audio/mpeg"), { signal: signal() });
+    expect(first).toMatchObject({ path: "whole", reason: "short" });
+    const uploads = gateway.requests.map((request) => request.form!.get("file") as File);
+    expect(uploads.map((upload) => [upload.name, upload.type])).toEqual([
+      ["speech.mka", "audio/x-matroska"],
+      ["speech.mka", "audio/x-matroska"],
+    ]);
   });
 
   it("refuses an unsupported codec without uploading it", async () => {

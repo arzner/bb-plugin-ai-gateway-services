@@ -53,6 +53,11 @@ export function isCodexTranscribeModel(model: string): boolean {
 // ---------------------------------------------------------------------------
 
 export type { AudioContainer };
+/**
+ * Container as uploaded: the library's, with Matroska files whose EBML
+ * DocType is `matroska` told apart from WebM (DocType `webm`).
+ */
+export type UploadContainer = AudioContainer | "matroska";
 
 export interface RecordingPlan {
   /**
@@ -69,7 +74,7 @@ export interface RecordingPlan {
   /** Whether `split` can decode and split this recording. */
   canSplit: boolean;
   /** Container detected from the bytes (they decide over BB's MIME type), `null` when unknown. */
-  container: AudioContainer | null;
+  container: UploadContainer | null;
   /** Short reason for logs and the CLI (`short`, `long`, `small-file`, ...). */
   reason: string;
   /** User-facing reason when the recording cannot be read. */
@@ -100,8 +105,17 @@ export interface RecordingAudio {
 // Upload name and MIME type
 // ---------------------------------------------------------------------------
 
-const CONTAINER_TYPES: Record<AudioContainer, { mimeType: string; aliases: readonly string[]; extensions: readonly string[] }> = {
-  webm: { mimeType: "audio/webm", aliases: ["audio/webm", "video/webm"], extensions: ["webm"] },
+/**
+ * WebM is a Matroska profile, and browsers label loosely within the family:
+ * Chrome's `MediaRecorder` writes DocType `matroska` for `audio/webm;codecs=pcm`.
+ * So any WebM or Matroska label is kept for either DocType; only a label
+ * from another family is replaced, by the type the DocType names.
+ */
+const EBML_TYPES = ["audio/webm", "video/webm", "audio/x-matroska", "video/x-matroska", "audio/matroska", "video/matroska"];
+
+const CONTAINER_TYPES: Record<UploadContainer, { mimeType: string; aliases: readonly string[]; extensions: readonly string[] }> = {
+  webm: { mimeType: "audio/webm", aliases: EBML_TYPES, extensions: ["webm", "mka", "mkv"] },
+  matroska: { mimeType: "audio/x-matroska", aliases: EBML_TYPES, extensions: ["mka", "mkv", "webm"] },
   ogg: { mimeType: "audio/ogg", aliases: ["audio/ogg", "application/ogg", "audio/opus", "video/ogg"], extensions: ["ogg", "oga", "opus"] },
   mp4: { mimeType: "audio/mp4", aliases: ["audio/mp4", "audio/x-m4a", "audio/m4a", "video/mp4"], extensions: ["m4a", "mp4"] },
   wav: { mimeType: "audio/wav", aliases: ["audio/wav", "audio/wave", "audio/x-wav", "audio/vnd.wave"], extensions: ["wav", "wave"] },
@@ -116,10 +130,10 @@ function mediaType(value: string | null): string {
 /** A file name whose extension matches the MIME type; gateways often look at it. */
 export function defaultFileName(mimeType: string | null): string {
   const type = mediaType(mimeType);
-  for (const info of Object.values(CONTAINER_TYPES)) {
-    if (info.aliases.includes(type)) return `recording.${info.extensions[0]!}`;
-  }
-  return "recording.webm";
+  const infos = Object.values(CONTAINER_TYPES);
+  // The container whose own type this is (Matroska, not the WebM profile), then any alias.
+  const info = infos.find((entry) => entry.mimeType === type) ?? infos.find((entry) => entry.aliases.includes(type));
+  return `recording.${info?.extensions[0] ?? "webm"}`;
 }
 
 /**
@@ -131,7 +145,7 @@ export function defaultFileName(mimeType: string | null): string {
 export function uploadIdentity(
   fileName: string | null,
   mimeType: string | null,
-  container: AudioContainer | null,
+  container: UploadContainer | null,
 ): { name: string; type: string | null } {
   if (container === null) return { name: fileName || defaultFileName(mimeType), type: mimeType };
   const info = CONTAINER_TYPES[container];
@@ -341,24 +355,48 @@ export function parseRetryAfter(value: string | null, now: number = Date.now()):
   return Math.max(0, date - now);
 }
 
-const PROMPT_PARAMETER_CODES = new Set(["unsupported_parameter", "unknown_parameter", "unrecognized_parameter", "extra_forbidden"]);
+/** Structured codes that say a field is not accepted at all. */
+const UNSUPPORTED_FIELD_CODES = new Set(["unsupported_parameter", "unknown_parameter", "unrecognized_parameter", "extra_forbidden"]);
+/** Structured codes that reject a field's value (length, type, range): about this hint only. */
+const VALUE_ERROR_CODES = new Set([
+  "invalid_value",
+  "invalid_parameter_value",
+  "unsupported_value",
+  "value_error",
+  "invalid_type",
+  "string_too_long",
+  "too_long",
+  "out_of_range",
+  "max_length_exceeded",
+  "context_length_exceeded",
+]);
 /**
  * Messages that say the gateway has no `prompt` field at all. Invalid values
  * and length limits ("Invalid parameter: prompt must be shorter than 224
- * tokens", "prompt is not allowed to exceed ...") are about this hint and
- * deliberately do not match.
+ * tokens", "Unsupported parameter value for 'prompt'", "prompt is not
+ * allowed to exceed ...") are about this hint and deliberately do not match.
  */
 const PROMPT_UNSUPPORTED_MESSAGE =
-  /\b(?:unrecognized|unknown|unsupported|unexpected|extra) (?:request )?(?:argument|parameter|field|key|input)s?\b[^.]{0,60}\bprompt\b|\bprompt\b["'`]?\s*(?:(?:field|parameter|argument)\s+)?(?:is\s+)?(?:not\s+(?:supported|allowed|permitted|accepted|recognized)|unsupported|unrecognized|unknown)\b(?!\s+(?:to|when|if|above|beyond|longer|more|exceed)\b)/iu;
+  /\b(?:unrecognized|unknown|unsupported|unexpected|extra) (?:request )?(?:argument|parameter|field|key|input)s?\b(?!\s+values?\b)[^.]{0,60}\bprompt\b|\bprompt\b["'`]?\s*(?:(?:field|parameter|argument)\s+)?(?:is\s+)?(?:not\s+(?:supported|allowed|permitted|accepted|recognized)|unsupported|unrecognized|unknown)\b(?!\s+(?:to|when|if|above|beyond|longer|more|exceed)\b)/iu;
 
-/** How a `400` body that may concern the `prompt` field is to be read. */
+/**
+ * How a `400` body that may concern the `prompt` field is to be read.
+ * Structured information decides first: a `param` other than `prompt` is
+ * about another field; a value error is about this hint; only an
+ * unsupported-field code for `prompt` (or no `param`) says the field itself
+ * is not accepted. The message is read only without a specific code.
+ */
 export function classifyPromptRejection(body: string): PromptRejection {
   if (!/\bprompt\b/iu.test(body)) return "none";
   const parsed = parseErrorBody(body);
-  if (parsed.code !== undefined && PROMPT_PARAMETER_CODES.has(parsed.code.toLowerCase())) {
-    if (parsed.param === undefined || parsed.param === "prompt") return "unsupported";
-  }
-  return PROMPT_UNSUPPORTED_MESSAGE.test(parsed.message) || PROMPT_UNSUPPORTED_MESSAGE.test(body) ? "unsupported" : "hint";
+  const param = parsed.param?.trim();
+  if (param !== undefined && param !== "" && param !== "prompt") return "none";
+  // A numeric code only repeats the HTTP status.
+  const code = parsed.code !== undefined && !/^\d+$/u.test(parsed.code) ? parsed.code.toLowerCase() : undefined;
+  if (code !== undefined && UNSUPPORTED_FIELD_CODES.has(code)) return "unsupported";
+  if (code !== undefined && VALUE_ERROR_CODES.has(code)) return "hint";
+  const message = parsed.message !== "" ? parsed.message : body;
+  return PROMPT_UNSUPPORTED_MESSAGE.test(message) ? "unsupported" : "hint";
 }
 
 const transcriptSchema = z.looseObject({ text: z.string() });

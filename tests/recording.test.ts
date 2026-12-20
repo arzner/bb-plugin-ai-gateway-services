@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { encodeWav } from "../src/audio/index.js";
-import { embeddedRecordingAudio } from "../src/recording.js";
+import { ebmlDocType, embeddedRecordingAudio } from "../src/recording.js";
 import { fixture, speechLike, toInt16 } from "./audio/helpers.js";
 
 const signal = () => new AbortController().signal;
@@ -38,6 +38,13 @@ describe("embedded recording audio (adapter over src/audio)", () => {
     for (const chunk of chunks) expect(chunk.durationSeconds).toBeLessThanOrEqual(110);
     expect(chunks[0]!.silent).toBe(false);
     expect(chunks.at(-1)!.silent).toBe(true);
+  });
+
+  it("reads the EBML DocType from the header only", () => {
+    expect(ebmlDocType(fixture("chrome-159-opus.webm"))).toBe("webm");
+    expect(ebmlDocType(Uint8Array.of(0x1a, 0x45, 0xdf, 0xa3, 0x8b, 0x42, 0x82, 0x88, ...new TextEncoder().encode("matroska")))).toBe("matroska");
+    expect(ebmlDocType(Uint8Array.of(0x1a, 0x45, 0xdf, 0xa3, 0x8b, 0x42, 0x82, 0x88, 0x6d))).toBeNull();
+    expect(ebmlDocType(fixture("opus-48k-mono.ogg"))).toBeNull();
   });
 
   it("stops planning and splitting when the signal aborts", async () => {
