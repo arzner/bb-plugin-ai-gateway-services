@@ -43,7 +43,7 @@ const MAX_CHUNKS = 1024;
  * the duration returned is the one every reader agrees on.
  *
  * The declared data size is trusted only when what follows it is metadata:
- * a chain of chunks that ends with the file, or one that starts with a known
+ * a chain of chunks that ends with the file, or one that reaches a known
  * metadata chunk (a tag cut short by the end of the file is still a tag). A
  * writer that crashed or was killed before it updated the header leaves a
  * size that is too small, followed by the rest of its samples; then, as for a
@@ -120,7 +120,7 @@ function isChunkId(bytes: Uint8Array, offset: number): boolean {
  * cue points, sampler and loop data, peak envelopes and padding.
  */
 const METADATA_CHUNK_IDS = new Set([
-  "LIST", "id3 ", "ID3 ", "ID32", "cue ", "bext", "iXML", "axml", "cart", "umid", "chna", "dbmd", "fact", "smpl", "inst",
+  "LIST", "id3 ", "ID3 ", "ID32", "CSET", "cue ", "bext", "iXML", "axml", "cart", "umid", "chna", "dbmd", "fact", "smpl", "inst",
   "acid", "plst", "levl", "PEAK", "DISP", "_PMX", "JUNK", "junk", "PAD ", "FLLR", "MD5 ",
 ]);
 
@@ -128,8 +128,8 @@ const METADATA_CHUNK_IDS = new Set([
  * What the bytes from `from` to the end of the file are:
  * - `hidden`: a chain of chunks that reaches another data or format chunk;
  * - `metadata`: a chain of chunks with printable IDs and sizes that fit the file,
- *   or one that starts with a known metadata chunk (whatever follows it, even if
- *   the end of the file cuts it short: a leftover of samples does not spell `LIST`);
+ *   or one that reaches a known metadata chunk (whatever follows that chunk, even
+ *   if the end of the file cuts it short: a leftover of samples does not spell `LIST`);
  * - `samples`: anything else.
  * Fewer than 8 bytes left over count as padding, and the last chunk may lack its pad byte.
  */
@@ -141,7 +141,7 @@ function walkChunks(bytes: Uint8Array, from: number, chunks: number): "metadata"
     if (!isChunkId(bytes, offset)) return tagged ? "metadata" : "samples";
     const id = ascii(bytes, offset, 4);
     if (id === "data" || id === "fmt ") return "hidden";
-    if (offset === from) tagged = METADATA_CHUNK_IDS.has(id);
+    if (METADATA_CHUNK_IDS.has(id)) tagged = true;
     const size = u32le(bytes, offset + 4);
     const end = offset + 8 + size;
     if (end > bytes.length) return tagged ? "metadata" : "samples";

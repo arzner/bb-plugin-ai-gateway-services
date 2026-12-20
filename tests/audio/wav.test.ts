@@ -149,6 +149,9 @@ describe("parseWavHeader", () => {
     expect(info(cover.subarray(0, cover.length - 1))).toMatchObject(declared);
     expect(info(chunk("bext", 602).subarray(0, 100))).toMatchObject(declared);
     expect(info(chunk("LIST", 33), new Uint8Array(8))).toMatchObject(declared);
+    // ...also behind complete chunks: a character-set chunk, then the cut-short cover tag.
+    expect(info(chunk("CSET", 8), cover.subarray(0, cover.length - 1))).toMatchObject(declared);
+    expect(info(chunk("XYZW", 26), chunk("LIST", 33), chunk("id3 ", 100).subarray(0, 50))).toMatchObject(declared);
 
     // Bytes that are not metadata are samples the header does not count.
     const samples = (bytes: number) => ({ durationSeconds: 2 + bytes / 2 / 8000, sizeRecovered: true });
