@@ -10,8 +10,10 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { checkUpstream, liveCredentials } from "../../tools/livecheck/credentials.js";
 import { checkChunks, parseTranscript, type Recording } from "../../tools/livecheck/recordings.js";
 import { overBudget, Redactor, renderReport, type Check } from "../../tools/livecheck/report.js";
-import { checkPort, isolatedEnv, touchesLivePorts, which } from "../../tools/livecheck/throwaway-bb.js";
-import { freePortPair } from "../helpers/ports.js";
+import net from "node:net";
+
+import { checkPort, isolatedEnv, portBindable, portInUse, touchesLivePorts, which } from "../../tools/livecheck/throwaway-bb.js";
+import { ephemeralRange, freePortPair, pairCandidate } from "../helpers/ports.js";
 
 function longRecording(overrides: Partial<Recording> = {}): Recording {
   return {
@@ -134,11 +136,55 @@ describe("the throwaway bb's isolation", () => {
       async () => offered.shift()!,
       async (candidate) => {
         probed.push(candidate);
-        return false;
+        return true;
       },
     );
     expect(port).toBe(41000);
-    expect(probed).toEqual([41001]);
+    expect(probed).toEqual([41000, 41001]);
+  });
+
+  it("picks a test pair only when both ports can be bound", async () => {
+    const offered = [30000, 30010, 30020];
+    const busy = new Set([30000, 30011]);
+    expect(await freePortPair(async () => offered.shift()!, async (candidate) => !busy.has(candidate))).toBe(30020);
+  });
+
+  it("picks test pairs outside the range the kernel hands out for outgoing connections", () => {
+    expect(ephemeralRange(() => "32768\t60999\n")).toEqual([32768, 60999]);
+    expect(ephemeralRange(() => "garbage")).toEqual([49152, 65535]);
+    expect(
+      ephemeralRange(() => {
+        throw new Error("no /proc");
+      }),
+    ).toEqual([49152, 65535]);
+    // 32767 would put the host daemon on 32768; 40000 lies inside.
+    const offered = [32767, 40000, 60999, 32766];
+    expect(pairCandidate([32768, 60999], () => offered.shift()!)).toBe(32766);
+    const above = [40000, 61000];
+    expect(pairCandidate([32768, 60999], () => above.shift()!)).toBe(61000);
+    expect(() => pairCandidate([1024, 65535])).toThrow(/no port pair/u);
+    const [low, high] = ephemeralRange();
+    for (let i = 0; i < 200; i += 1) {
+      const port = pairCandidate();
+      expect(port + 1 < low || port > high).toBe(true);
+    }
+  });
+
+  it("counts a port held by a connection's local end as not bindable, though nothing listens there", async () => {
+    const server = net.createServer((socket) => socket.on("error", () => {}));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const client = net.connect({ host: "127.0.0.1", port: (server.address() as net.AddressInfo).port });
+    try {
+      await new Promise<void>((resolve, reject) => client.once("connect", () => resolve()).once("error", reject));
+      const local = client.localPort!;
+      expect(await portInUse(local)).toBe(false);
+      expect(await portBindable(local)).toBe(false);
+    } finally {
+      client.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    const port = await freePortPair();
+    expect(await portBindable(port)).toBe(true);
   });
 
   it("refuses the working bb's ports and the host daemon port next to them", () => {

@@ -16,7 +16,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { chmodSync } from "node:fs";
 
 import { answers, keepOrStop, KEPT_MARKER, keptProjectName, publishKeptMarker, stillServing, writeKeptMarker, type KeptMarker } from "../../tools/livecheck/kept-bb.js";
-import { findBbApp, portInUse, stopChildren, ThrowawayBb } from "../../tools/livecheck/throwaway-bb.js";
+import { findBbApp, portBindable, portInUse, stopChildren, ThrowawayBb, touchesLivePorts } from "../../tools/livecheck/throwaway-bb.js";
 import { freePortPair } from "../helpers/ports.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -37,7 +37,8 @@ if (args[0] === "--child") {
 } else {
   const server = net.createServer(() => {}); // accepts, never answers
   server.listen(Number(arg("--server-port")), "127.0.0.1", () => {
-    const child = spawn(process.execPath, [__filename, "--child", arg("--host-daemon-port")], { stdio: "ignore" });
+    // Its stderr goes where the launcher's does: bb.log.
+    const child = spawn(process.execPath, [__filename, "--child", arg("--host-daemon-port")], { stdio: "inherit" });
     fs.writeFileSync(path.join(__dirname, "..", "state.json"), JSON.stringify({
       launcher: process.pid,
       child: child.pid,
@@ -73,7 +74,7 @@ if (args[0] === "--child") {
   const port = arg("--server-port");
   fs.writeFileSync(path.join(dataDir, "bb-app-runtime.json"), JSON.stringify({ serverUrl: "http://127.0.0.1:" + port, pid: process.pid }));
   fs.writeFileSync(path.join(dataDir, "host-id"), "host_fake1\\n");
-  const child = spawn(process.execPath, [__filename, "--child", port, arg("--host-daemon-port")], { stdio: "ignore" });
+  const child = spawn(process.execPath, [__filename, "--child", port, arg("--host-daemon-port")], { stdio: "inherit" });
   fs.writeFileSync(path.join(__dirname, "..", "state.json"), JSON.stringify({ launcher: process.pid, child: child.pid, dataDir, home: process.env.HOME, env: [] }));
   setInterval(() => {}, 1000);
 }
@@ -193,10 +194,45 @@ describe("the throwaway bb's lifecycle", () => {
     expect(existsSync(bb.work)).toBe(false);
   });
 
+  it("refuses to start when a connection holds the host daemon port, though nothing listens there", async () => {
+    const server = net.createServer((socket) => socket.on("error", () => {}));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const clients: net.Socket[] = [];
+    try {
+      // An outgoing connection whose local port the kernel picked (no bind of ours, so no SO_REUSEADDR),
+      // as any client on the machine may get; that port becomes the host daemon's.
+      let port = 0;
+      while (port === 0) {
+        const client = net.connect({ host: "127.0.0.1", port: (server.address() as net.AddressInfo).port });
+        clients.push(client);
+        await new Promise<void>((resolve, reject) => client.once("connect", () => resolve()).once("error", reject));
+        const candidate = client.localPort! - 1;
+        if (!touchesLivePorts(candidate) && (await portBindable(candidate))) port = candidate;
+      }
+      expect(await portInUse(port + 1)).toBe(false);
+      const bb = await ThrowawayBb.prepare({ port, version: "0.0.0-fake", appDir: fakeApp, startTimeoutMs: 1500, log: () => {} });
+      try {
+        await expect(bb.launch()).rejects.toThrow(new RegExp(`port ${port} or ${port + 1} is in use`, "u"));
+        expect(readState()).toBeNull();
+      } finally {
+        await bb.stop();
+        bb.remove();
+      }
+    } finally {
+      for (const client of clients) client.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it("stops bb and deletes its files on SIGTERM while waiting for bb to answer", async () => {
     const port = await freePortPair();
     const run = runLivecheck(["--bb-app", fakeApp, "--port", String(port), "--start-timeout", "60", "--out", path.join(dir, "out")]);
-    await until(() => readState() !== null && run.output().stdout.includes("starting on"));
+    await Promise.race([
+      until(() => readState() !== null && run.output().stdout.includes("starting on")),
+      run.exited.then((code) => {
+        throw new Error(`the live check ended (${code}) before bb started: ${JSON.stringify(run.output())}`);
+      }),
+    ]);
     const state = readState()!;
     run.child.kill("SIGTERM");
     expect(await run.exited).toBe(143);
@@ -321,7 +357,15 @@ describe("the throwaway bb's lifecycle", () => {
     writeFileSync(path.join(fakeApp, "dist", "bb-app.js"), SERVING_LAUNCHER);
     const port = await freePortPair();
     const bb = await ThrowawayBb.prepare({ port, version: "0.0.0-fake", appDir: fakeApp, startTimeoutMs: 30_000, log: () => {} });
-    await bb.launch();
+    try {
+      await bb.launch();
+    } catch (error) {
+      // The fake's processes write to bb.log: a crash of the one that serves shows there.
+      const log = existsSync(bb.logPath) ? readFileSync(bb.logPath, "utf8").trim() : "";
+      await bb.stop();
+      bb.remove();
+      throw new Error(`${(error as Error).message}; bb.log: ${log === "" ? "(empty)" : log}`);
+    }
     const nonce = "0a1b2c3d4e5f6789";
     return {
       bb,

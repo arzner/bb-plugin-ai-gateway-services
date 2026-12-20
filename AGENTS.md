@@ -91,10 +91,16 @@ test proves.
   `tests/helpers/fake-time.ts`, or an injected `now`) instead of racing the
   real clock. Tests not about a budget pass a budget a loaded machine cannot
   exhaust.
-- Wall-clock bounds that measure speed (decode time, event-loop stall) go
-  through `perfLimit()` in `tests/helpers/perf.ts`: tight only with
-  `BB_PERF_STRICT=1` on a quiet machine, otherwise loose or off. Bounds of the
-  form "must not wait for X" use a long X and `PROMPT_MS`.
+- Bounds that measure speed go through `perfLimit()` in
+  `tests/helpers/perf.ts`: tight only with `BB_PERF_STRICT=1`, otherwise
+  loose or off. Measure work in the thread's CPU time
+  (`process.threadCpuUsage()`), not wall-clock time, where you can: load
+  cannot stretch it, so the tight bound holds on a busy CI machine too (see
+  `tests/audio/pipeline.test.ts`). Bounds of the form "must not wait for X"
+  use a long X and `PROMPT_MS`.
+- A fake that listens on fixed ports takes them from `freePortPair()` in
+  `tests/helpers/ports.ts` (outside the kernel's ephemeral range, checked by
+  binding), never from `listen(0)` followed by a close.
 - `testTimeout` and `hookTimeout` (60 s) only detect hangs.
 
 ## Never touch the bb you work in

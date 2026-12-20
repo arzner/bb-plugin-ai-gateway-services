@@ -118,6 +118,12 @@ const CASES: Case[] = [
 
 const timings: string[] = [];
 
+/** CPU time of this thread so far, in ms; the whole process's on a Node without `threadCpuUsage`. */
+function threadCpuMs(): number {
+  const { user, system } = typeof process.threadCpuUsage === "function" ? process.threadCpuUsage() : process.cpuUsage();
+  return (user + system) / 1000;
+}
+
 afterAll(() => {
   // Straight to stdout: the default reporter hides console output of passing tests.
   process.stdout.write(["", "5-minute recording -> 16 kHz PCM -> WAV chunks", ...timings, ""].join("\n") + "\n");
@@ -130,21 +136,18 @@ describe("5-minute recordings, end to end", () => {
 
       // How long the event loop is held, from planning through the first timer tick after the last WAV chunk.
       // The wall-clock gap between ticks says how long the loop was held on a quiet machine; under
-      // load a descheduled process looks the same. The CPU time spent between ticks does not: it
-      // is the work done without yielding, whatever else the machine runs.
+      // load a descheduled process looks the same. The CPU time this thread spends between ticks does
+      // not: it is the work done without yielding, whatever else the machine runs. Only this thread's
+      // time counts (V8's helper threads run beside the loop, they do not hold it).
       let longestStall = 0;
       let longestCpuStall = 0;
-      const cpuMs = () => {
-        const { user, system } = process.cpuUsage();
-        return (user + system) / 1000;
-      };
       let last = performance.now();
-      let lastCpu = cpuMs();
+      let lastCpu = threadCpuMs();
       const cpuStart = lastCpu;
       let onTick: (() => void) | null = null;
       const ticker = setInterval(() => {
         const now = performance.now();
-        const cpu = cpuMs();
+        const cpu = threadCpuMs();
         longestStall = Math.max(longestStall, now - last);
         longestCpuStall = Math.max(longestCpuStall, cpu - lastCpu);
         last = now;
@@ -163,10 +166,11 @@ describe("5-minute recordings, end to end", () => {
         clearInterval(ticker);
       }
       const elapsed = performance.now() - started;
-      const cpuElapsed = cpuMs() - cpuStart;
+      const cpuElapsed = threadCpuMs() - cpuStart;
       timings.push(
         `  ${c.name.padEnd(36)} ${(bytes.length / 1024).toFixed(0).padStart(6)} KiB  ${elapsed.toFixed(0).padStart(5)} ms  ` +
-          `${result.chunks.length} chunks  longest event-loop stall ${longestStall.toFixed(0)} ms (planning to last chunk)`,
+          `${cpuElapsed.toFixed(0).padStart(5)} ms CPU  ${result.chunks.length} chunks  longest event-loop stall ` +
+          `${longestCpuStall.toFixed(0)} ms CPU, ${longestStall.toFixed(0)} ms wall (planning to last chunk)`,
       );
 
       expect(plan).toMatchObject({ path: "chunked", canSplit: true });
@@ -189,13 +193,14 @@ describe("5-minute recordings, end to end", () => {
           expect(chunk.cut).toBe("silence");
         }
       }
-      // CPU-time bounds hold on any machine: a decoder that stopped yielding shows as seconds of CPU
-      // between two ticks. The wall-clock ones are speed measures, tight with BB_PERF_STRICT=1 on a
-      // quiet machine, only generous otherwise (load stretches them). The printed timings are the real measure.
-      expect(longestCpuStall).toBeLessThan(1000);
-      expect(cpuElapsed).toBeLessThan(30_000);
-      expect(longestStall).toBeLessThan(perfLimit(100, 20_000));
-      expect(elapsed).toBeLessThan(perfLimit(20_000, 55_000));
+      // The performance goals, in this thread's CPU time: load cannot stretch it, so the bounds stay
+      // tight with BB_PERF_STRICT=1 on any machine. Without it they only catch a decoder that stopped
+      // yielding (seconds of CPU between two ticks). The wall-clock bounds only catch a hang: on a
+      // loaded machine wall time is mostly the time the process waited for a CPU.
+      expect(longestCpuStall).toBeLessThan(perfLimit(100, 1000));
+      expect(cpuElapsed).toBeLessThan(perfLimit(20_000, 30_000));
+      expect(longestStall).toBeLessThan(20_000);
+      expect(elapsed).toBeLessThan(55_000);
     });
   }
 
