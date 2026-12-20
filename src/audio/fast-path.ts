@@ -31,6 +31,8 @@ export type TranscriptionPathReason =
   | "short"
   /** Length known to exceed FAST_PATH_MAX_SECONDS. */
   | "long"
+  /** The header misstates the length (a recovered WAV data size): sent as freshly wrapped chunks. */
+  | "inconsistent-header"
   /** Length unknown, file at most FAST_PATH_MAX_COMPRESSED_BYTES. */
   | "small-file"
   /** Length unknown, file larger. */
@@ -82,6 +84,10 @@ export async function planTranscription(bytes: Uint8Array, options: PlanOptions 
     const base = { container: track.container, codec: track.codec, canSplit: true };
     if (track.headerDurationSeconds !== null) {
       const duration = track.headerDurationSeconds;
+      // A gateway that trusts the header would transcribe part of the recording and report success.
+      if (track.headerMisstatesLength) {
+        return await settle({ ...base, path: "chunked", reason: "inconsistent-header", durationSeconds: duration });
+      }
       return await settle(
         duration <= FAST_PATH_MAX_SECONDS
           ? { ...base, path: "fast", reason: "short", durationSeconds: duration }

@@ -145,6 +145,33 @@ describe("real recordings, end to end", () => {
     expect(result.text).toMatch(/^\[chunk-001\.wav \d+\.\d s\]/u);
   });
 
+  it("never uploads a WAV whose header misstates its length: 90 s declaring 20 s goes out as fresh chunks", async () => {
+    const { transcriber, target, gateway } = await setup();
+    const bytes = encodeWav(toInt16(speechLike(16000, 90, [[0.5, 40], [41, 89.5]], 8)));
+    // A writer killed before it updated the data size: the header still says 20 s.
+    new DataView(bytes.buffer).setUint32(40, 16000 * 20 * 2, true);
+    const result = await transcriber.transcribe(target, file(bytes, "stale.wav", "audio/wav"), { signal: signal() });
+    expect(result).toMatchObject({ path: "chunked", reason: "inconsistent-header" });
+
+    const uploads = await Promise.all(
+      gateway.requests.map(async (request) => new Uint8Array(await (request.form!.get("file") as File).arrayBuffer())),
+    );
+    expect(uploads.length).toBeGreaterThan(0);
+    // The original bytes are never selected for upload...
+    for (const upload of uploads) expect(Buffer.from(upload).equals(Buffer.from(bytes))).toBe(false);
+    // ...and every upload's header states the length it holds, so a gateway that trusts it hears all 90 s.
+    let headerSeconds = 0;
+    for (const upload of uploads) {
+      const declared = new DataView(upload.buffer, upload.byteOffset).getUint32(40, true);
+      expect(declared).toBe(upload.length - 44);
+      headerSeconds += declared / 2 / 16000;
+    }
+    expect(headerSeconds).toBeCloseTo(90, 3);
+    // The fake gateway decodes each upload: together they hold the whole recording.
+    const decodedSeconds = [...result.text.matchAll(/ ([\d.]+) s\]/gu)].reduce((total, match) => total + Number(match[1]), 0);
+    expect(decodedSeconds).toBeCloseTo(90, 0);
+  });
+
   it("corrects a WAV that BB labelled audio/webm", async () => {
     const { transcriber, target, gateway } = await setup();
     await transcriber.transcribe(target, file(encodeWav(new Int16Array(16000 * 2).fill(800)), "speech.wav", "audio/webm"), {
