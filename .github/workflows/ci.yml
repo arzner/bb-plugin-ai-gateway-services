@@ -19,8 +19,116 @@ jobs:
       - run: npm test
       - run: npm run typecheck
       - name: Install the bb CLI the plugin targets
-        run: npm install -g bb-app@0.52.0 --no-audit --no-fund
+        run: npm install -g "bb-app@$(node -p "require('./package.json').engines.bb.replace(/^\D*/, '')")" --no-audit --no-fund
       - run: npm run build
       - name: Every bundled package is in THIRD_PARTY_NOTICES.md
         run: node scripts/bundle-inventory.mjs dist/server.js.map --check THIRD_PARTY_NOTICES.md
       - run: bb plugin publish --check
+
+  # Installs the plugin from this checkout into a throwaway bb of the version
+  # it targets (tools/livecheck.ts, docs/LIVECHECK.md) and runs voice, thread
+  # titles and commit messages through bb against a local OmniRoute mock.
+  # Fails when a check fails, a task uses more than 80 % of its bb budget, or
+  # a key shows up in bb's logs or output. On pull requests it keeps one
+  # comment with the report up to date.
+  livecheck:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Install the bb version the plugin targets
+        run: npm install -g "bb-app@$(node -p "require('./package.json').engines.bb.replace(/^\D*/, '')")" --no-audit --no-fund
+      - name: Live check (mock gateway)
+        id: live
+        continue-on-error: true
+        run: npm run livecheck -- --out livecheck-report
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: livecheck
+          path: livecheck-report/
+          if-no-files-found: ignore
+      - name: Pull request comment
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          {
+            echo "<!-- bb-plugin-ai-gateway-services:livecheck -->"
+            if [ -f livecheck-report/report.md ]; then
+              cat livecheck-report/report.md
+            else
+              printf '## Live check\n\n**Failed**: the live check did not write a report; see the run.\n'
+            fi
+            printf '\n<sub>Commit %s, [CI run](%s)</sub>\n' "$HEAD_SHA" "$RUN_URL"
+          } > livecheck-comment.md
+          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+            --jq '.[] | select(.body | startswith("<!-- bb-plugin-ai-gateway-services:livecheck -->")) | .id' | head -n 1)
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@livecheck-comment.md >/dev/null
+          else
+            gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file livecheck-comment.md
+          fi
+      - name: Fail on the live check
+        if: steps.live.outcome != 'success'
+        run: exit 1
+
+  # Tags every new package.json version that reaches main and publishes a
+  # GitHub release; the bb marketplace lists the plugin from these vX.Y.Z tags.
+  # Runs only after the checks and the live check of the same commit passed,
+  # and can be re-run: it creates whatever of tag and release is missing.
+  release:
+    needs: [check, livecheck]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Tag and release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          tag="v$version"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            if [ "$(git rev-list -n 1 "$tag")" != "$(git rev-parse HEAD)" ] &&
+               ! git merge-base --is-ancestor "$tag" HEAD; then
+              echo "::error::$tag points at a commit that is not on main"
+              exit 1
+            fi
+            tagged_version=$(git show "$tag:package.json" | node -e "const d = JSON.parse(require('fs').readFileSync(0, 'utf8')); console.log(d.version ?? '');")
+            if [ "$tagged_version" != "$version" ]; then
+              echo "::error::$tag has package.json version '$tagged_version' instead of '$version'"
+              exit 1
+            fi
+            echo "$tag exists"
+          else
+            git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" tag -a "$tag" -m "Release $tag"
+            git push origin "$tag"
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag exists"
+            exit 0
+          fi
+          # Notes: the CHANGELOG.md section of this version ("## X.Y.Z (bb A.B.C)") from the tagged commit.
+          git show "$tag:CHANGELOG.md" | awk -v v="$version" '
+            /^## / { if (found) exit; if (index($0, "## " v " ") == 1 || $0 == "## " v) found = 1 }
+            found { print }
+          ' > notes.md
+          [ -s notes.md ] || echo "Release $tag" > notes.md
+          gh release create "$tag" --title "$tag" --notes-file notes.md --verify-tag

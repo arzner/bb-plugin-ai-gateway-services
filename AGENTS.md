@@ -60,9 +60,21 @@ Read `README.md` and `docs/ARCHITECTURE.md` for the full specification.
 npm test && npm run typecheck && npm run build
 node scripts/bundle-inventory.mjs dist/server.js.map --check THIRD_PARTY_NOTICES.md
 bb plugin publish --check
+npm run livecheck
 ```
 
-CI (`.github/workflows/ci.yml`) is the gate on every pull request.
+`npm run livecheck` installs the plugin into a throwaway bb (ports
+`39906`/`39907`, own data directory and HOME) and runs voice, thread titles
+and commit messages through it against a mock gateway; see
+`docs/LIVECHECK.md`. Before a pull request that changes how the plugin talks
+to a gateway, also run the live mode against the real gateway
+(`--mode live --env-file <0600 file>`, `--long-voice` for the 5-minute
+recording) and put only a sanitized summary in the pull request.
+
+CI (`.github/workflows/ci.yml`) is the gate on every pull request: job
+`check`, and job `livecheck` (mock mode), which keeps one pull-request comment
+with the report. A version that reaches `main` is tagged `vX.Y.Z` with a
+GitHub release from `CHANGELOG.md` (`docs/RELEASE.md`).
 
 ## Test determinism
 
@@ -87,5 +99,5 @@ test proves.
 
 The bb that runs this agent listens on port `38886`. Do not install, reload or
 configure the plugin there and do not point tools at it. Validate with unit
-tests, `bb plugin build`, or a throwaway bb instance on a separate port with
-its own data directory.
+tests, `bb plugin build`, or `npm run livecheck`, which starts a throwaway bb
+on a separate port with its own data directory and refuses `38886`/`38887`.

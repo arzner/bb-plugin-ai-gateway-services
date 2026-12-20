@@ -101,5 +101,8 @@ bb ai-gateway-services test --task all [--json]
   at once. "cannot read this recording": the plugin cannot decode the
   format, so it cannot prove the recording is under the gateway's 120 s limit
   or split it, and does not send it. "unexpected text/html reply": `baseUrl`
-  points at a web page (often a sign-in page), not the gateway's API root. `test --task voice` returns an empty
+  points at a web page (often a sign-in page), not the gateway's API root.
+  "HTTP 503 (Codex transcription requires FFmpeg)": the gateway host has no
+  FFmpeg and refuses compressed recordings; WAV and recordings over 105 s
+  (sent as WAV chunks) still work. Install FFmpeg on the gateway host. `test --task voice` returns an empty
   transcript for its chime; that is a pass.

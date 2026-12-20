@@ -42,7 +42,8 @@
   "scripts": {
     "build": "bb plugin build",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "livecheck": "node --import ./tools/register-ts.mjs tools/livecheck.ts"
   },
   "dependencies": {
     "@get-bb/plugin-sdk": "0.6.255",

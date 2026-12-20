@@ -640,15 +640,22 @@ export async function resolveGatewayConfig(
   };
 }
 
-/** Why the service cannot run with this configuration, or `null` when it can. */
+/**
+ * Why the service cannot run with this configuration, or `null` when it can.
+ * Without credentials the warnings say why a source was skipped (an unsafe
+ * runtime env file, a key without a URL), so they join the message that BB
+ * shows for a failed task, not only `status`.
+ */
 export function configProblem(config: ResolvedGatewayConfig): string | null {
   if (config.errors.length > 0) return config.errors.join(" ");
   if (config.baseUrl !== null && config.apiKey !== null) return null;
-  return (
-    "AI Gateway Services has no gateway base URL and API key. " +
+  const skipped = config.warnings.map((warning) => (/[.!?]$/u.test(warning) ? warning : `${warning}.`));
+  return [
+    "AI Gateway Services has no gateway base URL and API key.",
+    ...skipped,
     "Set baseUrl and apiKey in Settings → Installed plugins → AI Gateway Services, " +
-    "or provide AI_GATEWAY_BASE_URL and AI_GATEWAY_API_KEY to the BB server."
-  );
+      "or provide AI_GATEWAY_BASE_URL and AI_GATEWAY_API_KEY to the BB server.",
+  ].join(" ");
 }
 
 /** A secret-free view of the configuration for status output. */
