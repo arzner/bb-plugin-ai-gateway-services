@@ -443,7 +443,7 @@ describe("CLI voice test", () => {
 
     const text = await harness.behavior.runCli(["test", "--task", "voice"]);
     expect(text.exitCode).toBe(0);
-    expect(text.stdout).toMatch(/^ok: codex\/transcribe, whole recording \(wav-header\) in \d+ ms/u);
+    expect(text.stdout).toMatch(/^ok: codex\/transcribe, whole recording \(short\) in \d+ ms/u);
     expect(text.stdout).toContain("(no speech recognized; the test recording is a chime)");
     const request = gateway.requests[0]!;
     expect([...request.form!.keys()].sort()).toEqual(["file", "model", "response_format"]);

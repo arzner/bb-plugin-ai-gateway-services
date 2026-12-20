@@ -1,0 +1,157 @@
+// End to end with the real audio pipeline: real recordings (tests/fixtures)
+// and long recordings built from their packets go through the transcriber to
+// a fake OmniRoute that decodes every upload like the real one, so its 120 s
+// limit (413) applies to the true length.
+
+import { afterEach, describe, expect, it } from "vitest";
+
+import { demuxAudio, encodeWav } from "../src/audio/index.js";
+import { embeddedRecordingAudio } from "../src/recording.js";
+import { GatewayTranscriptionError, Transcriber, VOICE_TASK_BUDGET_MS } from "../src/transcribe.js";
+import { buildWebm, fixture, packetData, packetPools, pausedSchedule, scheduledPackets, speechLike, toInt16 } from "./audio/helpers.js";
+import { startFakeGateway, type FakeGateway } from "./helpers/fake-gateway.js";
+import { fakeOmniRoute, type FakeOmniRouteOptions } from "./helpers/fake-omniroute.js";
+
+const SECRET = "sk-e2e-secret";
+let gateway: FakeGateway | undefined;
+
+afterEach(async () => {
+  await gateway?.close();
+  gateway = undefined;
+});
+
+async function setup(options: FakeOmniRouteOptions = {}) {
+  const omni = fakeOmniRoute({
+    apiKey: SECRET,
+    realAudio: { transcript: ({ name, seconds }) => `[${name} ${seconds.toFixed(1)} s]` },
+    ...options,
+  });
+  gateway = await startFakeGateway(omni.handler);
+  const transcriber = new Transcriber({ audio: embeddedRecordingAudio, retryDelaysMs: [10, 20, 40, 80] });
+  const target = { baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe" };
+  return { omni, gateway, transcriber, target };
+}
+
+const signal = () => new AbortController().signal;
+
+function file(bytes: Uint8Array, name: string, type: string): File {
+  return new File([bytes as Uint8Array<ArrayBuffer>], name, { type });
+}
+
+/** A 5-minute Chrome-style WebM/Opus recording built from the fixture's packets, with pauses. */
+function longWebm(seconds = 300): Uint8Array {
+  const track = demuxAudio(fixture("chrome-159-opus.webm"));
+  const packets = scheduledPackets(packetPools(packetData(track), 0.06), 0.06, pausedSchedule(seconds, 41, 0.5), seconds);
+  return buildWebm({ codecId: "A_OPUS", codecPrivate: track.codecPrivate, sampleRate: 48000, channels: 1, frameMs: 60, frames: packets });
+}
+
+const FAST_FIXTURES: Array<[string, string]> = [
+  ["chrome-159-opus.webm", "audio/webm;codecs=opus"],
+  ["chrome-159-opus-fragmented.mp4", "audio/mp4;codecs=opus"],
+  ["chrome-159-pcm.webm", "audio/webm;codecs=pcm"],
+  ["opus-48k-mono.ogg", "audio/ogg;codecs=opus"],
+  ["aac-lc-48k-mono.m4a", "audio/mp4"],
+  ["aac-lc-48k-mono-fragmented.mp4", "audio/mp4"],
+  ["aac-lc-44k-mono.aac", "audio/aac"],
+  ["mp3-44k-stereo.mp3", "audio/mpeg"],
+];
+
+describe("real recordings, end to end", () => {
+  it.each(FAST_FIXTURES)("sends %s whole, untouched, on the fast path", async (name, type) => {
+    const { transcriber, target, gateway } = await setup();
+    const bytes = fixture(name);
+    const result = await transcriber.transcribe(target, file(bytes, name, type), { signal: signal() });
+    expect(result).toMatchObject({ path: "whole", reason: "short", chunks: 1 });
+    expect(gateway.requests).toHaveLength(1);
+    const upload = gateway.requests[0]!.form!.get("file") as File;
+    expect([upload.name, upload.type]).toEqual([name, type]);
+    expect(Buffer.from(await upload.arrayBuffer()).equals(Buffer.from(bytes))).toBe(true);
+    expect(result.text).toMatch(new RegExp(`^\\[${name.replace(/\./gu, "\\.")} \\d+\\.\\d s\\]$`, "u"));
+  });
+
+  it("splits a 5-minute WebM/Opus recording into ordered WAV chunks inside the budget", { timeout: 30_000 }, async () => {
+    const { transcriber, target, gateway, omni } = await setup({ delayMs: 500 });
+    const bytes = longWebm();
+    const result = await transcriber.transcribe(target, file(bytes, "dictation.webm", "audio/webm;codecs=opus"), { signal: signal() });
+    expect(result).toMatchObject({ path: "chunked", reason: "long" });
+    expect(result.audioSeconds).toBeCloseTo(300, 0);
+    const uploads = gateway.requests.map((request) => request.form!.get("file") as File);
+    expect(uploads.length).toBeGreaterThanOrEqual(3);
+    expect(uploads.map((upload) => upload.type)).toEqual(uploads.map(() => "audio/wav"));
+    // Every chunk is under the gateway's 120 s limit, and the transcript keeps their order.
+    expect(omni.statuses.every((status) => status === 200)).toBe(true);
+    const parts = result.text.match(/\[chunk-\d{3}\.wav [\d.]+ s\]/gu)!;
+    expect(parts.map((part) => part.slice(1, 14))).toEqual(uploads.map((upload) => upload.name).sort());
+    for (const part of parts) expect(Number(/([\d.]+) s\]$/u.exec(part)![1])).toBeLessThanOrEqual(110);
+    expect(omni.maxInFlight).toBeLessThanOrEqual(2);
+    expect(result.durationMs).toBeLessThan(VOICE_TASK_BUDGET_MS / 3);
+  });
+
+  it("falls back to real chunks when the gateway answers 413", async () => {
+    const { transcriber, target, gateway, omni } = await setup({
+      inject: [{ status: 413, body: { error: { message: "Codex audio exceeds 120 seconds" } } }],
+    });
+    const result = await transcriber.transcribe(target, file(fixture("chrome-159-opus.webm"), "note.webm", "audio/webm"), {
+      signal: signal(),
+    });
+    expect(result).toMatchObject({ path: "chunked", reason: "413 fallback", chunks: 1 });
+    expect(omni.statuses).toEqual([413, 200]);
+    const uploads = gateway.requests.map((request) => (request.form!.get("file") as File).name);
+    expect(uploads).toEqual(["note.webm", "chunk-001.wav"]);
+    expect(result.text).toMatch(/^\[chunk-001\.wav 6\.0 s\]$/u);
+  });
+
+  it("enforces the 120 s limit on the true length: a long WAV sent whole would be refused", async () => {
+    const { gateway } = await setup();
+    const form = new FormData();
+    form.append("file", file(encodeWav(new Int16Array(16000 * 130).fill(1000)), "long.wav", "audio/wav"));
+    form.append("model", "codex/transcribe");
+    const response = await fetch(`${gateway.baseUrl}/audio/transcriptions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${SECRET}` },
+      body: form,
+    });
+    expect(response.status).toBe(413);
+  });
+
+  it("skips silent chunks of a long WAV", async () => {
+    const { transcriber, target, gateway } = await setup();
+    const samples = toInt16(speechLike(16000, 330, [[1, 100]], 7, false));
+    const result = await transcriber.transcribe(target, file(encodeWav(samples), "cli.wav", "audio/wav"), { signal: signal() });
+    expect(result.path).toBe("chunked");
+    expect(gateway.requests.length).toBeLessThan(3);
+    expect(result.chunks).toBe(gateway.requests.length);
+  });
+
+  it("corrects a WAV that BB labelled audio/webm", async () => {
+    const { transcriber, target, gateway } = await setup();
+    await transcriber.transcribe(target, file(encodeWav(new Int16Array(16000 * 2).fill(800)), "speech.wav", "audio/webm"), {
+      signal: signal(),
+    });
+    const upload = gateway.requests[0]!.form!.get("file") as File;
+    expect([upload.name, upload.type]).toEqual(["speech.wav", "audio/wav"]);
+  });
+
+  it("refuses an unsupported codec without uploading it", async () => {
+    const { transcriber, target, gateway } = await setup();
+    const error = await transcriber
+      .transcribe(target, file(fixture("vorbis-22k-stereo.ogg"), "firefox.ogg", "audio/ogg"), { signal: signal() })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(GatewayTranscriptionError);
+    expect((error as Error).message).toMatch(/^AI Gateway Services cannot read this recording \(.*vorbis.*\) and it may be longer/iu);
+    expect(gateway.requests).toHaveLength(0);
+  });
+
+  it("stops decoding a long recording when the caller aborts", { timeout: 30_000 }, async () => {
+    const { transcriber, target, gateway } = await setup();
+    const bytes = longWebm(600);
+    const controller = new AbortController();
+    setTimeout(() => controller.abort("cancelled"), 100);
+    const startedAt = Date.now();
+    await expect(
+      transcriber.transcribe(target, file(bytes, "long.webm", "audio/webm"), { signal: controller.signal }),
+    ).rejects.toBe("cancelled");
+    expect(Date.now() - startedAt).toBeLessThan(400);
+    expect(gateway.requests).toHaveLength(0);
+  });
+});

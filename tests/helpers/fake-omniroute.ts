@@ -1,5 +1,6 @@
 import type { ServerResponse } from "node:http";
 
+import { decodeAudio } from "../../src/audio/index.js";
 import type { RecordingAudio, RecordingChunk, RecordingPlan } from "../../src/transcribe.js";
 import { sendJson, type GatewayHandler, type RecordedRequest } from "./fake-gateway.js";
 
@@ -89,7 +90,7 @@ export function fakeAudio(options: FakeAudioOptions = {}): FakeAudio {
   const audio: FakeAudio = {
     planCalls: 0,
     splitCalls: 0,
-    plan(bytes): RecordingPlan {
+    async plan(bytes): Promise<RecordingPlan> {
       audio.planCalls += 1;
       let seconds: number;
       try {
@@ -174,6 +175,11 @@ export interface FakeOmniRouteOptions {
   apiKey?: string;
   /** Called when a request starts "transcribing" (counted in flight). */
   onStart?: (request: RecordedRequest) => void;
+  /**
+   * Decode uploads with the embedded decoder, as OmniRoute decodes them, and
+   * answer with `transcript` instead of reading fake words.
+   */
+  realAudio?: { transcript: (upload: { name: string; type: string; seconds: number }) => string };
 }
 
 export interface FakeOmniRoute {
@@ -193,7 +199,7 @@ export interface FakeOmniRoute {
 
 /** Reproduces OmniRoute's codex-stt rules: form whitelist, 120 s ceiling, 2 slots. */
 export function fakeOmniRoute(options: FakeOmniRouteOptions = {}): FakeOmniRoute {
-  const { busyLimit = 2, delayMs = 20, rejectPrompt = false, inject = [], apiKey, onStart } = options;
+  const { busyLimit = 2, delayMs = 20, rejectPrompt = false, inject = [], apiKey, onStart, realAudio } = options;
   const fake: FakeOmniRoute = {
     maxInFlight: 0,
     startedInFlight: [],
@@ -237,7 +243,14 @@ export function fakeOmniRoute(options: FakeOmniRouteOptions = {}): FakeOmniRoute
       if (!(file instanceof Blob)) return reply(400, { error: { message: "file is required" } });
       let audio: { seconds: number; words: string };
       try {
-        audio = inspectAudio(new Uint8Array(await file.arrayBuffer()));
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (realAudio === undefined) {
+          audio = inspectAudio(bytes);
+        } else {
+          const { durationSeconds } = await decodeAudio(bytes, { mimeType: file.type });
+          const name = file instanceof File ? file.name : "";
+          audio = { seconds: durationSeconds, words: realAudio.transcript({ name, type: file.type, seconds: durationSeconds }) };
+        }
       } catch {
         return reply(400, { error: { message: "Could not decode audio" } });
       }

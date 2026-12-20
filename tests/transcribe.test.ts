@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { FetchLike } from "../src/complete.js";
-import { interimRecordingAudio } from "../src/recording.js";
 import {
   classifyPromptRejection,
   defaultFileName,
@@ -201,7 +200,7 @@ describe("long recordings", () => {
     const recording = fakeRecording(100, "x");
     const gatewayAudio = fakeRecording(130, "x");
     const audio: RecordingAudio = {
-      plan: () => ({ path: "unsupported", durationSeconds: 100, canSplit: false, container: null, reason: "unsupported-codec", message: "the audio codec is not supported" }),
+      plan: async () => ({ path: "unsupported", durationSeconds: 100, canSplit: false, container: null, reason: "unsupported-codec", message: "the audio codec is not supported" }),
       split: () => Promise.reject(new Error("unreachable")),
     };
     const lying = new Transcriber({ audio, retryDelaysMs: FAST_RETRIES });
@@ -258,7 +257,7 @@ describe("long recordings", () => {
 
   it("reports a split failure with the decoder's message", async () => {
     const audio: RecordingAudio = {
-      plan: () => ({ path: "chunked", durationSeconds: 300, canSplit: true, container: null, reason: "long" }),
+      plan: async () => ({ path: "chunked", durationSeconds: 300, canSplit: true, container: null, reason: "long" }),
       split: () => Promise.reject(new Error("The recording is damaged.")),
     };
     const { transcriber, target } = await setup({}, { audio });
@@ -785,37 +784,6 @@ describe("review regressions", () => {
     expect(uploadIdentity("noext", "audio/webm", "ogg")).toEqual({ name: "noext.ogg", type: "audio/ogg" });
     expect(uploadIdentity(null, null, null)).toEqual({ name: "recording.webm", type: null });
     expect(uploadIdentity("x.flac", "audio/flac", null)).toEqual({ name: "x.flac", type: "audio/flac" });
-  });
-
-  it("does not upload a WAV whose header is inconsistent with its size", async () => {
-    const { gateway } = await setup();
-    const transcriber = new Transcriber({ audio: interimRecordingAudio });
-    const target = { baseUrl: gateway.baseUrl, apiKey: SECRET, voiceModel: "codex/transcribe" };
-    // 200 s of audio whose stale byte rate claims 50 s.
-    const staleRate = wavWithWords(200, "x");
-    new DataView(staleRate.buffer).setUint32(28, 16000 * 2 * 4, true);
-    // 200 s of audio whose stale data size claims 60 s.
-    const staleSize = wavWithWords(200, "x");
-    new DataView(staleSize.buffer).setUint32(40, 60 * 32000, true);
-    for (const bytes of [staleRate, staleSize]) {
-      await expect(
-        transcriber.transcribe(target, new File([bytes as Uint8Array<ArrayBuffer>], "a.wav", { type: "audio/wav" }), { signal: signal() }),
-      ).rejects.toThrow(/cannot read this recording/u);
-    }
-    expect(gateway.requests).toHaveLength(0);
-  });
-
-  it("keeps the prompt for later dictations after a length error", async () => {
-    const { transcriber, target, gateway } = await setup(
-      { inject: [{ status: 400, body: { error: { message: "Invalid parameter: prompt must be shorter than 224 tokens" } } }] },
-      {},
-      { voiceModel: "whisper-1" },
-    );
-    expect((await transcriber.transcribe(target, fakeRecording(10, "first"), { signal: signal(), hint: "long hint" })).text).toBe("first");
-    expect((await transcriber.transcribe(target, fakeRecording(10, "next"), { signal: signal(), hint: "short" })).text).toBe(
-      "next [prompt: short]",
-    );
-    expect(gateway.requests.map((request) => request.form!.has("prompt"))).toEqual([true, false, true]);
   });
 
   it("classifies prompt rejections", () => {

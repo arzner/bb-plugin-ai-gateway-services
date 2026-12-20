@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { FAST_PATH_MAX_SECONDS, type AudioContainer } from "./audio/index.js";
+
 import {
   abortReason,
   ERROR_BODY_TIMEOUT_MS,
@@ -28,7 +30,7 @@ export const RETRY_DELAYS_MS: readonly number[] = [750, 1500, 3000, 6000];
  * gateway whole even when the plugin cannot decode it: it cannot reach the
  * gateway's 120 s limit (OmniRoute `codex/transcribe`).
  */
-export const PROVABLY_SHORT_SECONDS = 105;
+export const PROVABLY_SHORT_SECONDS = FAST_PATH_MAX_SECONDS;
 export const DEFAULT_TRANSCRIBE_CONCURRENCY = 2;
 
 const MAX_TRANSCRIPT_BYTES = 1024 * 1024;
@@ -50,7 +52,7 @@ export function isCodexTranscribeModel(model: string): boolean {
 // interface, so the transfer logic is tested on its own.
 // ---------------------------------------------------------------------------
 
-export type AudioContainer = "webm" | "ogg" | "mp4" | "wav" | "mp3" | "adts";
+export type { AudioContainer };
 
 export interface RecordingPlan {
   /**
@@ -85,8 +87,8 @@ export interface RecordingChunk {
 }
 
 export interface RecordingAudio {
-  /** Decide cheaply, without decoding audio, how the recording is sent. */
-  plan(bytes: Uint8Array, mimeType: string | null): RecordingPlan;
+  /** Decide cheaply, without decoding audio, how the recording is sent. Rejects with the signal's reason when it aborts. */
+  plan(bytes: Uint8Array, options: { mimeType: string | null; signal: AbortSignal }): Promise<RecordingPlan>;
   /**
    * Decode the recording and split it into WAV chunks of at most 110 s, in
    * order. Rejects with an error whose message is safe to show to users.
@@ -518,8 +520,9 @@ export class Transcriber {
 
       let plan: RecordingPlan;
       try {
-        plan = this.audio.plan(bytes, mimeType);
+        plan = await untilAborted(() => this.audio.plan(bytes, { mimeType, signal: run.signal }), run.signal);
       } catch (error) {
+        if (run.signal.aborted) throw error;
         plan = { path: "unsupported", durationSeconds: null, canSplit: false, container: null, reason: "unreadable", message: errorMessage(error) };
       }
       const provablyShort = plan.durationSeconds !== null && plan.durationSeconds <= PROVABLY_SHORT_SECONDS;

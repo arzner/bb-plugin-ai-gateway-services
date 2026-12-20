@@ -30,7 +30,7 @@ import {
   type ResolvedGatewayConfig,
   type ResolveOptions,
 } from "./config.js";
-import { interimRecordingAudio } from "./recording.js";
+import { embeddedRecordingAudio } from "./recording.js";
 import {
   GatewayTranscriptionError,
   Transcriber,
@@ -129,7 +129,7 @@ export function createGatewayServicesPlugin(deps: GatewayServicesDeps = {}) {
     const settings = bb.settings.define(SETTINGS);
     let currentSettings = await settings.get();
     const transcriber = new Transcriber({
-      audio: deps.audio ?? interimRecordingAudio,
+      audio: deps.audio ?? embeddedRecordingAudio,
       maxConcurrency: maxConcurrencyOf(currentSettings),
       ...(deps.fetchImpl !== undefined ? { fetchImpl: deps.fetchImpl } : {}),
       ...(deps.now !== undefined ? { now: deps.now } : {}),
