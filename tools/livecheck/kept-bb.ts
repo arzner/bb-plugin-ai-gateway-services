@@ -158,6 +158,24 @@ export async function stillServing(bb: { base: string; dataDir: string; launcher
   return (await answers(bb.base, timeoutMs)) ? null : `${bb.base} does not answer`;
 }
 
+/**
+ * Publishes the marker of a kept bb only if it is still serving right now:
+ * `stillServing()` again immediately before the atomic replacement, since
+ * an earlier verdict may be stale (bb can stop during the final scan).
+ * Returns why it did not, with `path` untouched, or null once written.
+ */
+export async function publishKeptMarker(
+  path: string,
+  marker: KeptMarker,
+  bb: { base: string; dataDir: string; launcherExited: string | null },
+  check: typeof stillServing = stillServing,
+): Promise<string | null> {
+  const reason = await check(bb);
+  if (reason !== null) return reason;
+  writeKeptMarker(path, marker);
+  return null;
+}
+
 /** True when the machines a bb returned (`bb machine list --json`) include `hostId`. */
 export function holdsHost(machines: unknown, hostId: string): boolean {
   return Array.isArray(machines) && machines.some((machine: { id?: unknown }) => machine?.id === hostId);

@@ -18,6 +18,7 @@ import {
   KEPT_MARKER,
   keptProjectName,
   parseKeptMarker,
+  publishKeptMarker,
   readKeptMarker,
   stillServing,
   writeKeptMarker,
@@ -399,5 +400,33 @@ describe("the --keep marker", () => {
       await new Promise<void>((resolve) => http.close(() => resolve()));
     }
     expect(await stillServing({ base, dataDir: m.dataDir, launcherExited: null })).toMatch(/does not answer/u);
+  });
+
+  it("publishes the marker only if bb still serves at that moment: a bb that died after the first check leaves the earlier marker", async () => {
+    const m = marker(dir);
+    await mkdir(m.dataDir);
+    await writeFile(path.join(m.dataDir, "host-id"), "host_abc123\n");
+    const http = createServer((_req, res) => res.end("bb"));
+    await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", () => resolve()));
+    const base = `http://127.0.0.1:${(http.address() as AddressInfo).port}`;
+    await writeFile(path.join(m.dataDir, "bb-app-runtime.json"), JSON.stringify({ serverUrl: base, pid: process.pid }));
+    const bb = { base, dataDir: m.dataDir, launcherExited: null };
+    const file = path.join(dir, KEPT_MARKER);
+    const earlier = { ...m, nonce: "aaaaaaaaaaaaaaaa", project: { ...m.project, name: keptProjectName("aaaaaaaaaaaaaaaa") } };
+    writeKeptMarker(file, earlier);
+    const before = await readFile(file, "utf8");
+
+    // The first verdict (as at the start of teardown): serving.
+    expect(await stillServing(bb)).toBeNull();
+    // bb stops (as during the final file scan), then the marker is published.
+    http.closeAllConnections();
+    await new Promise<void>((resolve) => http.close(() => resolve()));
+    expect(await publishKeptMarker(file, m, bb)).toMatch(/does not answer/u);
+    expect(await readFile(file, "utf8")).toBe(before);
+    expect((await readdir(dir)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+
+    // While it serves, the marker is replaced.
+    expect(await publishKeptMarker(file, m, bb, async () => null)).toBeNull();
+    expect(readKeptMarker(file)).toEqual(m);
   });
 });

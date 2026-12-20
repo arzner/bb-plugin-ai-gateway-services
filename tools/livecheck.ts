@@ -32,7 +32,7 @@ import { NO_FFMPEG_MESSAGE, startGateway, type Gateway, type GatewayRequest } fr
 import { checkChunks, longRecordings, parseTranscript, shortRecordings, writeRecording, type Recording } from "./livecheck/recordings.js";
 import { BUDGET_MS, BUDGET_SHARE, overBudget, Redactor, renderReport, writeReport, type Area, type Check } from "./livecheck/report.js";
 import { collectOutputs, scanFiles, type Exemption } from "./livecheck/leaks.js";
-import { KEPT_MARKER, keptProjectName, stillServing, writeKeptMarker } from "./livecheck/kept-bb.js";
+import { KEPT_MARKER, keptProjectName, publishKeptMarker, stillServing } from "./livecheck/kept-bb.js";
 import { checkPort, DEFAULT_PORT, stopChildren, ThrowawayBb, which, type CliResult } from "./livecheck/throwaway-bb.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -855,7 +855,7 @@ async function teardown(): Promise<boolean> {
       try {
         mkdirSync(values.out, { recursive: true });
         const marker = join(values.out, KEPT_MARKER);
-        writeKeptMarker(marker, {
+        const stopped = await publishKeptMarker(marker, {
           version: 1,
           base: bb.base,
           port: bb.port,
@@ -865,8 +865,13 @@ async function teardown(): Promise<boolean> {
           app: bb.app,
           nonce: keepNonce,
           project: { name: DEMO_PROJECT, path: join(bb.work, "demo") },
-        });
-        log(`marker for npm run repo-images: ${marker}`);
+        }, bb);
+        if (stopped === null) log(`marker for npm run repo-images: ${marker}`);
+        else {
+          clean = false;
+          problems.push(`--keep: bb stopped before its marker was written (${stopped}); no marker written, an earlier one is left as it was`);
+          log(`--keep: bb stopped before its marker was written (${stopped})`);
+        }
       } catch (error) {
         clean = false;
         problems.push(`could not write the --keep marker: ${error instanceof Error ? error.message : String(error)}`);
