@@ -32,6 +32,7 @@ import { NO_FFMPEG_MESSAGE, startGateway, type Gateway, type GatewayRequest } fr
 import { checkChunks, longRecordings, parseTranscript, shortRecordings, writeRecording, type Recording } from "./livecheck/recordings.js";
 import { BUDGET_MS, BUDGET_SHARE, overBudget, Redactor, renderReport, writeReport, type Area, type Check } from "./livecheck/report.js";
 import { collectOutputs, scanFiles, type Exemption } from "./livecheck/leaks.js";
+import { KEPT_MARKER, keptProjectName, writeKeptMarker } from "./livecheck/kept-bb.js";
 import { checkPort, DEFAULT_PORT, stopChildren, ThrowawayBb, which, type CliResult } from "./livecheck/throwaway-bb.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -68,6 +69,13 @@ if (mode === "mock" && (values["env-file"] !== undefined || values["long-voice"]
   throw new Error("--env-file and --long-voice belong to --mode live (mock mode always runs every recording)");
 }
 if (mode === "live" && values.keep) throw new Error("--keep cannot be combined with --mode live: the proxy holding the key ends with this process");
+
+/**
+ * --keep: a random nonce in the demo project's name and in <out>/kept-bb.json,
+ * so tools/repo-images.ts can tell this bb from any other before it writes.
+ */
+const keepNonce = randomBytes(8).toString("hex");
+const DEMO_PROJECT = values.keep && mode === "mock" ? keptProjectName(keepNonce) : "livecheck-demo";
 
 const startTimeoutSeconds = Number(values["start-timeout"]);
 if (!Number.isFinite(startTimeoutSeconds) || startTimeoutSeconds <= 0) throw new Error(`invalid --start-timeout: ${values["start-timeout"]}`);
@@ -231,7 +239,7 @@ async function createWorkspace(): Promise<Workspace | null> {
     const machines = await cliJson<Array<{ id: string }>>(["machine", "list"]);
     const machine = machines[0]?.id;
     assert(machine !== undefined, "the throwaway bb has no machine");
-    const project = await cliJson<{ id: string }>(["project", "create", "--name", "livecheck-demo", "--root", repo, "--machine", machine]);
+    const project = await cliJson<{ id: string }>(["project", "create", "--name", DEMO_PROJECT, "--root", repo, "--machine", machine]);
     const environment = await cliJson<{ id: string }>(["environment", "create", "--project", project.id, "--provider", "project-checkout"]);
     const deadline = Date.now() + 30_000;
     let status = "";
@@ -821,6 +829,25 @@ async function teardown(): Promise<boolean> {
   if (bb !== null) {
     if (keepRunning) {
       log(`bb is still running on ${bb.base} (data in ${bb.work}); the mock gateway ends with this run`);
+      try {
+        mkdirSync(values.out, { recursive: true });
+        const marker = join(values.out, KEPT_MARKER);
+        writeKeptMarker(marker, {
+          version: 1,
+          base: bb.base,
+          port: bb.port,
+          work: bb.work,
+          dataDir: bb.dataDir,
+          home: bb.home,
+          app: bb.app,
+          nonce: keepNonce,
+          project: { name: DEMO_PROJECT, path: join(bb.work, "demo") },
+        });
+        log(`marker for npm run repo-images: ${marker}`);
+      } catch (error) {
+        clean = false;
+        problems.push(`could not write the --keep marker: ${error instanceof Error ? error.message : String(error)}`);
+      }
       // A clean environment: BB_CLI would re-exec into the working bb's CLI.
       log(`stop it with: env -i PATH="$PATH" HOME=${bb.home} ${process.execPath} ${join(bb.app, "dist", "bb-app.js")} stop --data-dir ${bb.dataDir}`);
     } else {
@@ -856,7 +883,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
 }
 
 // A report or log tail of an earlier run must not pass for this one.
-for (const file of ["report.md", "report.json", "bb-log-tail.txt"]) {
+for (const file of ["report.md", "report.json", "bb-log-tail.txt", KEPT_MARKER]) {
   try {
     rmSync(join(values.out, file), { force: true });
   } catch {}

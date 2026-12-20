@@ -23,7 +23,7 @@ export function checkBase(raw: string | undefined): { origin: string; port: numb
   const port = Number(url.port);
   if (url.port === "" || !Number.isInteger(port)) throw new Error("--base needs an explicit port, e.g. http://127.0.0.1:39926");
   if (REFUSED_PORTS.has(port)) {
-    throw new Error(`port ${port} belongs to the bb you work in (${[...REFUSED_PORTS].join("-")} are refused); start a throwaway bb with npm run livecheck -- --keep`);
+    throw new Error(`port ${port} belongs to the bb you work in (38885-38887 are refused); start a throwaway bb with npm run livecheck -- --keep`);
   }
   return { origin: url.origin, port };
 }

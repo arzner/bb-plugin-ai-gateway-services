@@ -103,6 +103,6 @@ Tests run against a local fake HTTP gateway and the SDK's fake plugin host; no r
 
 `npm run livecheck` installs the plugin from the checkout into a throwaway bb (`bb-app` of the version in `engines.bb`, ports `39926`/`39927`, its own data directory and HOME), selects `ai-gateway` for all three tasks and runs them through bb's own CLI (`bb voice transcribe`, `bb thread spawn`, `bb environment commit`, `bb settings ai-services test`) against a local OmniRoute mock: every recording format short and 5 minutes long, gateway errors, bb's time budgets and a key-leak scan. CI runs it on every pull request. `--mode live --env-file <file>` checks a real gateway instead. See [docs/LIVECHECK.md](docs/LIVECHECK.md).
 
-The screenshots and repository images come from that throwaway bb: `npm run livecheck -- --keep`, then `npm run repo-images -- --base http://127.0.0.1:39926` ([docs/RELEASE.md](docs/RELEASE.md#screenshots-and-repository-images)).
+The screenshots and repository images come from that throwaway bb: `npm run livecheck -- --keep`, then `npm run repo-images` ([docs/RELEASE.md](docs/RELEASE.md#screenshots-and-repository-images)).
 
 Releases: [CHANGELOG.md](CHANGELOG.md) and [docs/RELEASE.md](docs/RELEASE.md). A version that reaches `main` is tagged `vX.Y.Z` with a GitHub release.

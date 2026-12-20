@@ -18,11 +18,17 @@ code is unchanged.
 - **`npm run repo-images`** (#15, [docs/RELEASE.md](docs/RELEASE.md)) captures
   all of them with headless Chrome from the throwaway bb of
   `npm run livecheck -- --keep`, through a local demo gateway with fixed
-  replies. It refuses ports 38885-38887 and any bb with projects other than
-  the live check's, and fails when a page shows the machine's or user's name,
-  the home directory, the git identity, a temporary path, the demo gateway's
-  address or the key. `playwright-core` is a development dependency only; it
-  is not in the plugin bundle.
+  replies. It writes only to the bb that `--keep` identified in its `0600`
+  marker `livecheck-report/kept-bb.json` (a random nonce in the demo project's
+  name, the data directory's port and host id), refuses ports 38885-38887,
+  and reaches bb only through a loopback proxy that refuses every redirect.
+  The bb CLI and Chrome run with an allow-listed environment and an empty
+  HOME. A text preflight just before and after each capture (title, text,
+  input values, placeholders, `title`/`alt`/`aria-label`) fails the image when
+  it holds the machine's or user's name, the home directory, the git
+  identity, a temporary path, a local address or the key; every final PNG is
+  still inspected by eye before a release. `playwright-core` is a development
+  dependency only; it is not in the plugin bundle.
 
 ## 0.1.0 (bb 0.52.0)
 

@@ -1,10 +1,28 @@
-// Pure parts of tools/repo-images.ts: the bb it may talk to, the private-data
-// guard, the demo recording and the demo gateway.
+// tools/repo-images.ts: the bb it may talk to (the --keep marker, the guard
+// proxy, the preflight), the text preflight, the demo recording and gateway.
 
-import { describe, expect, it } from "vitest";
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { connect, type AddressInfo, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import {
+  dataDirIdentity,
+  holdsHost,
+  holdsKeptProject,
+  KEPT_MARKER,
+  keptProjectName,
+  parseKeptMarker,
+  readKeptMarker,
+  writeKeptMarker,
+  type KeptMarker,
+} from "../../tools/livecheck/kept-bb.js";
 import { checkBase, demoWav, findPrivate, privateValues, REFUSED_PORTS } from "../../tools/repo-images/checks.js";
 import { DEMO_REPLIES, promptKind, startDemoGateway } from "../../tools/repo-images/demo-gateway.js";
+import { preflight, startGuardProxy } from "../../tools/repo-images/guard-proxy.js";
 
 describe("checkBase", () => {
   it("accepts a loopback throwaway bb", () => {
@@ -86,5 +104,178 @@ describe("demo gateway", () => {
     } finally {
       await gateway.close();
     }
+  });
+});
+
+describe("guard proxy and preflight", () => {
+  /** A local server; `hits` counts its connections. */
+  async function server(handler: (req: IncomingMessage, res: ServerResponse) => void) {
+    const http = createServer(handler);
+    let hits = 0;
+    http.on("connection", () => (hits += 1));
+    await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", () => resolve()));
+    const port = (http.address() as AddressInfo).port;
+    return {
+      port,
+      hits: () => hits,
+      close: () => new Promise<void>((resolve) => {
+        http.closeAllConnections();
+        http.close(() => resolve());
+      }),
+    };
+  }
+
+  it.each([...REFUSED_PORTS])("refuses to stand in front of port %i", async (port) => {
+    await expect(startGuardProxy(port)).rejects.toThrow(/refuses port/u);
+  });
+
+  it("forwards to its one port with Host and Origin naming the target", async () => {
+    let seen: IncomingMessage["headers"] = {};
+    const target = await server((req, res) => {
+      seen = req.headers;
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("ok");
+    });
+    const proxy = await startGuardProxy(target.port);
+    try {
+      const response = await fetch(`${proxy.origin}/api/x`, { headers: { origin: proxy.origin } });
+      expect(await response.text()).toBe("ok");
+      expect(seen.host).toBe(`127.0.0.1:${target.port}`);
+      expect(seen.origin).toBe(`http://127.0.0.1:${target.port}`);
+      expect(proxy.refused).toEqual([]);
+    } finally {
+      await proxy.close();
+      await target.close();
+    }
+  });
+
+  it("refuses a redirect to another port, so a client that follows redirects never gets there", async () => {
+    const elsewhere = await server((_req, res) => res.end("elsewhere"));
+    const target = await server((req, res) => {
+      res.writeHead(302, { location: req.url === "/live" ? "http://127.0.0.1:38886/" : `http://127.0.0.1:${elsewhere.port}/` });
+      res.end();
+    });
+    const proxy = await startGuardProxy(target.port);
+    try {
+      // fetch follows redirects by default, as the bb CLI may.
+      const followed = await fetch(`${proxy.origin}/settings`);
+      expect(followed.status).toBe(502);
+      expect(await followed.text()).toMatch(/redirects are refused/u);
+      expect(elsewhere.hits()).toBe(0);
+      const live = await fetch(`${proxy.origin}/live`);
+      expect(live.status).toBe(502);
+      expect(live.headers.get("location")).toBeNull();
+      expect(proxy.refused).toEqual(["GET /settings: 302", "GET /live: 302"]);
+    } finally {
+      await proxy.close();
+      await target.close();
+      await elsewhere.close();
+    }
+  });
+
+  it("passes an upgrade on only when the target answers 101", async () => {
+    const raw = createServer();
+    await new Promise<void>((resolve) => raw.listen(0, "127.0.0.1", () => resolve()));
+    raw.on("upgrade", (_req, socket: Socket) => socket.end("HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:38886/\r\ncontent-length: 0\r\n\r\n"));
+    const proxy = await startGuardProxy((raw.address() as AddressInfo).port);
+    try {
+      const reply = await new Promise<string>((resolve, reject) => {
+        const socket = connect(Number(new URL(proxy.origin).port), "127.0.0.1", () => {
+          socket.write("GET /ws HTTP/1.1\r\nhost: x\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\r\n");
+        });
+        let data = "";
+        socket.on("data", (chunk) => (data += chunk.toString("latin1")));
+        socket.on("end", () => resolve(data));
+        socket.on("error", reject);
+      });
+      expect(reply).toMatch(/^HTTP\/1\.1 502/u);
+      expect(reply).not.toMatch(/38886/u);
+      expect(proxy.refused).toEqual(["upgrade /ws: 302"]);
+    } finally {
+      await proxy.close();
+      raw.closeAllConnections();
+      await new Promise<void>((resolve) => raw.close(() => resolve()));
+    }
+  });
+
+  it("preflight refuses a base that redirects (here to 38886) without following it", async () => {
+    const target = await server((_req, res) => {
+      res.writeHead(307, { location: "http://127.0.0.1:38886/" });
+      res.end();
+    });
+    try {
+      await expect(preflight(`http://127.0.0.1:${target.port}`)).rejects.toThrow(/redirect \(307 to http:\/\/127\.0\.0\.1:38886\/\); refused/u);
+    } finally {
+      await target.close();
+    }
+    const plain = await server((_req, res) => res.end("app"));
+    try {
+      expect(await preflight(`http://127.0.0.1:${plain.port}`)).toBe(200);
+    } finally {
+      await plain.close();
+    }
+  });
+});
+
+describe("the --keep marker", () => {
+  const nonce = "0123456789abcdef";
+  const marker = (work: string): KeptMarker => ({
+    version: 1,
+    base: "http://127.0.0.1:39926",
+    port: 39926,
+    work,
+    dataDir: path.join(work, "data"),
+    home: path.join(work, "home"),
+    app: "/opt/bb-app",
+    nonce,
+    project: { name: keptProjectName(nonce), path: path.join(work, "demo") },
+  });
+  let dir = "";
+  beforeEach(async () => {
+    dir = await mkdtemp(path.join(tmpdir(), "repo-images-marker-"));
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it("round-trips owner-only and is refused with another mode or as a symlink", async () => {
+    const file = path.join(dir, KEPT_MARKER);
+    writeKeptMarker(file, marker(dir));
+    expect(readKeptMarker(file)).toEqual(marker(dir));
+    await chmod(file, 0o644);
+    expect(() => readKeptMarker(file)).toThrow(/mode 0644/u);
+    await chmod(file, 0o600);
+    const link = path.join(dir, "link.json");
+    await symlink(file, link);
+    expect(() => readKeptMarker(link)).toThrow(/not a regular file/u);
+  });
+
+  it("must agree with itself", () => {
+    expect(() => parseKeptMarker({ ...marker(dir), base: "http://127.0.0.1:38886" })).toThrow(/is not http:\/\/127\.0\.0\.1:39926/u);
+    expect(() => parseKeptMarker({ ...marker(dir), dataDir: "/elsewhere/data" })).toThrow(/dataDir/u);
+    expect(() => parseKeptMarker({ ...marker(dir), project: { name: "livecheck-demo", path: path.join(dir, "demo") } })).toThrow(/nonce/u);
+    expect(() => parseKeptMarker({ ...marker(dir), project: { name: keptProjectName(nonce), path: "/elsewhere/demo" } })).toThrow(/inside/u);
+    expect(() => parseKeptMarker({ ...marker(dir), nonce: "short" })).toThrow();
+    expect(() => parseKeptMarker({ ...marker(dir), extra: true })).toThrow();
+  });
+
+  it("is recognised only in a bb with the nonce project at the demo path and the data directory's host", async () => {
+    const m = marker(dir);
+    const listed = [{ name: m.project.name, sources: [{ path: m.project.path }] }];
+    expect(holdsKeptProject(listed, m)).toBe(true);
+    expect(holdsKeptProject([{ name: m.project.name, sources: [{ path: "/other" }] }], m)).toBe(false);
+    expect(holdsKeptProject([{ name: "livecheck-demo", sources: [{ path: m.project.path }] }], m)).toBe(false);
+    expect(holdsKeptProject([], m)).toBe(false);
+    expect(holdsKeptProject({ error: "x" }, m)).toBe(false);
+
+    await mkdir(m.dataDir);
+    await writeFile(path.join(m.dataDir, "host-id"), "host_abc123\n");
+    await writeFile(path.join(m.dataDir, "bb-app-runtime.json"), JSON.stringify({ serverUrl: "http://127.0.0.1:39926", pid: process.pid }));
+    expect(dataDirIdentity(m.dataDir, m.base)).toEqual({ hostId: "host_abc123", pid: process.pid });
+    expect(holdsHost([{ id: "host_abc123" }], "host_abc123")).toBe(true);
+    expect(holdsHost([{ id: "host_other" }], "host_abc123")).toBe(false);
+    expect(() => dataDirIdentity(m.dataDir, "http://127.0.0.1:39906")).toThrow(/not http:\/\/127\.0\.0\.1:39906/u);
+    await writeFile(path.join(m.dataDir, "bb-app-runtime.json"), JSON.stringify({ serverUrl: "http://127.0.0.1:38886", pid: process.pid }));
+    expect(() => dataDirIdentity(m.dataDir, m.base)).toThrow(/38886/u);
   });
 });

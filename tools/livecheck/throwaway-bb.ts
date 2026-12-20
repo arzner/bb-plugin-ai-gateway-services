@@ -124,7 +124,7 @@ function killGroup(pid: number, signal: NodeJS.Signals): void {
  * `stopChildren()` kills it (and whatever it started) on teardown, so a
  * signal during an npm install or a CLI call leaves nothing running.
  */
-function run(command: string, args: string[], env: Record<string, string>, timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }> {
+export function run(command: string, args: string[], env: Record<string, string>, timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((done) => {
     const child = spawn(command, args, { env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
