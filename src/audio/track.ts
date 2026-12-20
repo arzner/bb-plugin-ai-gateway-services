@@ -2,7 +2,7 @@
 export type AudioContainer = "webm" | "mp4" | "ogg" | "wav" | "mp3" | "adts";
 
 /** Codecs this library decodes. */
-export type AudioCodec = "opus" | "vorbis" | "aac" | "mp3" | "pcm";
+export type AudioCodec = "opus" | "aac" | "mp3" | "pcm";
 
 /** Layout of raw PCM samples (WAV, Matroska `A_PCM/*`). */
 export interface PcmFormat {
@@ -54,7 +54,7 @@ export interface DemuxedTrack {
   /** Sample rate the container declares (the decoder may report another one, e.g. HE-AAC). */
   sampleRate: number;
   channels: number;
-  /** OpusHead, Xiph-laced Vorbis headers, or an AAC AudioSpecificConfig. */
+  /** OpusHead or an AAC AudioSpecificConfig. */
   codecPrivate?: Uint8Array | undefined;
   opus?: OpusConfig | undefined;
   pcm?: PcmFormat | undefined;
@@ -69,14 +69,16 @@ export interface DemuxedTrack {
   leadSeconds: number;
   /** A length the header states and the plugin trusts without walking packets (WAV). */
   headerDurationSeconds: number | null;
-  /** The output is cut to this length (MP4 edit list, Ogg end granule, LAME tag). */
+  /** The output is cut to this length (MP4 edit list, LAME tag). */
   exactDurationSeconds?: number | undefined;
   /**
-   * The exact duration only removes encoder padding (Ogg, MP3), so it may cut
-   * at most PADDING_TRIM_LIMIT_SECONDS; a larger cut means the header is wrong
-   * and is ignored. MP4 edit lists cut wherever they say.
+   * The exact duration only removes encoder padding (the LAME tag), so it may
+   * cut at most PADDING_TRIM_LIMIT_SECONDS; a larger cut means the header is
+   * wrong and is ignored. MP4 edit lists cut wherever they say.
    */
   exactIsPadding?: boolean;
+  /** Seconds to drop from the end (Ogg Opus end trimming); set once the last packet has been read. */
+  trimEndSeconds?: number | undefined;
 }
 
 /** Encoder padding is at most a frame or two; a larger "padding" cut would drop real audio. */

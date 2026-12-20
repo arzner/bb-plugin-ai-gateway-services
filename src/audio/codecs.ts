@@ -1,11 +1,10 @@
 // Packet decoders for every codec the demuxers emit. All of them run inside
 // the plugin: libopus compiled to WebAssembly (opus-decoder) for Opus, and the
-// pure TypeScript decoders of @ts-audio for AAC, Vorbis and MP3.
+// pure TypeScript decoders of @ts-audio for AAC and MP3.
 
-import { AacDecodeError, createAacDecoder } from "@ts-audio/aac";
+import { AacDecodeError, createAacDecoder, parseAacAudioSpecificConfig } from "@ts-audio/aac";
 import type { AudioPacketDecoder, AudioTrack, EncodedPacket } from "@ts-audio/core";
 import { Mp3DecodeError, Mp3Decoder } from "@ts-audio/mp3";
-import { VorbisDecodeError, createVorbisDecoder } from "@ts-audio/vorbis";
 import { OpusDecoder } from "opus-decoder";
 import { corrupt, unsupportedCodec } from "./errors";
 import type { DemuxedTrack, OpusConfig, PcmFormat } from "./track";
@@ -34,8 +33,7 @@ export async function createPacketDecoder(track: DemuxedTrack): Promise<PacketDe
     case "opus":
       return createOpusDecoder(track.opus as OpusConfig);
     case "aac":
-    case "vorbis":
-      return createTsAudioDecoder(track);
+      return createAacPacketDecoder(track);
     case "mp3":
       return createMp3Decoder();
     case "pcm":
@@ -79,19 +77,49 @@ async function createOpusDecoder(config: OpusConfig): Promise<PacketDecoder> {
   };
 }
 
-function createTsAudioDecoder(track: DemuxedTrack): PacketDecoder {
+/** AAC object types @ts-audio/aac decodes: LC, and the LC core of HE-AAC (SBR) and HE-AAC v2 (PS). */
+const AAC_OBJECT_TYPES = new Set([2, 5, 29]);
+
+/**
+ * Rejects decoder configurations that would only fail once decoding started:
+ * AAC Main, LTP and 960-sample frames, and impossible Opus channel layouts.
+ * Planning runs it too, so a recording it accepts can be decoded.
+ */
+export function checkDecoderConfig(track: DemuxedTrack): void {
+  if (track.codec === "aac") {
+    let config: ReturnType<typeof parseAacAudioSpecificConfig>;
+    try {
+      config = parseAacAudioSpecificConfig(track.codecPrivate ?? new Uint8Array(0));
+    } catch (error) {
+      throw corrupt("The AAC configuration is invalid.", error);
+    }
+    if (!AAC_OBJECT_TYPES.has(config.audioObjectType)) {
+      throw unsupportedCodec(`AAC object type ${config.audioObjectType} is not supported; use AAC-LC or HE-AAC.`);
+    }
+    if (config.frameLengthFlag) throw unsupportedCodec("AAC with 960-sample frames is not supported.");
+  } else if (track.codec === "opus") {
+    const opus = track.opus as OpusConfig;
+    const decoded = opus.streamCount + opus.coupledStreamCount;
+    if (opus.streamCount < 1 || opus.coupledStreamCount > opus.streamCount || opus.channelMapping.length !== opus.channels) {
+      throw corrupt("The Opus channel layout is invalid.");
+    }
+    if (opus.channelMapping.some((m) => m !== 255 && m >= decoded)) throw corrupt("The Opus channel mapping is invalid.");
+  }
+}
+
+function createAacPacketDecoder(track: DemuxedTrack): PacketDecoder {
   const audioTrack: AudioTrack = {
     type: "audio",
     id: 1,
     index: 0,
-    codec: track.codec === "aac" ? "aac" : "vorbis",
+    codec: "aac",
     sampleRate: track.sampleRate,
     channels: track.channels,
     ...(track.codecPrivate ? { codecDescription: track.codecPrivate } : {}),
   };
   let inner: AudioPacketDecoder;
   try {
-    inner = track.codec === "aac" ? createAacDecoder(audioTrack) : createVorbisDecoder(audioTrack);
+    inner = createAacDecoder(audioTrack);
   } catch (error) {
     throw mapCodecError(error);
   }
@@ -113,13 +141,13 @@ function createTsAudioDecoder(track: DemuxedTrack): PacketDecoder {
       }
     },
     free: () => inner.close?.(),
-    // The @ts-audio decoders conceal a few damaged packets and throw past their own limit.
+    // The AAC decoder conceals a few damaged packets and throws past its own limit.
     errors: 0,
   };
 }
 
 function mapCodecError(error: unknown): unknown {
-  if (error instanceof AacDecodeError || error instanceof VorbisDecodeError) {
+  if (error instanceof AacDecodeError) {
     const unsupported = /not supported|refused/i.test(error.message);
     return unsupported ? unsupportedCodec(error.message) : corrupt(error.message, error);
   }

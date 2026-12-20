@@ -9,6 +9,7 @@
 import { parseMp3Header } from "@ts-audio/mp3";
 import { ascii } from "../bytes";
 import { AudioDecodeError, corrupt, unsupportedCodec } from "../errors";
+import { normalizeRate } from "../timeline";
 import {
   AAC_SAMPLE_RATES,
   aacFrameSeconds,
@@ -180,7 +181,7 @@ function readTrackEntry(bytes: Uint8Array, start: number, end: number): TrackEnt
         break;
       case ID.Audio:
         forEachChild(bytes, s, e, (aid, as, ae) => {
-          if (aid === ID.SamplingFrequency) entry.sampleRate = readFloat(bytes, as, ae - as);
+          if (aid === ID.SamplingFrequency) entry.sampleRate = normalizeRate(readFloat(bytes, as, ae - as));
           else if (aid === ID.Channels) entry.channels = readUint(bytes, as, ae - as);
           else if (aid === ID.BitDepth) entry.bitDepth = readUint(bytes, as, ae - as);
         });
@@ -275,7 +276,6 @@ function syntheticAudioSpecificConfig(sampleRate: number, channels: number): Uin
 
 function codecOf(codecId: string): AudioCodec | null {
   if (codecId === "A_OPUS") return "opus";
-  if (codecId === "A_VORBIS") return "vorbis";
   if (codecId === "A_AAC" || codecId.startsWith("A_AAC/")) return "aac";
   if (codecId === "A_MPEG/L3") return "mp3";
   if (codecId === "A_PCM/INT/LIT" || codecId === "A_PCM/INT/BIG" || codecId === "A_PCM/FLOAT/IEEE") return "pcm";
@@ -327,7 +327,10 @@ export function demuxWebm(bytes: Uint8Array): DemuxedTrack {
   const audio = tracks.filter((t) => t.type === TRACK_TYPE_AUDIO || (t.type === 0 && t.codecId.startsWith("A_")));
   if (audio.length === 0) throw corrupt("The WebM file has no audio track.");
   const entry = audio.find((t) => codecOf(t.codecId) !== null);
-  if (!entry) throw unsupportedCodec(`The WebM audio codec ${audio[0]?.codecId || "(none)"} is not supported.`);
+  if (!entry) {
+    if (audio.some((t) => t.codecId === "A_VORBIS")) throw unsupportedCodec("WebM Vorbis recordings are not supported; use Opus.");
+    throw unsupportedCodec(`The WebM audio codec ${audio[0]?.codecId || "(none)"} is not supported.`);
+  }
   if (entry.encoded) throw unsupportedCodec("Compressed or encrypted WebM tracks are not supported.");
   const codec = codecOf(entry.codecId) as AudioCodec;
 
@@ -347,8 +350,6 @@ export function demuxWebm(bytes: Uint8Array): DemuxedTrack {
     pcm = pcmFormatFor(entry);
   } else if (codec === "aac" && !codecPrivate?.length) {
     codecPrivate = syntheticAudioSpecificConfig(sampleRate, channels);
-  } else if (codec === "vorbis" && !codecPrivate?.length) {
-    throw corrupt("The WebM Vorbis track has no codec headers.");
   }
 
   const frameSeconds = frameDuration(codec, sampleRate, channels, pcm, codecPrivate);
@@ -369,14 +370,14 @@ export function demuxWebm(bytes: Uint8Array): DemuxedTrack {
   };
 }
 
-/** Seconds one frame decodes to, from its bytes; null for Vorbis, whose frames say so only once decoded. */
+/** Seconds one frame decodes to, from its bytes. */
 function frameDuration(
   codec: AudioCodec,
   sampleRate: number,
   channels: number,
   pcm: PcmFormat | undefined,
   codecPrivate: Uint8Array | undefined,
-): (frame: Uint8Array) => number | null {
+): (frame: Uint8Array) => number {
   switch (codec) {
     case "opus":
       return (frame) => opusPacketSamples(frame) / 48000;
@@ -393,56 +394,39 @@ function frameDuration(
         const header = parseMp3Header(frame, 0);
         return header ? header.samples / header.sampleRate : 1152 / sampleRate;
       };
-    case "vorbis":
-      return () => null;
   }
 }
 
 /**
  * The selected track's frames, walking the file flatly. Laced frames get
- * their block's time plus the frames before them; DiscardPadding goes on the
- * first (negative) or last (positive) frame of its block. Vorbis frames only
- * learn their length from the next block's time, so a block is held back
- * until then.
+ * their block's time plus the frames before them. A block's DiscardPadding is
+ * spread over its frames: positive from the last frame backwards, negative
+ * from the first forwards, so planning and decoding drop the same samples.
  */
 function* blockPackets(
   bytes: Uint8Array,
   trackNumber: number,
   secondsPerTick: number,
-  frameSeconds: (frame: Uint8Array) => number | null,
+  frameSeconds: (frame: Uint8Array) => number,
 ): Generator<PacketStep, void, undefined> {
-  let held: Packet[] = [];
-  let heldTime = 0;
-  let spacing = 0;
-  let blocks = 0;
-  let firstTime: number | null = null;
-
-  function* emit(frames: Uint8Array[], blockTime: number, discardPaddingNs: number): Generator<PacketStep, void, undefined> {
+  function emit(frames: Uint8Array[], blockTime: number, discardPaddingNs: number): Packet[] {
     const packets: Packet[] = [];
-    let time: number | null = blockTime;
+    let time = blockTime;
     for (const data of frames) {
       const seconds = frameSeconds(data);
       packets.push({ data, time, seconds });
-      time = time !== null && seconds !== null ? time + seconds : null;
+      time += seconds;
     }
-    if (discardPaddingNs > 0) packets[packets.length - 1]!.discardEndSeconds = discardPaddingNs / 1e9;
-    else if (discardPaddingNs < 0) packets[0]!.discardStartSeconds = -discardPaddingNs / 1e9;
-    if (packets[0]!.seconds !== null) {
-      yield* packets;
-      return;
+    let remaining = Math.abs(discardPaddingNs) / 1e9;
+    const order = discardPaddingNs > 0 ? [...packets].reverse() : packets;
+    for (const packet of order) {
+      if (remaining <= 0) break;
+      const take = Math.min(remaining, packet.seconds ?? 0);
+      if (discardPaddingNs > 0) packet.discardEndSeconds = take;
+      else packet.discardStartSeconds = take;
+      remaining -= take;
     }
-    // Vorbis: release the previous block now that its length is known.
-    if (held.length > 0) {
-      const length = Math.max(0, blockTime - heldTime);
-      held[held.length - 1]!.seconds = length;
-      yield* held;
-    }
-    firstTime ??= blockTime;
-    blocks++;
-    spacing = blocks > 1 ? (blockTime - firstTime) / (blocks - 1) : 0;
-    held = packets.map((p) => ({ ...p, time: null, seconds: 0 }));
-    held[0]!.time = blockTime;
-    heldTime = blockTime;
+    return packets;
   }
 
   let pos = 0;
@@ -477,9 +461,5 @@ function* blockPackets(
     }
     pos = dataEnd;
     if (++steps % PROGRESS_INTERVAL === 0) yield null;
-  }
-  if (held.length > 0) {
-    held[held.length - 1]!.seconds = spacing;
-    yield* held;
   }
 }

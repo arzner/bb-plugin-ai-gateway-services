@@ -18,8 +18,7 @@ embeds it.
 | `@ts-audio/core` | 0.3.0 | MIT | 2024 Open Web Foundation | |
 | `@ts-audio/aac` | 0.3.0 | MIT | 2024 Open Web Foundation | tables derived from the PacketVideo AAC decoder (Apache-2.0) |
 | `@ts-audio/mp3` | 0.3.0 | MIT | 2024 Open Web Foundation | tables derived from the PacketVideo MP3 decoder (Apache-2.0) |
-| `@ts-audio/ogg` | 0.3.0 | MIT | 2024 Open Web Foundation | |
-| `@ts-audio/vorbis` | 0.3.0 | MIT | 2024 Open Web Foundation | |
+| `@ts-audio/ogg` | 0.3.0 | MIT | 2024 Open Web Foundation | pulled in by `@ts-audio/core`; unused |
 | `@ts-audio/flac` | 0.3.0 | MIT | 2024 Open Web Foundation | pulled in by `@ts-audio/core`; unused |
 | `@ts-audio/wav` | 0.3.0 | MIT | 2024 Open Web Foundation | pulled in by `@ts-audio/core`; unused |
 
@@ -37,8 +36,8 @@ Embedded components:
 Applies to `zod` (Copyright (c) 2025 Colin McDonnell), `toml` (Copyright (c)
 2012 Michelle Tilley), `opus-decoder`, `@wasm-audio-decoders/common` and
 `simple-yenc` (Copyright (c) 2021-2023 Ethan Halsall), and `@ts-audio/core`,
-`@ts-audio/aac`, `@ts-audio/mp3`, `@ts-audio/ogg`, `@ts-audio/vorbis`,
-`@ts-audio/flac` and `@ts-audio/wav` (Copyright (c) 2024 Open Web Foundation).
+`@ts-audio/aac`, `@ts-audio/mp3`, `@ts-audio/ogg`, `@ts-audio/flac` and
+`@ts-audio/wav` (Copyright (c) 2024 Open Web Foundation).
 
 ```text
 MIT License

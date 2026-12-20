@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 /** The embedded audio decoders (docs/ARCHITECTURE.md, section 4.3). */
-const AUDIO_DECODERS = [/^opus-decoder$/u, /^@ts-audio\/(aac|core|mp3|vorbis)$/u];
+const AUDIO_DECODERS = [/^opus-decoder$/u, /^@ts-audio\/(aac|core|mp3)$/u];
 
 describe("public SDK surface", () => {
   it("imports only public @get-bb/plugin-sdk entry points and no private @bb/* packages", () => {

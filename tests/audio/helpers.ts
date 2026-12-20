@@ -374,7 +374,8 @@ export function buildWebm(spec: WebmSpec): Uint8Array {
 
   const clusters: Array<{ time: number; blocks: Array<{ block: Uint8Array; discard?: number }> }> = [];
   if (spec.laced) {
-    clusters.push({ time: 0, blocks: [{ block: lacedBlock(spec.frames, spec.laced) }] });
+    const discard = spec.discardPaddingNs?.[0];
+    clusters.push({ time: 0, blocks: [{ block: lacedBlock(spec.frames, spec.laced), ...(discard === undefined ? {} : { discard }) }] });
   } else {
     const clusterMs = spec.clusterMs ?? 1000;
     spec.frames.forEach((frame, i) => {
@@ -496,8 +497,10 @@ export interface OggSpec {
   /** Identification and comment (and Vorbis setup) headers come first in `packets`. */
   headerPackets?: number;
   maxSegmentsPerPage?: number;
-  /** Granule position of the last page; earlier audio pages carry -1. */
+  /** Granule position of the last page. */
   finalGranule?: number;
+  /** Granule position of an earlier audio page, from the number of audio packets completed so far; default -1. */
+  pageGranule?: (completedAudioPackets: number) => number;
   serial?: number;
 }
 
@@ -535,7 +538,9 @@ export function buildOgg(packets: Uint8Array[], spec: OggSpec = {}): Uint8Array 
     let offset = 0;
     for (;;) {
       if (segments.length === maxSegments) {
-        flush(false, index < headerPackets ? 0 : -1);
+        // Audio packets completed so far: every one before the current packet.
+        const completed = index - headerPackets;
+        flush(false, index < headerPackets ? 0 : (spec.pageGranule?.(completed) ?? -1));
         pageContinues = offset > 0;
       }
       const size = Math.min(255, packet.length - offset);
@@ -548,25 +553,6 @@ export function buildOgg(packets: Uint8Array[], spec: OggSpec = {}): Uint8Array 
     if (index < headerPackets || isLast) flush(isLast, isLast ? (spec.finalGranule ?? -1) : 0);
   });
   return concat(pages);
-}
-
-export function xiphUnlace(data: Uint8Array): Uint8Array[] {
-  const count = data[0]! + 1;
-  const sizes: number[] = [];
-  let p = 1;
-  for (let i = 0; i < count - 1; i++) {
-    let size = 0;
-    while (data[p] === 255) size += data[p++]!;
-    size += data[p++]!;
-    sizes.push(size);
-  }
-  const out: Uint8Array[] = [];
-  for (const size of sizes) {
-    out.push(data.subarray(p, p + size));
-    p += size;
-  }
-  out.push(data.subarray(p));
-  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -737,4 +723,34 @@ export function encodeWavHeaderOnly(seconds: number, sampleRate: number): Uint8A
   header.set([0x64, 0x61, 0x74, 0x61], 36);
   view.setUint32(40, dataBytes, true);
   return header;
+}
+
+/**
+ * The same Opus packet made `extra` bytes longer with padding (RFC 6716,
+ * section 3.2.5): codes 0-2 become the equivalent code 3 packet, which
+ * decodes identically; an unpadded code 3 packet gets the padding flag.
+ */
+export function padOpusPacket(packet: Uint8Array, extra: number): Uint8Array {
+  const toc = packet[0]!;
+  const code = toc & 3;
+  let count: number;
+  let rest: Uint8Array;
+  if (code === 3) {
+    if (packet[1]! & 0x40) throw new Error("the packet is padded already");
+    count = packet[1]! | 0x40;
+    rest = packet.subarray(2);
+  } else {
+    count = code === 0 ? 0x41 : code === 1 ? 0x42 : 0xc2;
+    rest = packet.subarray(1);
+  }
+  const lengthBytes: number[] = [];
+  let padding = extra;
+  // Each 255 adds 254 bytes of padding and one more length byte.
+  while (padding > 254) {
+    lengthBytes.push(255);
+    padding -= 254;
+  }
+  lengthBytes.push(padding);
+  const total = lengthBytes.reduce((sum, b) => sum + (b === 255 ? 254 : b), 0);
+  return concat([Uint8Array.of((toc & 0xfc) | 3, count, ...lengthBytes), rest, new Uint8Array(total)]);
 }

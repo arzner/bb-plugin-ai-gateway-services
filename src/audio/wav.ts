@@ -25,10 +25,15 @@ const WAVE_FORMAT_EXTENSIBLE = 0xfffe;
 /** The 44-byte canonical header is all this library writes. */
 export const WAV_HEADER_BYTES = 44;
 
+/** Chunk headers beyond this are not a recording. */
+const MAX_CHUNKS = 1024;
+
 /**
- * Parses a RIFF/WAVE (or RF64/BW64) header in O(1): it walks the chunk headers
- * up to `data` and never reads samples, so a 25 MiB file costs the same as a
- * 1 KiB one.
+ * Parses a RIFF/WAVE (or RF64/BW64) header without reading samples: it walks
+ * the chunk headers only, so a 25 MiB file costs the same as a 1 KiB one.
+ * Readers disagree on files with a second `data` or `fmt ` chunk (some play
+ * only the first data chunk, some all of them), so such layouts are refused:
+ * the duration returned is the one every reader agrees on.
  */
 export function parseWavHeader(bytes: Uint8Array): WavInfo {
   const isRf64 = startsWith(bytes, 0, "RF64") || startsWith(bytes, 0, "BW64");
@@ -38,13 +43,16 @@ export function parseWavHeader(bytes: Uint8Array): WavInfo {
   let ds64DataBytes: number | null = null;
   let fmt: Omit<WavInfo, "dataOffset" | "dataBytes" | "frames" | "durationSeconds"> | null = null;
   let offset = 12;
+  let chunks = 0;
   while (offset + 8 <= bytes.length) {
+    if (++chunks > MAX_CHUNKS) throw corrupt("The WAV file has too many chunks.");
     const id = ascii(bytes, offset, 4);
     const size = u32le(bytes, offset + 4);
     const body = offset + 8;
     if (id === "ds64" && size >= 16) {
       ds64DataBytes = u32le(bytes, body + 8) + u32le(bytes, body + 12) * 0x100000000;
     } else if (id === "fmt ") {
+      if (fmt) throw ambiguousLayout();
       fmt = readFmt(bytes, body, size);
     } else if (id === "data") {
       if (!fmt) throw corrupt("The WAV file has no format chunk before its data.");
@@ -52,6 +60,7 @@ export function parseWavHeader(bytes: Uint8Array): WavInfo {
       let dataBytes = isRf64 && size === 0xffffffff && ds64DataBytes !== null ? ds64DataBytes : size;
       // Streaming writers leave 0 or 0xFFFFFFFF until they finish; take what is there.
       if (dataBytes === 0 || dataBytes > available) dataBytes = available;
+      else checkRestOfLayout(bytes, body + dataBytes + (dataBytes & 1), chunks);
       const frames = Math.floor(dataBytes / fmt.blockAlign);
       return {
         ...fmt,
@@ -64,6 +73,22 @@ export function parseWavHeader(bytes: Uint8Array): WavInfo {
     offset = body + size + (size & 1);
   }
   throw corrupt("The WAV file has no data chunk.");
+}
+
+function ambiguousLayout(): AudioDecodeError {
+  return new AudioDecodeError("unsupported_format", "WAV files with several data or format chunks are not supported.");
+}
+
+/** Chunks after the data may be metadata (LIST, id3, cue), never another data or format chunk. */
+function checkRestOfLayout(bytes: Uint8Array, from: number, chunks: number): void {
+  let offset = from;
+  while (offset + 8 <= bytes.length) {
+    if (++chunks > MAX_CHUNKS) throw corrupt("The WAV file has too many chunks.");
+    const id = ascii(bytes, offset, 4);
+    if (id === "data" || id === "fmt ") throw ambiguousLayout();
+    const size = u32le(bytes, offset + 4);
+    offset += 8 + size + (size & 1);
+  }
 }
 
 function readFmt(

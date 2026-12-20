@@ -113,28 +113,7 @@ const CASES: Case[] = [
       return { bytes: concat(Array.from({ length: 50 }, () => packetData(track)).flat()), mimeType: "audio/mpeg" };
     },
   },
-  {
-    name: "Ogg/Vorbis 22.05 kHz stereo (CLI)",
-    scheduled: false,
-    tolerance: 0,
-    // Only the last page carries a granule, 1.8 s short of the audio: too large a cut to be
-    // encoder padding, so the audio is kept.
-    expectedSeconds: 301.8,
-    build: () => {
-      const track = demuxAudio(fixture("vorbis-22k-stereo.ogg"));
-      const headers = xiphHeaders(track.codecPrivate as Uint8Array);
-      const packets = Array.from({ length: 50 }, () => packetData(track)).flat();
-      const finalGranule = 50 * Math.round((track.exactDurationSeconds as number) * 22050);
-      return { bytes: buildOgg([...headers, ...packets], { headerPackets: 3, finalGranule }), mimeType: "audio/ogg" };
-    },
-  },
 ];
-
-function xiphHeaders(data: Uint8Array): Uint8Array[] {
-  const a = data[1]!;
-  const b = data[2]!;
-  return [data.subarray(3, 3 + a), data.subarray(3 + a, 3 + a + b), data.subarray(3 + a + b)];
-}
 
 const timings: string[] = [];
 
@@ -176,8 +155,7 @@ describe("5-minute recordings, end to end", () => {
       );
 
       expect(plan).toMatchObject({ path: "chunked", canSplit: true });
-      // Without granules on every page the Vorbis stream's length is unknown; its size decides.
-      expect(plan.reason).toBe(c.name.includes("Vorbis") ? "large-file" : "long");
+      expect(plan.reason).toBe("long");
       expect(result.durationSeconds).toBeCloseTo(c.expectedSeconds ?? DURATION, 0);
       expect(result.chunks.length).toBeGreaterThanOrEqual(3);
       let covered = 0;

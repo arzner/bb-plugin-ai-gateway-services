@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { AudioDecodeError, decodeAudio, demuxAudio, planTranscription, splitPcm, splitRecording } from "../../src/audio";
 import {
   buildFragmentedMp4,
+  buildOgg,
   buildProgressiveMp4,
   buildWebm,
   concat,
@@ -193,5 +194,118 @@ describe("chunk limits", () => {
     const samples = toInt16(speechLike(16000, 140, [[0, 140]], 3, false));
     expect(() => splitPcm(samples, { maxSeconds: 135 })).toThrow(RangeError);
     await expect(splitRecording(buildWebm({ codecId: "A_PCM/INT/LIT", sampleRate: 16000, channels: 1, bitDepth: 16, frameMs: 1000, frames: [new Uint8Array(samples.buffer)] }), { maxSeconds: 135 })).rejects.toThrow(RangeError);
+  });
+});
+
+describe("second review", () => {
+  const frames = () => packetData(aacTrack());
+
+  it("steps over a preceding track's huge runs without walking them (truncated fMP4)", async () => {
+    const file = buildFragmentedMp4({ ...aac(), frames: frames(), videoFirst: { defaultSize: 333 } }).slice();
+    const view = new DataView(file.buffer);
+    const trun = Buffer.from(file).indexOf("trun");
+    view.setUint32(trun + 8, 0x7fffffff); // the video trun's sample count
+    const mdat = Buffer.from(file).indexOf("mdat");
+    view.setUint32(mdat - 4, 0x7fffffff); // the media data claims 2 GB
+    const cut = file.subarray(0, Math.floor(file.length * 0.6));
+    await settles(planTranscription(cut), 200);
+    await settles(decodeAudio(cut), 500);
+    const controller = new AbortController();
+    const pending = decodeAudio(cut, { signal: controller.signal });
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("refuses an edit list that holds only an empty edit", async () => {
+    const file = buildProgressiveMp4({ ...aac(), frames: frames(), edits: [{ duration: 500, mediaTime: -1 }] });
+    await expect(decodeAudio(file)).rejects.toMatchObject({ code: "unsupported_format" });
+    expect(await planTranscription(file)).toMatchObject({ path: "unsupported" });
+  });
+
+  it("reads thousands of one-frame fragments behind an empty init table", async () => {
+    const many = Array.from({ length: 15 }, () => frames()).flat().slice(0, 4245);
+    const file = buildFragmentedMp4({ ...aac(), frames: many, framesPerFragment: 1 });
+    const decoded = await decodeAudio(file);
+    expect(decoded.durationSeconds).toBeCloseTo((4245 * 1024) / 48000, 2);
+    const plan = await planTranscription(file);
+    expect(plan).toMatchObject({ path: "fast", reason: "short" });
+    expect(plan.durationSeconds).toBeCloseTo((4245 * 1024) / 48000, 2);
+  });
+
+  it("applies Ogg Opus end trimming from the last page's granule position", async () => {
+    const track = demuxAudio(fixture("opus-48k-mono.ogg"));
+    const tags = new TextEncoder().encode("OpusTags\x05\0\0\0tests\0\0\0\0");
+    const packets = packetData(track);
+    // One audio page with 6 s of packets, ending at granule 4 s.
+    const trimmed = buildOgg([track.codecPrivate as Uint8Array, tags, ...packets], { finalGranule: 4 * 48000 });
+    expect((await decodeAudio(trimmed)).durationSeconds).toBeCloseTo(4, 6);
+    expect((await planTranscription(trimmed)).durationSeconds).toBeCloseTo(4, 6);
+    // An end position before the previous page's cannot be a trim of the last page.
+    const backwards = buildOgg([track.codecPrivate as Uint8Array, tags, ...packets], {
+      maxSegmentsPerPage: 50,
+      pageGranule: (completed) => completed * 2880,
+      finalGranule: 100000,
+    });
+    await expect(decodeAudio(backwards)).rejects.toMatchObject({ code: "corrupt", message: "The Ogg Opus end position lies before its last page." });
+  });
+
+  it("spreads a laced block's DiscardPadding over its frames in planning and decoding alike", async () => {
+    const samples = toInt16(speechLike(16000, 0.06, [[0, 0.06]], 4, false));
+    const bytes = new Uint8Array(samples.buffer);
+    const laced = [bytes.subarray(0, 640), bytes.subarray(640, 1280), bytes.subarray(1280, 1920)];
+    const file = buildWebm({ codecId: "A_PCM/INT/LIT", sampleRate: 16000, channels: 1, bitDepth: 16, frameMs: 60, frames: laced, laced: "xiph", discardPaddingNs: { 0: 30_000_000 } });
+    const decoded = await decodeAudio(file);
+    expect(decoded.samples.length).toBe(480);
+    expect(sameSamples(decoded.samples, samples.subarray(0, 480))).toBe(true);
+    expect((await planTranscription(file)).durationSeconds).toBeCloseTo(0.03, 6);
+  });
+
+  it("normalises near-integral rates and refuses what the decoder would refuse, already when planning", async () => {
+    const pcm = new Uint8Array(toInt16(speechLike(48000, 0.2, [[0.05, 0.15]])).buffer);
+    const spec = { codecId: "A_PCM/INT/LIT", channels: 1, bitDepth: 16, frameMs: 200, frames: [pcm] };
+    const nearly = buildWebm({ ...spec, sampleRate: 48000.001 });
+    expect(await planTranscription(nearly)).toMatchObject({ path: "fast", canSplit: true });
+    expect((await decodeAudio(nearly)).durationSeconds).toBeCloseTo(0.2, 6);
+    for (const [name, asc] of [
+      ["960-sample frames", Uint8Array.of(0x11, 0x8c)],
+      ["AAC Main", Uint8Array.of(0x09, 0x88)],
+    ] as const) {
+      const file = buildProgressiveMp4({ audioSpecificConfig: asc, sampleRate: 48000, channels: 1, frames: frames() });
+      expect(await planTranscription(file), name).toMatchObject({ path: "unsupported", canSplit: false, error: { code: "unsupported_codec" } });
+      await expect(decodeAudio(file), name).rejects.toMatchObject({ code: "unsupported_codec" });
+    }
+  });
+
+  it("counts the length limit on playable audio, and packets against a separate work budget", async () => {
+    const edited = buildProgressiveMp4({ ...aac(), frames: frames(), edits: [{ duration: 2000, mediaTime: 1024 }] });
+    expect((await decodeAudio(edited, { maxDurationSeconds: 4 })).durationSeconds).toBeCloseTo(2, 6);
+    // 2.5 s of PCM in 0.5 ms blocks: 5000 packets.
+    const samples = toInt16(speechLike(16000, 2.5, [[0.5, 2]], 5, false));
+    const bytes = new Uint8Array(samples.buffer);
+    const tiny = Array.from({ length: 5000 }, (_, i) => bytes.subarray(i * 16, i * 16 + 16));
+    const file = buildWebm({ codecId: "A_PCM/INT/LIT", sampleRate: 16000, channels: 1, bitDepth: 16, frameMs: 0.5, frames: tiny });
+    const decoded = await decodeAudio(file, { maxDurationSeconds: 3 });
+    expect(sameSamples(decoded.samples, samples)).toBe(true);
+  });
+
+  it("honours an abort issued right after planning or decoding starts, also inside a long gap", async () => {
+    const controller = new AbortController();
+    const planning = planTranscription(fixture("chrome-159-opus.webm"), { signal: controller.signal });
+    controller.abort();
+    await expect(planning).rejects.toMatchObject({ name: "AbortError" });
+
+    const wavController = new AbortController();
+    const wavPlanning = planTranscription(fixture("chrome-159-pcm.webm"), { signal: wavController.signal });
+    wavController.abort();
+    await expect(wavPlanning).rejects.toMatchObject({ name: "AbortError" });
+
+    // Two 48 kHz blocks 20 minutes apart: the gap is resampled silence, written in slices.
+    const block = new Uint8Array(new Int16Array(4800).fill(1000).buffer);
+    const gapped = buildWebm({ codecId: "A_PCM/INT/LIT", sampleRate: 48000, channels: 1, bitDepth: 16, frameMs: 100, frames: [block, block], timesMs: [0, 1_200_000] });
+    const gapController = new AbortController();
+    const decoding = decodeAudio(gapped, { signal: gapController.signal });
+    setTimeout(() => gapController.abort(), 30);
+    const { error } = await settles(decoding, 400);
+    expect(error).toMatchObject({ name: "AbortError" });
   });
 });

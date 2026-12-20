@@ -1,17 +1,18 @@
-// Ogg demuxer for Opus (RFC 7845) and Vorbis streams.
+// Ogg demuxer for Opus streams (RFC 7845).
 //
-// A header-only pass over the pages finds the first Opus or Vorbis stream,
-// refuses chained files (one logical stream after another: each link would
-// need its own decoder state and trimming), and reads the final granule
-// position. Packets are then assembled lazily, page by page, and a page whose
-// CRC fails is dropped together with any packet it was carrying on.
+// A header-only pass over the pages finds the first Opus stream and refuses
+// chained files (one logical stream after another: each link would need its
+// own decoder state and trimming). Packets are then assembled lazily, page by
+// page, and a page whose CRC fails is dropped together with any packet it was
+// carrying on. Vorbis is not decoded: no browser records it.
 
-import { concatBytes, i64le, startsWith, u32le, xiphLace } from "../bytes";
+import { concatBytes, i64le, startsWith, u32le } from "../bytes";
 import { AudioDecodeError, corrupt, unsupportedCodec } from "../errors";
 import { opusPacketSamples, parseOpusHead, type DemuxedTrack, type OpusConfig, type PacketStep } from "../track";
 
 const HEADER_CONTINUED = 0x01;
 const HEADER_BOS = 0x02;
+const HEADER_EOS = 0x04;
 const PAGE_HEADER_BYTES = 27;
 const MAX_STREAMS = 64;
 /** Report progress to the consumer after stepping over this many pages of other streams. */
@@ -95,8 +96,8 @@ type StreamCodec = "opus" | "vorbis" | "other";
 interface OggPacket {
   data: Uint8Array;
   granule: number | null;
-  /** The page it ends on states a granule position. */
-  granuleKnown: boolean;
+  /** It ends on the stream's last page (end-of-stream flag). */
+  eos: boolean;
 }
 
 /** Packets of one logical stream, assembled across pages; null after pages it stepped over. */
@@ -141,13 +142,13 @@ function* assemble(bytes: Uint8Array, serial: number): Generator<OggPacket | nul
     for (let i = 0; i < completed.length; i++) {
       const last = i === completed.length - 1;
       const known = page.granule >= 0 && !page.truncated;
-      yield { data: completed[i]!, granule: last && known ? page.granule : null, granuleKnown: known };
+      yield { data: completed[i]!, granule: last && known ? page.granule : null, eos: (page.headerType & HEADER_EOS) !== 0 };
     }
     if (page.truncated) return;
   }
 }
 
-/** Reads the first Opus or Vorbis stream of an Ogg file. */
+/** Reads the first Opus stream of an Ogg file. */
 export function demuxOgg(bytes: Uint8Array): DemuxedTrack {
   if (!startsWith(bytes, 0, "OggS")) {
     throw new AudioDecodeError("unsupported_format", "The recording is not an Ogg file.");
@@ -155,7 +156,6 @@ export function demuxOgg(bytes: Uint8Array): DemuxedTrack {
   const streams = new Map<number, StreamCodec>();
   let selected: number | null = null;
   let sawDataPage = false;
-  let lastGranulePage: Page | null = null;
   for (const page of pages(bytes)) {
     if (page.headerType & HEADER_BOS) {
       if (sawDataPage) {
@@ -168,20 +168,17 @@ export function demuxOgg(bytes: Uint8Array): DemuxedTrack {
           ? "vorbis"
           : "other";
       streams.set(page.serial, codec);
-      if (selected === null && codec !== "other") selected = page.serial;
+      if (selected === null && codec === "opus") selected = page.serial;
     } else {
       sawDataPage = true;
     }
-    if (page.serial === selected && page.granule >= 0 && !page.truncated) lastGranulePage = page;
   }
   if (selected === null) {
     if (streams.size === 0) throw corrupt("The Ogg file has no complete pages.");
-    throw unsupportedCodec("The Ogg file has no Opus or Vorbis audio stream.");
+    if ([...streams.values()].includes("vorbis")) throw unsupportedCodec("Ogg Vorbis recordings are not supported; use Opus.");
+    throw unsupportedCodec("The Ogg file has no Opus audio stream.");
   }
-  const lastGranule =
-    lastGranulePage && pageCrcMatches(bytes, lastGranulePage.start, lastGranulePage.bodyEnd) ? lastGranulePage.granule : -1;
-  const serial = selected;
-  return streams.get(serial) === "opus" ? opusTrack(bytes, serial, lastGranule) : vorbisTrack(bytes, serial, lastGranule);
+  return opusTrack(bytes, selected);
 }
 
 /** The first `count` packets of a stream (its headers). */
@@ -194,12 +191,12 @@ function headerPackets(bytes: Uint8Array, serial: number, count: number): Uint8A
   return headers;
 }
 
-function opusTrack(bytes: Uint8Array, serial: number, lastGranule: number): DemuxedTrack {
+function opusTrack(bytes: Uint8Array, serial: number): DemuxedTrack {
   const [head, tags] = headerPackets(bytes, serial, 2);
   const opus: OpusConfig | null = head ? parseOpusHead(head) : null;
   if (!head || !opus) throw corrupt("The Ogg Opus identification header is invalid.");
   const skip = tags && startsWith(tags, 0, "OpusTags") ? 2 : 1;
-  return {
+  const track: DemuxedTrack = {
     container: "ogg",
     codec: "opus",
     sampleRate: 48000,
@@ -207,59 +204,34 @@ function opusTrack(bytes: Uint8Array, serial: number, lastGranule: number): Demu
     codecPrivate: head,
     opus,
     *packets() {
-      let index = 0;
-      for (const packet of assemble(bytes, serial)) {
-        if (packet === null) yield null;
-        else if (index++ >= skip) yield { data: packet.data, time: null, seconds: opusPacketSamples(packet.data) / 48000 };
-      }
-    },
-    trimStartSeconds: opus.preSkip / 48000,
-    leadSeconds: 0,
-    headerDurationSeconds: null,
-    exactDurationSeconds: lastGranule > opus.preSkip ? (lastGranule - opus.preSkip) / 48000 : undefined,
-    exactIsPadding: true,
-  };
-}
-
-function vorbisTrack(bytes: Uint8Array, serial: number, lastGranule: number): DemuxedTrack {
-  const [identification, comment, setup] = headerPackets(bytes, serial, 3);
-  if (!identification || !comment || !setup) throw corrupt("The Ogg Vorbis stream is missing its headers.");
-  if (identification.length < 30 || setup[0] !== 5 || !startsWith(setup, 1, "vorbis")) {
-    throw corrupt("The Ogg Vorbis headers are invalid.");
-  }
-  const channels = identification[11]!;
-  const sampleRate = u32le(identification, 12);
-  if (channels < 1 || sampleRate < 1) throw corrupt("The Ogg Vorbis identification header is invalid.");
-  return {
-    container: "ogg",
-    codec: "vorbis",
-    sampleRate,
-    channels,
-    codecPrivate: xiphLace([identification, comment, setup]),
-    *packets() {
-      // A page's granule position counts the samples of the packets ending on it;
-      // the last of them carries the page's samples.
+      // End trimming (RFC 7845, section 4.4): the last page's granule position may be
+      // smaller than the samples its packets decode to; the difference is dropped.
       let index = 0;
       let previousGranule = 0;
+      let samplesSince = 0;
       for (const packet of assemble(bytes, serial)) {
         if (packet === null) {
           yield null;
           continue;
         }
-        if (index++ < 3) continue;
-        // Without a granule on its page a packet's length is unknown until decoded.
-        let seconds: number | null = packet.granuleKnown ? 0 : null;
+        if (index++ < skip) continue;
+        const samples = opusPacketSamples(packet.data);
+        samplesSince += samples;
         if (packet.granule !== null) {
-          seconds = Math.max(0, packet.granule - previousGranule) / sampleRate;
+          if (packet.eos) {
+            const trim = previousGranule + samplesSince - packet.granule;
+            if (trim > samplesSince) throw corrupt("The Ogg Opus end position lies before its last page.");
+            track.trimEndSeconds = Math.max(0, trim) / 48000;
+          }
           previousGranule = packet.granule;
+          samplesSince = 0;
         }
-        yield { data: packet.data, time: null, seconds };
+        yield { data: packet.data, time: null, seconds: samples / 48000 };
       }
     },
-    trimStartSeconds: 0,
+    trimStartSeconds: opus.preSkip / 48000,
     leadSeconds: 0,
     headerDurationSeconds: null,
-    exactDurationSeconds: lastGranule > 0 ? lastGranule / sampleRate : undefined,
-    exactIsPadding: true,
   };
+  return track;
 }

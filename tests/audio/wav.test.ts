@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { AudioDecodeError, decodeAudio, encodeWav, parseWavHeader, wavDurationSeconds, WAV_HEADER_BYTES } from "../../src/audio";
-import { buildWav, snrDb, speechLike, toInt16 } from "./helpers";
+import {
+  AudioDecodeError,
+  decodeAudio,
+  encodeWav,
+  parseWavHeader,
+  planTranscription,
+  wavDurationSeconds,
+  WAV_HEADER_BYTES,
+} from "../../src/audio";
+import { buildWav, concat, snrDb, speechLike, toInt16 } from "./helpers";
 
 const SPEECH: Array<[number, number]> = [[0.2, 1.4]];
 
@@ -68,6 +76,28 @@ describe("parseWavHeader", () => {
     const started = performance.now();
     expect(wavDurationSeconds(big)).toBeCloseTo(3125, 6);
     expect(performance.now() - started).toBeLessThan(50);
+  });
+
+  it("refuses layouts readers disagree on: a second data or format chunk", async () => {
+    const chunk = (id: string, body: Uint8Array) => {
+      const header = new Uint8Array(8);
+      for (let i = 0; i < 4; i++) header[i] = id.charCodeAt(i);
+      new DataView(header.buffer).setUint32(4, body.length, true);
+      return concat([header, body, new Uint8Array(body.length & 1)]);
+    };
+    // 150 s in the first data chunk, 1 s in a second one.
+    const first = buildWav([new Float32Array(8000 * 150)], { sampleRate: 8000, bits: 16 });
+    const twoData = concat([first, chunk("data", new Uint8Array(16000))]);
+    const fmt = first.subarray(12, 12 + 24);
+    const twoFmt = concat([first, chunk("fmt ", fmt.subarray(8))]);
+    for (const [name, file] of [["two data chunks", twoData], ["two format chunks", twoFmt]] as const) {
+      expect(() => parseWavHeader(file), name).toThrow(expect.objectContaining({ code: "unsupported_format" }));
+      await expect(decodeAudio(file), name).rejects.toMatchObject({ code: "unsupported_format" });
+      expect(await planTranscription(file), name).toMatchObject({ path: "unsupported", canSplit: false });
+    }
+    // Metadata after the data is fine.
+    const tagged = concat([first, chunk("LIST", new Uint8Array(33)), chunk("id3 ", new Uint8Array(10))]);
+    expect(parseWavHeader(tagged).durationSeconds).toBeCloseTo(150, 6);
   });
 
   it("rejects what is not a supported WAV file", () => {

@@ -1,4 +1,4 @@
-import { createPacketDecoder, type DecodedBlock } from "./codecs";
+import { checkDecoderConfig, createPacketDecoder, type DecodedBlock } from "./codecs";
 import { demuxAdts, demuxMp3 } from "./containers/mpeg";
 import { demuxMp4 } from "./containers/mp4";
 import { demuxOgg } from "./containers/ogg";
@@ -6,7 +6,7 @@ import { demuxWebm } from "./containers/webm";
 import { AudioDecodeError, corrupt } from "./errors";
 import { containerForMimeType, normalizeMimeType, sniffContainer } from "./format";
 import { Resampler } from "./resample";
-import { checkFormat, Timeline } from "./timeline";
+import { checkFormat, pastMediaEnd, playableSeconds, Timeline } from "./timeline";
 import { PADDING_TRIM_LIMIT_SECONDS, type AudioCodec, type AudioContainer, type DemuxedTrack } from "./track";
 import { demuxWav } from "./wav";
 
@@ -83,6 +83,7 @@ export class Slicer {
   constructor(private readonly signal: AbortSignal | undefined) {}
 
   async maybeYield(): Promise<void> {
+    this.signal?.throwIfAborted();
     if (performance.now() - this.sliceStart < YIELD_INTERVAL_MS) return;
     await yieldToEventLoop();
     this.signal?.throwIfAborted();
@@ -109,6 +110,7 @@ export async function decodeAudio(bytes: Uint8Array, options: DecodeOptions = {}
   signal?.throwIfAborted();
   const track = demuxAudio(bytes, options.mimeType);
   checkFormat(track.sampleRate, track.channels);
+  checkDecoderConfig(track);
   if (track.headerDurationSeconds !== null && track.headerDurationSeconds > maxSeconds + 1) throw tooLong(maxSeconds);
 
   const sink = new PcmSink({
@@ -121,17 +123,21 @@ export async function decodeAudio(bytes: Uint8Array, options: DecodeOptions = {}
   sink.writeSilence(track.leadSeconds);
   const decoder = await createPacketDecoder(track);
   const slicer = new Slicer(signal);
+  const between = () => slicer.maybeYield();
   const timeline = new Timeline();
   try {
     for (const step of track.packets()) {
       if (step !== null) {
         const gap = timeline.advance(step);
-        if (timeline.exceeds(maxSeconds + track.trimStartSeconds + 1)) throw tooLong(maxSeconds);
-        if (gap > 0) sink.writeGap(gap);
+        // The length limit applies to playable audio; the work budget to the packets walked.
+        if (playableSeconds(track, timeline.position) > maxSeconds + 1) throw tooLong(maxSeconds);
+        if (timeline.overWorkBudget(maxSeconds)) throw corrupt("The recording has too many audio packets for its length.");
+        if (gap > 0) await sink.writeGap(gap, between);
         const block = decoder.decode(step.data);
         if (block) sink.write(block, step.discardStartSeconds ?? 0, step.discardEndSeconds ?? 0);
+        if (pastMediaEnd(track, timeline.position)) break;
       }
-      await slicer.maybeYield();
+      await between();
     }
     const tail = decoder.flush();
     if (tail) sink.write(tail, 0, 0);
@@ -144,7 +150,7 @@ export async function decodeAudio(bytes: Uint8Array, options: DecodeOptions = {}
   }
   signal?.throwIfAborted();
   if (timeline.packetCount === 0) throw new AudioDecodeError("empty", "The recording contains no audio.");
-  const samples = sink.finish(track.exactDurationSeconds, track.exactIsPadding ?? false);
+  const samples = sink.finish(track.exactDurationSeconds, track.exactIsPadding ?? false, track.trimEndSeconds ?? 0);
   if (samples.length === 0) throw new AudioDecodeError("empty", "The recording contains no audio.");
   return {
     samples,
@@ -192,8 +198,12 @@ export class PcmSink {
     this.length += count; // the buffer is zero-filled
   }
 
-  /** Silence for a gap between packets, at the current input rate so that it stays in order with the audio. */
-  writeGap(seconds: number): void {
+  /**
+   * Silence for a gap between packets, at the current input rate so that it
+   * stays in order with the audio, in pieces with `between` (yield, check the
+   * signal) after each.
+   */
+  async writeGap(seconds: number, between: () => Promise<void>): Promise<void> {
     // Check the limit before allocating anything for the gap.
     this.ensure(Math.round(seconds * PCM_SAMPLE_RATE));
     if (!this.resampler) {
@@ -205,6 +215,7 @@ export class PcmSink {
       const piece = Math.min(remaining, SILENCE_PIECE);
       this.append(this.resampler.process(new Float32Array(piece)));
       remaining -= piece;
+      await between();
     }
   }
 
@@ -233,16 +244,17 @@ export class PcmSink {
   }
 
   /**
-   * The samples so far, cut to `exactDurationSeconds` when the container
-   * states it. A cut that only removes encoder padding is limited to
-   * PADDING_TRIM_LIMIT_SECONDS; a larger one means the header is wrong.
+   * The samples so far, less `trimEndSeconds` (Ogg Opus end trimming), cut
+   * to `exactDurationSeconds` when the container states it. A cut that only
+   * removes encoder padding is limited to PADDING_TRIM_LIMIT_SECONDS; a larger
+   * one means the header is wrong.
    */
-  finish(exactDurationSeconds: number | undefined, exactIsPadding: boolean): Int16Array {
+  finish(exactDurationSeconds: number | undefined, exactIsPadding: boolean, trimEndSeconds: number): Int16Array {
     if (this.resampler) {
       this.append(this.resampler.flush());
       this.resampler = null;
     }
-    let length = this.length;
+    let length = Math.max(0, this.length - Math.round(trimEndSeconds * PCM_SAMPLE_RATE));
     if (exactDurationSeconds !== undefined) {
       const exact = Math.round(exactDurationSeconds * PCM_SAMPLE_RATE);
       if (exact < length && (!exactIsPadding || length - exact <= PADDING_TRIM_LIMIT_SECONDS * PCM_SAMPLE_RATE)) {

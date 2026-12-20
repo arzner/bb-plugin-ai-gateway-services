@@ -64,20 +64,6 @@ export function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
   return out;
 }
 
-/** Xiph lacing of codec headers, as Matroska's CodecPrivate stores Vorbis headers. */
-export function xiphLace(packets: readonly Uint8Array[]): Uint8Array {
-  const sizes: number[] = [];
-  for (let i = 0; i < packets.length - 1; i++) {
-    let size = packets[i]!.length;
-    while (size >= 255) {
-      sizes.push(255);
-      size -= 255;
-    }
-    sizes.push(size);
-  }
-  return concatBytes([Uint8Array.of(packets.length - 1, ...sizes), ...packets]);
-}
-
 export function startsWith(bytes: Uint8Array, offset: number, text: string): boolean {
   if (offset + text.length > bytes.length) return false;
   for (let i = 0; i < text.length; i++) {

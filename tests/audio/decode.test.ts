@@ -17,10 +17,10 @@ import {
   levelsDb,
   referenceLevels,
   speechLike,
-  sameSamples,
   packetData,
+  padOpusPacket,
+  sameSamples,
   toInt16,
-  xiphUnlace,
 } from "./helpers";
 
 interface FixtureCase {
@@ -37,7 +37,6 @@ const FIXTURES: FixtureCase[] = [
   { name: "chrome-159-opus-fragmented.mp4", container: "mp4", codec: "opus", sampleRate: 48000, channels: 1, origin: "Chrome MediaRecorder audio/mp4 (fragmented)" },
   { name: "chrome-159-pcm.webm", container: "webm", codec: "pcm", sampleRate: 48000, channels: 1, origin: "Chrome MediaRecorder audio/webm;codecs=pcm" },
   { name: "opus-48k-mono.ogg", container: "ogg", codec: "opus", sampleRate: 48000, channels: 1, origin: "Ogg Opus as Firefox writes it" },
-  { name: "vorbis-22k-stereo.ogg", container: "ogg", codec: "vorbis", sampleRate: 22050, channels: 2, origin: "libvorbis" },
   { name: "aac-lc-48k-mono.m4a", container: "mp4", codec: "aac", sampleRate: 48000, channels: 1, origin: "progressive M4A, AAC-LC" },
   { name: "aac-lc-48k-mono-fragmented.mp4", container: "mp4", codec: "aac", sampleRate: 48000, channels: 1, origin: "fragmented MP4 (Safari layout), AAC-LC" },
   { name: "aac-lc-44k-mono.aac", container: "adts", codec: "aac", sampleRate: 44100, channels: 1, origin: "ADTS AAC-LC" },
@@ -108,7 +107,7 @@ describe("decodeAudio on unusual input", () => {
   });
 
   it("keeps the audio before the cut of a truncated recording", async () => {
-    for (const name of ["chrome-159-opus.webm", "chrome-159-opus-fragmented.mp4", "aac-lc-48k-mono.m4a", "opus-48k-mono.ogg", "vorbis-22k-stereo.ogg", "mp3-44k-stereo.mp3"]) {
+    for (const name of ["chrome-159-opus.webm", "chrome-159-opus-fragmented.mp4", "aac-lc-48k-mono.m4a", "opus-48k-mono.ogg", "mp3-44k-stereo.mp3"]) {
       const whole = fixture(name);
       const decoded = await decodeAudio(whole.subarray(0, Math.floor(whole.length * 0.6)));
       expect(decoded.durationSeconds, name).toBeGreaterThan(2.5);
@@ -132,18 +131,25 @@ describe("decodeAudio on unusual input", () => {
   });
 
   it("reassembles Ogg packets that span pages", async () => {
-    const original = demuxAudio(fixture("vorbis-22k-stereo.ogg"));
-    const headers = xiphUnlace(original.codecPrivate as Uint8Array);
-    // One lacing value per page: the setup header and every audio packet of 255 bytes or more span pages.
-    const repaged = buildOgg([...headers, ...packetData(original)], {
-      headerPackets: 3,
-      maxSegmentsPerPage: 1,
-      finalGranule: Math.round((original.exactDurationSeconds as number) * 22050),
-    });
-    expect(repaged.length).toBeGreaterThan(fixture("vorbis-22k-stereo.ogg").length * 1.05);
-    const a = await decodeAudio(fixture("vorbis-22k-stereo.ogg"));
+    const original = demuxAudio(fixture("opus-48k-mono.ogg"));
+    const head = original.codecPrivate as Uint8Array;
+    // A 1000-byte OpusTags packet and audio packets padded past 255 bytes (RFC 6716, 3.2.5):
+    // with one lacing value per page, every one of them spans pages.
+    const tags = concat([new TextEncoder().encode("OpusTags\x05\0\0\0tests\0\0\0\0"), new Uint8Array(1000)]);
+    const packets = packetData(original).map((packet) => padOpusPacket(packet, 300));
+    const repaged = buildOgg([head, tags, ...packets], { maxSegmentsPerPage: 1 });
+    const a = await decodeAudio(fixture("opus-48k-mono.ogg"));
     const b = await decodeAudio(repaged);
-    expect(b.samples).toEqual(a.samples);
+    expect(sameSamples(b.samples, a.samples)).toBe(true);
+  });
+
+  it("refuses Vorbis, which no browser records", async () => {
+    await expect(decodeAudio(fixture("vorbis-22k-stereo.ogg"))).rejects.toMatchObject({
+      code: "unsupported_codec",
+      message: "Ogg Vorbis recordings are not supported; use Opus.",
+    });
+    const webm = buildWebm({ codecId: "A_VORBIS", codecPrivate: new Uint8Array(3), sampleRate: 22050, channels: 2, frameMs: 20, frames: [new Uint8Array(10)] });
+    await expect(decodeAudio(webm)).rejects.toMatchObject({ code: "unsupported_codec", message: "WebM Vorbis recordings are not supported; use Opus." });
   });
 
   it("reads Matroska written with known sizes, block groups and a duration", async () => {

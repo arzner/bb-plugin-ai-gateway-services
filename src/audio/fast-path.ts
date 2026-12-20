@@ -10,6 +10,7 @@
 // length. A recording the plugin cannot read gets no fast path: nothing
 // proves it is short, and it could not be split after a gateway 413.
 
+import { checkDecoderConfig } from "./codecs";
 import { demuxAudio, Slicer } from "./decode";
 import { AudioDecodeError, type AudioErrorCode } from "./errors";
 import { checkFormat, playableSeconds, Timeline } from "./timeline";
@@ -67,45 +68,61 @@ export interface PlanOptions {
  */
 export async function planTranscription(bytes: Uint8Array, options: PlanOptions = {}): Promise<TranscriptionPlan> {
   const { signal } = options;
+  // Every plan is returned through here: a signal aborted while planning wins over the plan.
+  const settle = async (plan: TranscriptionPlan): Promise<TranscriptionPlan> => {
+    await Promise.resolve();
+    signal?.throwIfAborted();
+    return plan;
+  };
   signal?.throwIfAborted();
   try {
     const track = demuxAudio(bytes, options.mimeType);
     checkFormat(track.sampleRate, track.channels);
+    checkDecoderConfig(track);
     const base = { container: track.container, codec: track.codec, canSplit: true };
     if (track.headerDurationSeconds !== null) {
       const duration = track.headerDurationSeconds;
-      return duration <= FAST_PATH_MAX_SECONDS
-        ? { ...base, path: "fast", reason: "short", durationSeconds: duration }
-        : { ...base, path: "chunked", reason: "long", durationSeconds: duration };
+      return await settle(
+        duration <= FAST_PATH_MAX_SECONDS
+          ? { ...base, path: "fast", reason: "short", durationSeconds: duration }
+          : { ...base, path: "chunked", reason: "long", durationSeconds: duration },
+      );
     }
     const timeline = new Timeline();
     const slicer = new Slicer(signal);
-    const limit = FAST_PATH_MAX_SECONDS + track.trimStartSeconds;
     let unknown = false;
     for (const step of track.packets()) {
       if (step !== null) {
         if (step.seconds === null) unknown = true;
         timeline.advance(step);
         if (!unknown && playableSeconds(track, timeline.position) > FAST_PATH_MAX_SECONDS) {
-          return { ...base, path: "chunked", reason: "long", durationSeconds: null };
+          return await settle({ ...base, path: "chunked", reason: "long", durationSeconds: null });
         }
-        if (timeline.exceeds(limit * 10)) break; // countless empty packets: no length to learn
+        // Countless tiny packets: the length cannot be learned within the work budget.
+        if (timeline.overWorkBudget(FAST_PATH_MAX_SECONDS)) {
+          unknown = true;
+          break;
+        }
       }
       await slicer.maybeYield();
     }
     if (timeline.packetCount === 0) throw new AudioDecodeError("empty", "The recording contains no audio.");
     if (unknown) {
-      return bytes.length <= FAST_PATH_MAX_COMPRESSED_BYTES
-        ? { ...base, path: "fast", reason: "small-file", durationSeconds: null }
-        : { ...base, path: "chunked", reason: "large-file", durationSeconds: null };
+      return await settle(
+        bytes.length <= FAST_PATH_MAX_COMPRESSED_BYTES
+          ? { ...base, path: "fast", reason: "small-file", durationSeconds: null }
+          : { ...base, path: "chunked", reason: "large-file", durationSeconds: null },
+      );
     }
     const duration = playableSeconds(track, timeline.position);
-    return duration <= FAST_PATH_MAX_SECONDS
-      ? { ...base, path: "fast", reason: "short", durationSeconds: duration }
-      : { ...base, path: "chunked", reason: "long", durationSeconds: duration };
+    return await settle(
+      duration <= FAST_PATH_MAX_SECONDS
+        ? { ...base, path: "fast", reason: "short", durationSeconds: duration }
+        : { ...base, path: "chunked", reason: "long", durationSeconds: duration },
+    );
   } catch (error) {
     if (!(error instanceof AudioDecodeError)) throw error;
-    return {
+    return await settle({
       path: "unsupported",
       reason: "unreadable",
       durationSeconds: null,
@@ -113,6 +130,6 @@ export async function planTranscription(bytes: Uint8Array, options: PlanOptions 
       codec: null,
       canSplit: false,
       error: { code: error.code, message: error.message },
-    };
+    });
   }
 }

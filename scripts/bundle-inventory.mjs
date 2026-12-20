@@ -12,7 +12,8 @@ import { readFileSync } from "node:fs";
 const args = process.argv.slice(2);
 const checkIndex = args.indexOf("--check");
 const noticesPath = checkIndex >= 0 ? args[checkIndex + 1] : null;
-const mapPath = args.find((arg, i) => !arg.startsWith("--") && i !== checkIndex + 1) ?? "dist/server.js.map";
+const mapPath =
+  args.find((arg, i) => !arg.startsWith("--") && (checkIndex < 0 || i !== checkIndex + 1)) ?? "dist/server.js.map";
 
 const map = JSON.parse(readFileSync(mapPath, "utf8"));
 const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

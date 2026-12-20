@@ -7,6 +7,7 @@
 
 import { ascii, i32be, i64be, u16be, u32be, u64be } from "../bytes";
 import { AudioDecodeError, corrupt, unsupportedCodec } from "../errors";
+import { normalizeRate } from "../timeline";
 import { aacFrameSeconds, opusPacketSamples, type AudioCodec, type DemuxedTrack, type OpusConfig, type PacketStep } from "../track";
 
 interface Box {
@@ -188,7 +189,7 @@ function readSampleEntry(bytes: Uint8Array, entry: Box): SampleEntry | null {
   if (soundVersion === 1) childStart += 16;
   else if (soundVersion === 2) {
     if (base + 64 > entry.end) return null;
-    sampleRate = new DataView(bytes.buffer, bytes.byteOffset + base + 32, 8).getFloat64(0);
+    sampleRate = normalizeRate(new DataView(bytes.buffer, bytes.byteOffset + base + 32, 8).getFloat64(0));
     channels = u32be(bytes, base + 40);
     childStart = base + 64;
   }
@@ -287,14 +288,15 @@ function readEdits(bytes: Uint8Array, elst: Box, movieTimescale: number): Edits 
       ? { duration: u64be(bytes, p), mediaTime: i64be(bytes, p + 8), rate: u32be(bytes, p + 16) }
       : { duration: u32be(bytes, p), mediaTime: i32be(bytes, p + 4), rate: u32be(bytes, p + 8) };
   });
+  if (entries.length === 0) return { leadSeconds: 0, mediaTime: 0, durationSeconds: undefined };
   let leadSeconds = 0;
   if (entries[0]?.mediaTime === -1) {
     if (!movieTimescale) throw corrupt("The MP4 movie header has no timescale.");
     leadSeconds = entries.shift()!.duration / movieTimescale;
   }
   const edit = entries[0];
-  if (entries.length === 0) return { leadSeconds, mediaTime: 0, durationSeconds: undefined };
-  if (entries.length > 1 || !edit || edit.mediaTime < 0 || edit.rate !== 0x10000) {
+  // Exactly one media edit must follow: an empty edit alone would show nothing but silence.
+  if (entries.length !== 1 || !edit || edit.mediaTime < 0 || edit.rate !== 0x10000) {
     throw new AudioDecodeError("unsupported_format", "MP4 edit lists with several segments or another speed are not supported.");
   }
   if (edit.duration > 0 && !movieTimescale) throw corrupt("The MP4 movie header has no timescale.");
@@ -321,6 +323,12 @@ function locate(media: readonly MediaData[], offset: number, size: number): bool
     if (offset >= m.start && offset + size <= m.declaredEnd) return offset + size <= m.availableEnd ? true : "truncated";
   }
   return false;
+}
+
+/** Samples the progressive tables declare (fragmented files have an empty init table). */
+function tableSampleCount(bytes: Uint8Array, stbl: Box): number {
+  const stsz = child(bytes, stbl, "stsz") ?? child(bytes, stbl, "stz2");
+  return stsz && stsz.body + 12 <= stsz.end ? u32be(bytes, stsz.body + 8) : 0;
 }
 
 /** Samples of a progressive file, read entry by entry from its tables. */
@@ -493,10 +501,29 @@ function* fragmentSamples(
           q += 4;
         }
         if (flags & TRUN_FIRST_SAMPLE_FLAGS) q += 4;
-        // A count is bounded by the bytes that describe or hold its samples.
+        // A count is bounded by the bytes that describe its samples, or by the bytes present to hold them.
         const fieldBytes = 4 * [TRUN_DURATION, TRUN_SIZE, TRUN_FLAGS, TRUN_COMPOSITION_OFFSET].filter((f) => flags & f).length;
+        let cut = false;
         if (fieldBytes > 0) count = Math.min(count, Math.floor((trun.end - q) / fieldBytes));
-        else count = defaultSize > 0 ? Math.min(count, Math.floor((media.declaredEnd - media.start) / defaultSize)) : 0;
+        else if (defaultSize > 0) {
+          const fitting = Math.floor(Math.max(0, media.availableEnd - dataPos) / defaultSize);
+          cut = count > fitting; // the run continues past the end of a cut recording
+          count = Math.min(count, fitting);
+        } else count = 0;
+        if (id !== trackId) {
+          // Another track's samples: only their total size matters.
+          if (!(flags & TRUN_SIZE)) {
+            dataPos += count * defaultSize;
+          } else {
+            const sizeAt = q + (flags & TRUN_DURATION ? 4 : 0);
+            for (let i = 0; i < count; i++) {
+              dataPos += u32be(bytes, sizeAt + i * fieldBytes);
+              if ((i & 255) === 255) yield null;
+            }
+          }
+          if (cut || dataPos > media.availableEnd) return; // a cut recording: the rest never arrived
+          continue;
+        }
         for (let i = 0; i < count; i++) {
           let duration = defaultDuration;
           let size = defaultSize;
@@ -510,16 +537,15 @@ function* fragmentSamples(
           }
           if (flags & TRUN_FLAGS) q += 4;
           if (flags & TRUN_COMPOSITION_OFFSET) q += 4;
-          if (id === trackId) {
-            const where = locate([media], dataPos, size);
-            if (where === "truncated") return;
-            if (!where) throw corrupt("An MP4 fragment's sample lies outside its media data.");
-            budget.take(size);
-            yield { data: bytes.subarray(dataPos, dataPos + size), ticks: duration, time };
-            if (time !== null) time += duration;
-          }
+          const where = locate([media], dataPos, size);
+          if (where === "truncated") return;
+          if (!where) throw corrupt("An MP4 fragment's sample lies outside its media data.");
+          budget.take(size);
+          yield { data: bytes.subarray(dataPos, dataPos + size), ticks: duration, time };
+          if (time !== null) time += duration;
           dataPos += size;
         }
+        if (cut) return;
       }
       previousTrafEnd = dataPos;
     }
@@ -582,7 +608,7 @@ export function demuxMp4(bytes: Uint8Array): DemuxedTrack {
 
   function* packets(): Generator<PacketStep, void, undefined> {
     const budget = new ByteBudget(bytes.length);
-    if (stbl) {
+    if (stbl && tableSampleCount(bytes, stbl) > 0) {
       const media: MediaData[] = [];
       for (const box of topLevelBoxes(bytes)) {
         if (box.type !== "mdat") continue;
