@@ -5,7 +5,7 @@
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { demuxAudio, encodeWav } from "../src/audio/index.js";
+import { decodeAudio, demuxAudio, encodeWav } from "../src/audio/index.js";
 import { ebmlDocType, embeddedRecordingAudio } from "../src/recording.js";
 import { GatewayTranscriptionError, Transcriber, VOICE_TASK_BUDGET_MS } from "../src/transcribe.js";
 import { buildWebm, fixture, packetData, packetPools, pausedSchedule, scheduledPackets, speechLike, toInt16 } from "./audio/helpers.js";
@@ -35,6 +35,48 @@ async function setup(options: FakeOmniRouteOptions = {}) {
 }
 
 const signal = () => new AbortController().signal;
+
+/** A WAV with WAVE_FORMAT_EXTENSIBLE (PCM sub-format) instead of WAVE_FORMAT_PCM. */
+function extensibleWav(samples: Int16Array, sampleRate = 16000): Uint8Array {
+  const dataBytes = samples.byteLength;
+  const out = new Uint8Array(68 + dataBytes);
+  const view = new DataView(out.buffer);
+  const ascii = (offset: number, text: string) => out.set(new TextEncoder().encode(text), offset);
+  ascii(0, "RIFF");
+  view.setUint32(4, out.byteLength - 8, true);
+  ascii(8, "WAVE");
+  ascii(12, "fmt ");
+  view.setUint32(16, 40, true);
+  view.setUint16(20, 0xfffe, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  view.setUint16(36, 22, true);
+  view.setUint16(38, 16, true);
+  view.setUint32(40, 4, true);
+  // KSDATAFORMAT_SUBTYPE_PCM: 00000001-0000-0010-8000-00aa00389b71
+  out.set([0x01, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71], 44);
+  ascii(60, "data");
+  view.setUint32(64, dataBytes, true);
+  out.set(new Uint8Array(samples.buffer, samples.byteOffset, dataBytes), 68);
+  return out;
+}
+
+/** A canonical WAV with a `JUNK` chunk between `WAVE` and `fmt `, as some recorders write. */
+function junkWav(samples: Int16Array): Uint8Array {
+  const canonical = encodeWav(samples);
+  const junk = new Uint8Array(8 + 28);
+  junk.set(new TextEncoder().encode("JUNK"));
+  new DataView(junk.buffer).setUint32(4, 28, true);
+  const out = new Uint8Array(canonical.byteLength + junk.byteLength);
+  out.set(canonical.subarray(0, 12));
+  out.set(junk, 12);
+  out.set(canonical.subarray(12), 12 + junk.byteLength);
+  new DataView(out.buffer).setUint32(4, out.byteLength - 8, true);
+  return out;
+}
 
 function file(bytes: Uint8Array, name: string, type: string): File {
   return new File([bytes as Uint8Array<ArrayBuffer>], name, { type });
@@ -120,6 +162,52 @@ describe("real recordings, end to end", () => {
     const uploads = gateway.requests.map((request) => (request.form!.get("file") as File).name);
     expect(uploads).toEqual(["note.webm", "chunk-001.wav"]);
     expect(result.text).toMatch(/^\[chunk-001\.wav 6\.0 s\]$/u);
+  });
+
+  it.each([
+    ["chrome-159-opus.webm", "audio/webm;codecs=opus"],
+    ["opus-48k-mono.ogg", "audio/ogg;codecs=opus"],
+    ["aac-lc-48k-mono-fragmented.mp4", "audio/mp4"],
+  ])("sends %s as WAV to a gateway without FFmpeg, once refused", async (name, type) => {
+    const { transcriber, target, gateway, omni } = await setup({ ffmpeg: false });
+    const bytes = fixture(name);
+    const first = await transcriber.transcribe(target, file(bytes, name, type), { signal: signal() });
+    expect(first).toMatchObject({ path: "chunked", reason: "format fallback", chunks: 1 });
+    const second = await transcriber.transcribe(target, file(bytes, name, type), { signal: signal() });
+    expect(second).toMatchObject({ path: "chunked", reason: "wav only", chunks: 1 });
+    expect(omni.statuses).toEqual([503, 200, 200]);
+    const uploads = gateway.requests.map((request) => request.form!.get("file") as File);
+    expect(uploads.map((upload) => [upload.name, upload.type])).toEqual([
+      [name, type],
+      ["chunk-001.wav", "audio/wav"],
+      ["chunk-001.wav", "audio/wav"],
+    ]);
+    // The gateway hears the whole recording, as it would have from the original file.
+    const { durationSeconds } = await decodeAudio(bytes, { mimeType: type });
+    expect(first.text).toBe(`[chunk-001.wav ${durationSeconds.toFixed(1)} s]`);
+    expect(second.text).toBe(first.text);
+  });
+
+  it.each([
+    ["WAVE_FORMAT_EXTENSIBLE", extensibleWav],
+    ["JUNK before fmt", junkWav],
+  ])("converts a 16 kHz mono WAV with %s for a gateway without FFmpeg", async (_label, build) => {
+    const { transcriber, target, gateway, omni } = await setup({ ffmpeg: false });
+    const bytes = build(new Int16Array(16000 * 3).fill(700));
+    const result = await transcriber.transcribe(target, file(bytes, "recorder.wav", "audio/wav"), { signal: signal() });
+    expect(result).toMatchObject({ path: "chunked", reason: "format fallback", chunks: 1, text: "[chunk-001.wav 3.0 s]" });
+    expect(omni.statuses).toEqual([503, 200]);
+    expect(gateway.requests.map((request) => (request.form!.get("file") as File).name)).toEqual(["recorder.wav", "chunk-001.wav"]);
+  });
+
+  it("does not convert a canonical 16 kHz WAV refused by the gateway", async () => {
+    const { transcriber, target, omni } = await setup({
+      inject: [{ status: 415, body: { error: { message: "Only MP3 is accepted", code: "unsupported_audio_format" } } }],
+    });
+    await expect(
+      transcriber.transcribe(target, file(encodeWav(new Int16Array(16000 * 3).fill(700)), "cli.wav", "audio/wav"), { signal: signal() }),
+    ).rejects.toThrow("AI Gateway could not transcribe the recording: HTTP 415 (Only MP3 is accepted)");
+    expect(omni.statuses).toEqual([415]);
   });
 
   it("enforces the 120 s limit on the true length: a long WAV sent whole would be refused", async () => {

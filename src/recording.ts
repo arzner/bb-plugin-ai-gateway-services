@@ -4,7 +4,7 @@
 // WAV chunks of at most 110 s in pauses. Both run in slices that keep the
 // event loop free and stop when the signal aborts.
 
-import { planTranscription, splitRecording, SPLIT_MAX_SECONDS } from "./audio/index.js";
+import { planTranscription, splitRecording, SPLIT_MAX_SECONDS, WAV_HEADER_BYTES } from "./audio/index.js";
 import type { RecordingAudio, RecordingChunk, RecordingPlan, UploadContainer } from "./transcribe.js";
 
 const EBML_ID = 0x1a45dfa3;
@@ -55,6 +55,40 @@ function uploadContainer(container: RecordingPlan["container"], bytes: Uint8Arra
   return container;
 }
 
+/** The format `split` writes: 16 kHz mono 16-bit integer PCM. */
+const TARGET_RATE = 16000;
+
+/**
+ * Whether a recording is byte for byte the layout `split` writes: the
+ * canonical 44-byte header (`RIFF`/`WAVE`, a 16-byte `fmt ` chunk with
+ * WAVE_FORMAT_PCM, 16 kHz mono 16-bit, then `data` running exactly to the end
+ * of the file, no other chunks). Converting it would send the same bytes
+ * again. Anything else (WAVE_FORMAT_EXTENSIBLE, a `JUNK` or `LIST` chunk, a
+ * stale size) may be refused by a gateway that accepts the rewrapped output.
+ */
+export function isTargetWav(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < WAV_HEADER_BYTES) return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const tag = (offset: number) => String.fromCharCode(...bytes.subarray(offset, offset + 4));
+  const dataBytes = bytes.byteLength - WAV_HEADER_BYTES;
+  return (
+    tag(0) === "RIFF" &&
+    view.getUint32(4, true) === bytes.byteLength - 8 &&
+    tag(8) === "WAVE" &&
+    tag(12) === "fmt " &&
+    view.getUint32(16, true) === 16 &&
+    view.getUint16(20, true) === 1 &&
+    view.getUint16(22, true) === 1 &&
+    view.getUint32(24, true) === TARGET_RATE &&
+    view.getUint32(28, true) === TARGET_RATE * 2 &&
+    view.getUint16(32, true) === 2 &&
+    view.getUint16(34, true) === 16 &&
+    tag(36) === "data" &&
+    view.getUint32(40, true) === dataBytes &&
+    dataBytes % 2 === 0
+  );
+}
+
 export const embeddedRecordingAudio: RecordingAudio = {
   async plan(bytes, { mimeType, signal }): Promise<RecordingPlan> {
     const plan = await planTranscription(bytes, { mimeType, signal });
@@ -64,6 +98,7 @@ export const embeddedRecordingAudio: RecordingAudio = {
       durationSeconds: plan.durationSeconds,
       canSplit: plan.canSplit,
       container: uploadContainer(plan.container, bytes),
+      ...(plan.container === "wav" && isTargetWav(bytes) ? { targetWav: true } : {}),
       reason: plan.reason,
       ...(plan.error !== undefined ? { message: plan.error.message } : {}),
     };
