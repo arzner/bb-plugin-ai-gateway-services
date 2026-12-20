@@ -31,6 +31,35 @@ section. The bb marketplace lists the plugin from these tags.
 5. CI must be green: `check` and `livecheck`; `livecheck-comment` keeps a
    comment with the mock report on the pull request.
 
+## Screenshots and repository images
+
+The marketplace gallery (`screenshots/`, listed in `bbMarketplace.screenshots`
+of `package.json`; the marketplace reads them from the latest release only),
+`docs/hero.png` (README header) and `docs/social-preview.png` (1280×640, the
+maintainer uploads it under the repository's Settings → Social preview) come
+from a throwaway bb, never the bb you work in:
+
+```sh
+npm run livecheck -- --keep                          # leaves a throwaway bb on port 39926
+npm run repo-images -- --base http://127.0.0.1:39926
+# then stop it with the command the live check printed
+```
+
+`tools/repo-images.ts` runs headless Chrome (`/usr/bin/google-chrome`, or
+`--chrome <path>` / `CHROME_PATH`) through `playwright-core`, a development
+dependency only. It refuses ports 38885-38887, a non-loopback `--base` and a
+bb with any project but `livecheck-demo`. On the throwaway bb it renames the
+machine to `workstation`, archives the live check's threads, selects
+`ai-gateway` for all three tasks and points the plugin at a local demo gateway
+with fixed replies (bb's own Test buttons and a dictation through Chrome's
+fake microphone), then at `https://gateway.example.com/v1` with a random demo
+key that is only shown masked. An image is not written when its page shows the
+machine's or user's name, the home directory, the git identity, a temporary
+path, the demo gateway's address or the key.
+
+Look at every image before committing it, and ship new images with a version
+bump: `bb plugin publish --check` reports `Screenshots: 4`.
+
 ## After the merge
 
 The maintainer squash-merges. On the push to `main` the `release` job runs

@@ -2,6 +2,28 @@
 
 Each release notes the bb version it was checked against.
 
+## 0.1.1 (bb 0.52.0)
+
+Images for the marketplace listing and the repository page; the plugin's
+code is unchanged.
+
+- **Marketplace screenshots** (#15): four 1440×900 screens in `screenshots/`
+  (`bbMarketplace.screenshots`): Settings → AI services with AI Gateway for
+  all three tasks and both tests answered, the service list of a task, a
+  prompt dictated through the plugin, and the plugin's settings with
+  `https://gateway.example.com/v1` and a masked key.
+- **Repository images** (#15): `docs/hero.png` at the top of the README, a
+  "Screenshots" section, and `docs/social-preview.png` (1280×640) for the
+  GitHub social preview.
+- **`npm run repo-images`** (#15, [docs/RELEASE.md](docs/RELEASE.md)) captures
+  all of them with headless Chrome from the throwaway bb of
+  `npm run livecheck -- --keep`, through a local demo gateway with fixed
+  replies. It refuses ports 38885-38887 and any bb with projects other than
+  the live check's, and fails when a page shows the machine's or user's name,
+  the home directory, the git identity, a temporary path, the demo gateway's
+  address or the key. `playwright-core` is a development dependency only; it
+  is not in the plugin bundle.
+
 ## 0.1.0 (bb 0.52.0)
 
 First release: one AI service, `ai-gateway`, for bb's voice input, thread

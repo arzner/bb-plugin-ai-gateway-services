@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-ai-gateway-services",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Route BB's voice input, thread titles and commit messages through an AI gateway with least-privilege virtual API keys.",
   "type": "module",
   "license": "MIT",
@@ -37,13 +37,20 @@
     ]
   },
   "bbMarketplace": {
-    "category": "agents-and-providers"
+    "category": "agents-and-providers",
+    "screenshots": [
+      "./screenshots/ai-services-test.png",
+      "./screenshots/ai-services-choice.png",
+      "./screenshots/voice-input.png",
+      "./screenshots/plugin-settings.png"
+    ]
   },
   "scripts": {
     "build": "bb plugin build",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "livecheck": "node --import ./tools/register-ts.mjs tools/livecheck.ts"
+    "livecheck": "node --import ./tools/register-ts.mjs tools/livecheck.ts",
+    "repo-images": "node --import ./tools/register-ts.mjs tools/repo-images.ts"
   },
   "dependencies": {
     "@get-bb/plugin-sdk": "0.6.255",
@@ -60,6 +67,7 @@
     "better-sqlite3": "^12.11.1",
     "cron-parser": "^5.10.7",
     "hono": "^4.13.27",
+    "playwright-core": "^1.66.1",
     "typescript": "^5.7.0",
     "vitest": "^4.1.12"
   }

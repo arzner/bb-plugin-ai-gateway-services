@@ -45,7 +45,7 @@ export function checkPort(raw: string): number {
 const KEPT_ENV = /^(PATH|LANG|LANGUAGE|LC_[A-Z_]+|TZ|TMPDIR|TEMP|TMP|SHELL|USER|LOGNAME|TERM|CI)$/u;
 
 /** The allow-listed variables, with every directory of the real ~/.bb removed from PATH. */
-function allowListed(source: NodeJS.ProcessEnv): Record<string, string> {
+export function allowListed(source: NodeJS.ProcessEnv): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(source)) {
     if (value !== undefined && KEPT_ENV.test(key)) env[key] = value;
