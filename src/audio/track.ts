@@ -69,6 +69,12 @@ export interface DemuxedTrack {
   leadSeconds: number;
   /** A length the header states and the plugin trusts without walking packets (WAV). */
   headerDurationSeconds: number | null;
+  /**
+   * The header states another length than the file holds (a WAV placeholder or
+   * stale data size, recovered from the file size): a reader that trusts the
+   * header would hear another recording, so the file is never sent as it is.
+   */
+  headerMisstatesLength?: boolean;
   /** The output is cut to this length (MP4 edit list, LAME tag). */
   exactDurationSeconds?: number | undefined;
   /**

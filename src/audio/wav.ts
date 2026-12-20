@@ -16,7 +16,14 @@ export interface WavInfo {
   dataBytes: number;
   frames: number;
   durationSeconds: number;
+  /**
+   * The declared data size was a placeholder or stale and the data was taken to
+   * the end of the file: a reader that trusts the header hears another length.
+   */
+  sizeRecovered: boolean;
 }
+
+type FmtInfo = Omit<WavInfo, "dataOffset" | "dataBytes" | "frames" | "durationSeconds" | "sizeRecovered">;
 
 const WAVE_FORMAT_PCM = 1;
 const WAVE_FORMAT_IEEE_FLOAT = 3;
@@ -35,12 +42,14 @@ const MAX_CHUNKS = 1024;
  * only the first data chunk, some all of them), so such layouts are refused:
  * the duration returned is the one every reader agrees on.
  *
- * The declared data size is trusted only when what follows it is a chain of
- * chunks that ends with the file. A writer that crashed or was killed before
- * it updated the header leaves a size that is too small, followed by the rest
- * of its samples; then, as for a streaming placeholder size (and as FFmpeg
- * does with `-ignore_length`), the data runs to the end of the file, so no
- * audio is dropped.
+ * The declared data size is trusted only when what follows it is metadata:
+ * a chain of chunks that ends with the file, or one that starts with a known
+ * metadata chunk (a tag cut short by the end of the file is still a tag). A
+ * writer that crashed or was killed before it updated the header leaves a
+ * size that is too small, followed by the rest of its samples; then, as for a
+ * streaming placeholder size (and as FFmpeg does with `-ignore_length`), the
+ * data runs to the end of the file, so no audio is dropped, and `sizeRecovered`
+ * says that the header misstates the length.
  */
 export function parseWavHeader(bytes: Uint8Array): WavInfo {
   const isRf64 = startsWith(bytes, 0, "RF64") || startsWith(bytes, 0, "BW64");
@@ -48,7 +57,7 @@ export function parseWavHeader(bytes: Uint8Array): WavInfo {
     throw new AudioDecodeError("unsupported_format", "The recording is not a WAV file.");
   }
   let ds64DataBytes: number | null = null;
-  let fmt: Omit<WavInfo, "dataOffset" | "dataBytes" | "frames" | "durationSeconds"> | null = null;
+  let fmt: FmtInfo | null = null;
   let offset = 12;
   let chunks = 0;
   while (offset + 8 <= bytes.length) {
@@ -64,19 +73,20 @@ export function parseWavHeader(bytes: Uint8Array): WavInfo {
     } else if (id === "data") {
       if (!fmt) throw corrupt("The WAV file has no format chunk before its data.");
       const available = bytes.length - body;
-      let dataBytes = isRf64 && size === 0xffffffff && ds64DataBytes !== null ? ds64DataBytes : size;
-      if (dataBytes === 0 || dataBytes > available) {
-        // Streaming writers leave 0 or 0xFFFFFFFF until they finish; take what is there,
-        // unless what follows is really more chunks (an empty data chunk followed by
-        // another format and data chunk): then readers disagree.
+      const declared = isRf64 && size === 0xffffffff && ds64DataBytes !== null ? ds64DataBytes : size;
+      let dataBytes = declared;
+      if (dataBytes > available) {
+        // Streaming writers leave 0xFFFFFFFF (or 0, below) until they finish; take what is
+        // there, unless what follows is really more chunks: then readers disagree.
         if (walkChunks(bytes, body, chunks) === "hidden") throw ambiguousLayout();
         dataBytes = available;
       } else {
-        // Metadata (LIST, id3, cue) may follow the data. Anything else is samples the
-        // header does not count: a stale size from a writer that never finished.
+        // Metadata (LIST, id3, cue) may follow the data. Anything else is samples the header
+        // does not count: a placeholder 0 or a stale size from a writer that never finished.
         const rest = walkChunks(bytes, body + dataBytes + (dataBytes & 1), chunks);
         if (rest === "hidden") throw ambiguousLayout();
         if (rest === "samples") dataBytes = available;
+        else if (dataBytes === 0) throw new AudioDecodeError("empty", "The recording contains no audio.");
       }
       const frames = Math.floor(dataBytes / fmt.blockAlign);
       return {
@@ -85,6 +95,7 @@ export function parseWavHeader(bytes: Uint8Array): WavInfo {
         dataBytes: frames * fmt.blockAlign,
         frames,
         durationSeconds: frames / fmt.sampleRate,
+        sizeRecovered: dataBytes !== declared,
       };
     }
     offset = body + size + (size & 1);
@@ -105,31 +116,45 @@ function isChunkId(bytes: Uint8Array, offset: number): boolean {
 }
 
 /**
- * What the bytes from `from` to the end of the file are: `chunks` when they form
- * a chain of chunks with printable IDs and sizes that fit the file, `hidden` when
- * such a chain reaches another data or format chunk, `samples` otherwise. Fewer
- * than 8 bytes left over count as padding, and the last chunk may lack its pad byte.
+ * Chunks that hold metadata, not samples: tags (LIST, id3, bext, iXML, ...),
+ * cue points, sampler and loop data, peak envelopes and padding.
  */
-function walkChunks(bytes: Uint8Array, from: number, chunks: number): "chunks" | "hidden" | "samples" {
+const METADATA_CHUNK_IDS = new Set([
+  "LIST", "id3 ", "ID3 ", "ID32", "cue ", "bext", "iXML", "axml", "cart", "umid", "chna", "dbmd", "fact", "smpl", "inst",
+  "acid", "plst", "levl", "PEAK", "DISP", "_PMX", "JUNK", "junk", "PAD ", "FLLR", "MD5 ",
+]);
+
+/**
+ * What the bytes from `from` to the end of the file are:
+ * - `hidden`: a chain of chunks that reaches another data or format chunk;
+ * - `metadata`: a chain of chunks with printable IDs and sizes that fit the file,
+ *   or one that starts with a known metadata chunk (whatever follows it, even if
+ *   the end of the file cuts it short: a leftover of samples does not spell `LIST`);
+ * - `samples`: anything else.
+ * Fewer than 8 bytes left over count as padding, and the last chunk may lack its pad byte.
+ */
+function walkChunks(bytes: Uint8Array, from: number, chunks: number): "metadata" | "hidden" | "samples" {
   let offset = from;
+  let tagged = false;
   while (offset + 8 <= bytes.length) {
     if (++chunks > MAX_CHUNKS) throw corrupt("The WAV file has too many chunks.");
-    if (!isChunkId(bytes, offset)) return "samples";
+    if (!isChunkId(bytes, offset)) return tagged ? "metadata" : "samples";
     const id = ascii(bytes, offset, 4);
     if (id === "data" || id === "fmt ") return "hidden";
+    if (offset === from) tagged = METADATA_CHUNK_IDS.has(id);
     const size = u32le(bytes, offset + 4);
     const end = offset + 8 + size;
-    if (end > bytes.length) return "samples";
+    if (end > bytes.length) return tagged ? "metadata" : "samples";
     offset = end + (size & 1);
   }
-  return "chunks";
+  return "metadata";
 }
 
 function readFmt(
   bytes: Uint8Array,
   body: number,
   size: number,
-): Omit<WavInfo, "dataOffset" | "dataBytes" | "frames" | "durationSeconds"> {
+): FmtInfo {
   if (size < 16 || body + 16 > bytes.length) throw corrupt("The WAV format chunk is truncated.");
   let tag = u16le(bytes, body);
   const channels = u16le(bytes, body + 2);
@@ -188,6 +213,7 @@ export function demuxWav(bytes: Uint8Array): DemuxedTrack {
     trimStartSeconds: 0,
     leadSeconds: 0,
     headerDurationSeconds: info.durationSeconds,
+    headerMisstatesLength: info.sizeRecovered,
   };
 }
 
