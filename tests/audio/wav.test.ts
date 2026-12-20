@@ -5,6 +5,7 @@ import {
   encodeWav,
   parseWavHeader,
   planTranscription,
+  splitRecording,
   wavDurationSeconds,
   WAV_HEADER_BYTES,
 } from "../../src/audio";
@@ -98,6 +99,43 @@ describe("parseWavHeader", () => {
     // Metadata after the data is fine.
     const tagged = concat([first, chunk("LIST", new Uint8Array(33)), chunk("id3 ", new Uint8Array(10))]);
     expect(parseWavHeader(tagged).durationSeconds).toBeCloseTo(150, 6);
+  });
+
+  it("reads to the end of the file when a writer died before updating a too-small data size", async () => {
+    // 200 s of audio whose header still claims the first 60 s.
+    const samples = Int16Array.from({ length: 16000 * 200 }, (_, i) => Math.round(9000 * Math.sin(i / 9) * Math.sin(i / 40000)));
+    const wav = encodeWav(samples);
+    new DataView(wav.buffer).setUint32(40, 16000 * 60 * 2, true);
+    expect(parseWavHeader(wav).durationSeconds).toBeCloseTo(200, 6);
+    expect(await planTranscription(wav)).toMatchObject({ path: "chunked", durationSeconds: 200 });
+    const result = await splitRecording(wav);
+    const joined = concat(result.chunks.map((chunk) => chunk.wav.subarray(WAV_HEADER_BYTES)));
+    expect(Buffer.from(joined).equals(Buffer.from(samples.buffer))).toBe(true);
+
+    // An odd stale size (its pad byte would land inside the samples) and a stale RF64 ds64 size.
+    new DataView(wav.buffer).setUint32(40, 16000 * 60 * 2 + 1, true);
+    expect(parseWavHeader(wav).durationSeconds).toBeCloseTo(200, 6);
+    const rf64 = buildWav([speechLike(16000, 3, SPEECH)], { sampleRate: 16000, bits: 16, rf64: true });
+    new DataView(rf64.buffer).setUint32(28, 16000 * 2, true);
+    expect(parseWavHeader(rf64).durationSeconds).toBeCloseTo(3, 6);
+  });
+
+  it("trusts the data size when only metadata chunks follow it", () => {
+    const chunk = (id: string, size: number, pad = true) => {
+      const header = new Uint8Array(8);
+      for (let i = 0; i < 4; i++) header[i] = id.charCodeAt(i);
+      new DataView(header.buffer).setUint32(4, size, true);
+      return concat([header, new Uint8Array(size + (pad ? size & 1 : 0)).fill(0x41)]);
+    };
+    const audio = buildWav([speechLike(8000, 2, SPEECH)], { sampleRate: 8000, bits: 16 });
+    const duration = (...tail: Uint8Array[]) => parseWavHeader(concat([audio, ...tail])).durationSeconds;
+    expect(duration(chunk("LIST", 33), chunk("id3 ", 10))).toBeCloseTo(2, 6);
+    expect(duration(chunk("cue ", 28), chunk("LIST", 33, false)), "last chunk without its pad byte").toBeCloseTo(2, 6);
+    expect(duration(chunk("LIST", 26), new Uint8Array(7)), "a few bytes of padding").toBeCloseTo(2, 6);
+    // What is not a chain of chunks that fits the file is samples the header does not count.
+    const samples = (bytes: number) => 2 + bytes / 2 / 8000;
+    expect(duration(chunk("LIST", 33), new Uint8Array(8))).toBeCloseTo(samples(42 + 8), 6);
+    expect(duration(chunk("LIST", 26), chunk("id3 ", 100).subarray(0, 50))).toBeCloseTo(samples(34 + 50), 6);
   });
 
   it("rejects what is not a supported WAV file", () => {

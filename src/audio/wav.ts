@@ -34,6 +34,13 @@ const MAX_CHUNKS = 1024;
  * Readers disagree on files with a second `data` or `fmt ` chunk (some play
  * only the first data chunk, some all of them), so such layouts are refused:
  * the duration returned is the one every reader agrees on.
+ *
+ * The declared data size is trusted only when what follows it is a chain of
+ * chunks that ends with the file. A writer that crashed or was killed before
+ * it updated the header leaves a size that is too small, followed by the rest
+ * of its samples; then, as for a streaming placeholder size (and as FFmpeg
+ * does with `-ignore_length`), the data runs to the end of the file, so no
+ * audio is dropped.
  */
 export function parseWavHeader(bytes: Uint8Array): WavInfo {
   const isRf64 = startsWith(bytes, 0, "RF64") || startsWith(bytes, 0, "BW64");
@@ -58,13 +65,19 @@ export function parseWavHeader(bytes: Uint8Array): WavInfo {
       if (!fmt) throw corrupt("The WAV file has no format chunk before its data.");
       const available = bytes.length - body;
       let dataBytes = isRf64 && size === 0xffffffff && ds64DataBytes !== null ? ds64DataBytes : size;
-      // Streaming writers leave 0 or 0xFFFFFFFF until they finish; take what is there.
       if (dataBytes === 0 || dataBytes > available) {
-        // A placeholder length, unless what follows is really more chunks (an empty data
-        // chunk followed by another format and data chunk): then readers disagree.
-        if (hidesChunks(bytes, body)) throw ambiguousLayout();
+        // Streaming writers leave 0 or 0xFFFFFFFF until they finish; take what is there,
+        // unless what follows is really more chunks (an empty data chunk followed by
+        // another format and data chunk): then readers disagree.
+        if (walkChunks(bytes, body, chunks) === "hidden") throw ambiguousLayout();
         dataBytes = available;
-      } else checkRestOfLayout(bytes, body + dataBytes + (dataBytes & 1), chunks);
+      } else {
+        // Metadata (LIST, id3, cue) may follow the data. Anything else is samples the
+        // header does not count: a stale size from a writer that never finished.
+        const rest = walkChunks(bytes, body + dataBytes + (dataBytes & 1), chunks);
+        if (rest === "hidden") throw ambiguousLayout();
+        if (rest === "samples") dataBytes = available;
+      }
       const frames = Math.floor(dataBytes / fmt.blockAlign);
       return {
         ...fmt,
@@ -91,31 +104,25 @@ function isChunkId(bytes: Uint8Array, offset: number): boolean {
   return true;
 }
 
-/** The bytes from `from` on form a chain of chunks that reaches another data or format chunk. */
-function hidesChunks(bytes: Uint8Array, from: number): boolean {
-  let offset = from;
-  for (let steps = 0; offset + 8 <= bytes.length && steps < MAX_CHUNKS; steps++) {
-    if (!isChunkId(bytes, offset)) return false;
-    const id = ascii(bytes, offset, 4);
-    if (id === "data" || id === "fmt ") return true;
-    const size = u32le(bytes, offset + 4);
-    const next = offset + 8 + size + (size & 1);
-    if (next > bytes.length) return false;
-    offset = next;
-  }
-  return false;
-}
-
-/** Chunks after the data may be metadata (LIST, id3, cue), never another data or format chunk. */
-function checkRestOfLayout(bytes: Uint8Array, from: number, chunks: number): void {
+/**
+ * What the bytes from `from` to the end of the file are: `chunks` when they form
+ * a chain of chunks with printable IDs and sizes that fit the file, `hidden` when
+ * such a chain reaches another data or format chunk, `samples` otherwise. Fewer
+ * than 8 bytes left over count as padding, and the last chunk may lack its pad byte.
+ */
+function walkChunks(bytes: Uint8Array, from: number, chunks: number): "chunks" | "hidden" | "samples" {
   let offset = from;
   while (offset + 8 <= bytes.length) {
     if (++chunks > MAX_CHUNKS) throw corrupt("The WAV file has too many chunks.");
+    if (!isChunkId(bytes, offset)) return "samples";
     const id = ascii(bytes, offset, 4);
-    if (id === "data" || id === "fmt ") throw ambiguousLayout();
+    if (id === "data" || id === "fmt ") return "hidden";
     const size = u32le(bytes, offset + 4);
-    offset += 8 + size + (size & 1);
+    const end = offset + 8 + size;
+    if (end > bytes.length) return "samples";
+    offset = end + (size & 1);
   }
+  return "chunks";
 }
 
 function readFmt(
