@@ -28,6 +28,7 @@ import { checkBase, demoWav, findPrivate, privateValues, proxyVariables, REFUSED
 import { DEMO_REPLIES, promptKind, startDemoGateway } from "../../tools/repo-images/demo-gateway.js";
 import { preflight, startGuardProxy } from "../../tools/repo-images/guard-proxy.js";
 import { NO_FILE_MODES, NO_SYMLINKS, posixIt } from "../helpers/platform.js";
+import { REGISTER_TS } from "../helpers/register-ts.js";
 
 describe("checkBase", () => {
   it("accepts a loopback throwaway bb", () => {
@@ -257,7 +258,7 @@ describe("Node's env proxy", () => {
     const env: Record<string, string> = {};
     for (const [name, value] of Object.entries(process.env)) if (value !== undefined && proxyVariables({ [name]: value }).length === 0) env[name] = value;
     Object.assign(env, { NODE_USE_ENV_PROXY: "1", HTTP_PROXY: `http://127.0.0.1:${proxyPort}`, http_proxy: `http://127.0.0.1:${proxyPort}` });
-    const run = spawn(process.execPath, ["--import", path.join(ROOT, "tools", "register-ts.mjs"), path.join(ROOT, "tests", "helpers", "env-proxy-child.ts"), mode, String(targetPort)], {
+    const run = spawn(process.execPath, ["--import", REGISTER_TS, path.join(ROOT, "tests", "helpers", "env-proxy-child.ts"), mode, String(targetPort)], {
       cwd: ROOT,
       env,
       stdio: ["ignore", "pipe", "pipe"],

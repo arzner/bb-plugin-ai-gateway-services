@@ -17,6 +17,7 @@ import { overBudget, Redactor, renderReport, type Check } from "../../tools/live
 import { checkPort, isolatedEnv, portBindable, portInUse, touchesLivePorts, which } from "../../tools/livecheck/throwaway-bb.js";
 import { NO_FILE_MODES, posixIt } from "../helpers/platform.js";
 import { ephemeralRange, freePortPair, MAX_ATTEMPTS, pairCandidate, releasePortPair, reservationDir } from "../helpers/ports.js";
+import { REGISTER_TS } from "../helpers/register-ts.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -140,7 +141,7 @@ function pickerProcess(dir: string, offered: number[]) {
     process.stdout.write(String(await freePortPair(async () => offered.shift(), async () => true, process.env.PORTS_DIR)) + "\\n");
     process.stdin.on("end", () => process.exit(0)).resume();
   `;
-  const child = spawn(process.execPath, ["--import", path.join(ROOT, "tools", "register-ts.mjs"), "--input-type=module", "-e", code], {
+  const child = spawn(process.execPath, ["--import", REGISTER_TS, "--input-type=module", "-e", code], {
     env: { ...process.env, PORTS_HELPER: pathToFileURL(path.join(ROOT, "tests", "helpers", "ports.ts")).href, OFFERED: JSON.stringify(offered), PORTS_DIR: dir },
     stdio: ["pipe", "pipe", "inherit"],
   });

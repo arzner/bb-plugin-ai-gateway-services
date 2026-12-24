@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { guardEnvProxy, proxyVariables, usesEnvProxyOption } from "../../tools/livecheck/network-env.js";
 import { npmSetup } from "../../tools/livecheck/throwaway-bb.js";
 import { ON_WINDOWS } from "../helpers/platform.js";
+import { REGISTER_TS } from "../helpers/register-ts.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 /** A proxy nobody listens on: npm config only, nothing connects to it. */
@@ -140,7 +141,10 @@ describe("npmSetup", () => {
       expect(result.status, result.stderr).toBe(0);
       return result.stdout.trim();
     };
-    const source = { ...baselineEnv(), PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`, HOME: realHome, npm_config_noproxy: "example.invalid" };
+    const inherited = baselineEnv();
+    // `npm test` sets npm_config_noproxy too, and on Windows, where names ignore case, vitest adds an upper-case copy that would win.
+    for (const name of Object.keys(inherited)) if (/^(path|npm_config_.*)$/iu.test(name)) delete inherited[name];
+    const source = { ...inherited, PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`, HOME: realHome, npm_config_noproxy: "example.invalid" };
     const { env, cwd } = npmSetup(source, cache);
 
     // The controls: each would reach npm without the setup.
@@ -166,7 +170,7 @@ describe("Node's env proxy in the live check", () => {
     http_proxy: `http://127.0.0.1:${proxyPort}`,
   });
   const child = (mode: string, port: number, proxyPort: number) =>
-    runNode(["--import", path.join(ROOT, "tools", "register-ts.mjs"), path.join(ROOT, "tests", "helpers", "env-proxy-child.ts"), mode, String(port)], env(proxyPort));
+    runNode(["--import", REGISTER_TS, path.join(ROOT, "tests", "helpers", "env-proxy-child.ts"), mode, String(port)], env(proxyPort));
 
   it("never carries the readiness probe or the recording proxy's upstream: the env proxy gets 0 connections", async () => {
     const proxy = await server((_req, res) => {
@@ -216,7 +220,7 @@ describe("Node's env proxy in the live check", () => {
         [
           ...nodeArgs,
           "--import",
-          path.join(ROOT, "tools", "register-ts.mjs"),
+          REGISTER_TS,
           path.join(ROOT, "tools", "livecheck.ts"),
           "--port",
           "39970",

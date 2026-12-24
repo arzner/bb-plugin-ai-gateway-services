@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { NO_FILE_MODES, posixIt } from "./helpers/platform.js";
+import { NO_FILE_MODES, NO_LOCAL_FILES, posixIt } from "./helpers/platform.js";
 
 /**
  * Simulates a file that changes between the `lstat` check and `open`: `lstat`
@@ -56,7 +56,7 @@ describe("readLocalFile descriptor checks", () => {
     expect(await readLocalFile(file, policy)).toEqual({ ok: false, missing: false, reason: "has mode 0644; run chmod 600 on it" });
   });
 
-  posixIt(NO_FILE_MODES)("rejects a file that grew past the limit between lstat and open", async () => {
+  posixIt(NO_LOCAL_FILES)("rejects a file that grew past the limit between lstat and open", async () => {
     const file = path.join(dir, "runtime.env");
     await writeFile(file, "X".repeat(70 * 1024));
     await chmod(file, 0o600);

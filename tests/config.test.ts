@@ -13,7 +13,7 @@ import {
   parseDotenv,
   resolveGatewayConfig,
 } from "../src/config.js";
-import { NO_FILE_MODES, NO_SYMLINKS, posixIt } from "./helpers/platform.js";
+import { NO_FILE_MODES, NO_FILE_OWNERS, NO_LOCAL_FILES, NO_SYMLINKS, posixIt } from "./helpers/platform.js";
 
 let home: string;
 
@@ -303,7 +303,7 @@ describe("resolveGatewayConfig", () => {
     expect(configProblem(config)).toContain("Ignored ~/.config/bb/omniroute-runtime.env: it is a symlink.");
   });
 
-  posixIt(NO_FILE_MODES)("rejects a runtime env file owned by another user", async () => {
+  posixIt(NO_FILE_OWNERS)("rejects a runtime env file owned by another user", async () => {
     await writeRuntimeEnv("OMNIROUTE_API_KEY=sk-file\n");
     const uid = typeof process.getuid === "function" ? process.getuid() : 0;
     const config = await resolveGatewayConfig({}, { env: {}, homeDir: home, expectedUid: uid + 1 });
@@ -311,7 +311,7 @@ describe("resolveGatewayConfig", () => {
     expect(config.warnings.join("\n")).toContain("is not owned by the current user");
   });
 
-  posixIt("no local file is inspected there, whatever its type")("rejects a runtime env file that is a directory", async () => {
+  posixIt(NO_LOCAL_FILES)("rejects a runtime env file that is a directory", async () => {
     await mkdir(path.join(home, ".config", "bb", "omniroute-runtime.env"), { recursive: true });
     const config = await resolveGatewayConfig({}, { env: {}, homeDir: home });
     expect(config.warnings.join("\n")).toContain("is not a regular file");

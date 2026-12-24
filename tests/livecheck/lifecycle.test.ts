@@ -19,6 +19,7 @@ import { answers, keepOrStop, KEPT_MARKER, keptProjectName, publishKeptMarker, s
 import { findBbApp, portBindable, portInUse, stopChildren, ThrowawayBb, touchesLivePorts } from "../../tools/livecheck/throwaway-bb.js";
 import { NO_FILE_MODES, NO_PROCESS_GROUPS, posixIt } from "../helpers/platform.js";
 import { freePortPair, releasePortPair } from "../helpers/ports.js";
+import { REGISTER_TS } from "../helpers/register-ts.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -179,7 +180,7 @@ async function nothingLeft(state: FakeState, port: number): Promise<void> {
 }
 
 function runLivecheck(args: string[], env: Record<string, string> = {}) {
-  const child = spawn(process.execPath, ["--import", path.join(ROOT, "tools", "register-ts.mjs"), path.join(ROOT, "tools", "livecheck.ts"), ...args], {
+  const child = spawn(process.execPath, ["--import", REGISTER_TS, path.join(ROOT, "tools", "livecheck.ts"), ...args], {
     cwd: ROOT,
     env: { ...process.env, BB_CLI: "/nonexistent/bb", ...env },
     stdio: ["ignore", "pipe", "pipe"],

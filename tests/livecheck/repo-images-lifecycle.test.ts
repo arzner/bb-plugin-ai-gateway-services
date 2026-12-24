@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { KEPT_MARKER, keptProjectName, writeKeptMarker } from "../../tools/livecheck/kept-bb.js";
 import { proxyVariables, remoteBrowserVariables } from "../../tools/repo-images/checks.js";
 import { NO_PROCESS_GROUPS, posixIt } from "../helpers/platform.js";
+import { REGISTER_TS } from "../helpers/register-ts.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -124,7 +125,7 @@ function baselineEnv(): Record<string, string> {
 }
 
 function runRepoImages(args: string[], env: Record<string, string>) {
-  const child = spawn(process.execPath, ["--import", path.join(ROOT, "tools", "register-ts.mjs"), path.join(ROOT, "tools", "repo-images.ts"), ...args], {
+  const child = spawn(process.execPath, ["--import", REGISTER_TS, path.join(ROOT, "tools", "repo-images.ts"), ...args], {
     cwd: ROOT,
     env: { ...baselineEnv(), ...env },
     stdio: ["ignore", "pipe", "pipe"],

@@ -52,6 +52,9 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test -- --reporter=verbose
+        env:
+          # The browser test looks for Chrome in its Linux location by default.
+          CHROME_PATH: 'C:\Program Files\Google\Chrome\Application\chrome.exe'
       - run: npm run typecheck
       - name: Install the bb CLI the plugin targets
         run: npm install -g "bb-app@$(node -p "require('./package.json').engines.bb.replace(/^\D*/, '')")" --no-audit --no-fund
