@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { guardEnvProxy, proxyVariables, usesEnvProxyOption } from "../../tools/livecheck/network-env.js";
 import { npmSetup } from "../../tools/livecheck/throwaway-bb.js";
+import { ON_WINDOWS } from "../helpers/platform.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 /** A proxy nobody listens on: npm config only, nothing connects to it. */
@@ -132,8 +133,10 @@ describe("npmSetup", () => {
     mkdirSync(path.join(prefix, "etc"), { recursive: true });
     writeFileSync(path.join(prefix, "etc", "npmrc"), `https-proxy=${PROXY}\nregistry=${PROXY}\n`);
     const cache = path.join(realHome, ".cache", "livecheck");
+    // On Windows npm is npm.cmd, which only a shell can start; its script is next to node.exe.
+    const [command, ...script] = ON_WINDOWS ? [process.execPath, path.join(bin, "node_modules", "npm", "bin", "npm-cli.js")] : ["npm"];
     const get = (env: Record<string, string>, cwd: string, name: string) => {
-      const result = spawnSync("npm", ["config", "get", name], { env: { ...env, PREFIX: prefix }, cwd, encoding: "utf8" });
+      const result = spawnSync(command!, [...script, "config", "get", name], { env: { ...env, PREFIX: prefix }, cwd, encoding: "utf8" });
       expect(result.status, result.stderr).toBe(0);
       return result.stdout.trim();
     };

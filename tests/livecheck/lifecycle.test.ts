@@ -17,6 +17,7 @@ import { chmodSync } from "node:fs";
 
 import { answers, keepOrStop, KEPT_MARKER, keptProjectName, publishKeptMarker, stillServing, writeKeptMarker, type KeptMarker } from "../../tools/livecheck/kept-bb.js";
 import { findBbApp, portBindable, portInUse, stopChildren, ThrowawayBb, touchesLivePorts } from "../../tools/livecheck/throwaway-bb.js";
+import { NO_FILE_MODES, NO_PROCESS_GROUPS, posixIt } from "../helpers/platform.js";
 import { freePortPair, releasePortPair } from "../helpers/ports.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -217,7 +218,7 @@ function fakeNpm(): { bin: string; pids: () => number[] | null } {
 }
 
 describe("the throwaway bb's lifecycle", () => {
-  it("stops the whole process group after a startup timeout and deletes its files", async () => {
+  posixIt(NO_PROCESS_GROUPS)("stops the whole process group after a startup timeout and deletes its files", async () => {
     const saved = { BB_CLI: process.env.BB_CLI, OMNIROUTE_API_KEY: process.env.OMNIROUTE_API_KEY };
     process.env.BB_CLI = "/nonexistent/bb";
     process.env.OMNIROUTE_API_KEY = "sk-must-not-reach-bb";
@@ -287,7 +288,7 @@ describe("the throwaway bb's lifecycle", () => {
     }
   });
 
-  it("stops bb and deletes its files on SIGTERM while waiting for bb to answer", async () => {
+  posixIt(NO_PROCESS_GROUPS)("stops bb and deletes its files on SIGTERM while waiting for bb to answer", async () => {
     const { run, port } = await onFreshPair(async (port) => {
       const run = runLivecheck(["--bb-app", fakeApp, "--port", String(port), "--start-timeout", "60", "--out", path.join(dir, "out")]);
       // Until the host daemon port is really bound; a live check that ends first fails the test at once.
@@ -312,7 +313,7 @@ describe("the throwaway bb's lifecycle", () => {
     expect(existsSync(path.dirname(state.dataDir))).toBe(false);
   });
 
-  it("reports the run directory when it cannot be removed", async () => {
+  posixIt(NO_FILE_MODES)("reports the run directory when it cannot be removed", async () => {
     const bb = await ThrowawayBb.prepare({ port: 40000, version: "0.0.0-fake", appDir: fakeApp, log: () => {} });
     const locked = path.join(bb.work, "data", "locked");
     mkdirSync(locked, { recursive: true });
@@ -327,7 +328,7 @@ describe("the throwaway bb's lifecycle", () => {
     expect(existsSync(bb.work)).toBe(false);
   });
 
-  it("stops an npm install of bb-app and everything it started on teardown", async () => {
+  posixIt(NO_PROCESS_GROUPS)("stops an npm install of bb-app and everything it started on teardown", async () => {
     const npm = fakeNpm();
     const saved = { PATH: process.env.PATH, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME };
     process.env.PATH = `${npm.bin}${path.delimiter}${process.env.PATH ?? ""}`;
@@ -348,7 +349,7 @@ describe("the throwaway bb's lifecycle", () => {
     await until(() => !alive(shell!) && !alive(child!));
   });
 
-  it("stops an npm install of bb-app on SIGTERM", async () => {
+  posixIt(NO_PROCESS_GROUPS)("stops an npm install of bb-app on SIGTERM", async () => {
     const npm = fakeNpm();
     const port = await freePortPair();
     const run = runLivecheck(["--port", String(port), "--out", path.join(dir, "out")], {
@@ -362,7 +363,7 @@ describe("the throwaway bb's lifecycle", () => {
     await until(() => !alive(shell!) && !alive(child!));
   });
 
-  it("still stops bb and fails when the start times out and the report cannot be written", async () => {
+  posixIt(NO_PROCESS_GROUPS)("still stops bb and fails when the start times out and the report cannot be written", async () => {
     const out = path.join(dir, "not-a-directory");
     writeFileSync(out, "");
     const { run, port, code } = await onFreshPair(async (port) => {
@@ -396,7 +397,7 @@ describe("the throwaway bb's lifecycle", () => {
     return file;
   }
 
-  it("--keep on a busy port fails and leaves an earlier marker as it was", async () => {
+  posixIt(NO_FILE_MODES)("--keep on a busy port fails and leaves an earlier marker as it was", async () => {
     const port = await freePortPair();
     const busy = net.createServer(() => {});
     await new Promise<void>((resolve) => busy.listen(port, "127.0.0.1", () => resolve()));
@@ -414,7 +415,7 @@ describe("the throwaway bb's lifecycle", () => {
     }
   });
 
-  it("--keep with a bb that never answers stops it and writes no marker", async () => {
+  posixIt(NO_PROCESS_GROUPS)("--keep with a bb that never answers stops it and writes no marker", async () => {
     const out = path.join(dir, "out");
     const { run, port, code } = await onFreshPair(async (port) => {
       const run = runLivecheck(["--keep", "--bb-app", fakeApp, "--port", String(port), "--start-timeout", "2", "--out", out]);
@@ -452,7 +453,7 @@ describe("the throwaway bb's lifecycle", () => {
     });
   }
 
-  it("does not count a bb as serving when only its launcher died and the server still answers", async () => {
+  posixIt(NO_PROCESS_GROUPS)("does not count a bb as serving when only its launcher died and the server still answers", async () => {
     const { bb, port } = await servingBb();
     try {
       expect(await stillServing(bb)).toBeNull();
@@ -468,7 +469,7 @@ describe("the throwaway bb's lifecycle", () => {
     }
   });
 
-  it("checks the processes again right before the rename: a launcher that died after the serving check leaves the earlier marker", async () => {
+  posixIt(NO_PROCESS_GROUPS)("checks the processes again right before the rename: a launcher that died after the serving check leaves the earlier marker", async () => {
     const { bb, marker } = await servingBb();
     const out = path.join(dir, "out");
     const file = earlierMarker(out);
@@ -489,7 +490,7 @@ describe("the throwaway bb's lifecycle", () => {
     }
   });
 
-  it("after a failed publication stops the whole group: no listener on the server or host daemon port, no run directory, earlier marker kept", async () => {
+  posixIt(NO_PROCESS_GROUPS)("after a failed publication stops the whole group: no listener on the server or host daemon port, no run directory, earlier marker kept", async () => {
     const { bb, port, marker } = await servingBb();
     const out = path.join(dir, "out");
     const file = earlierMarker(out);
@@ -509,7 +510,7 @@ describe("the throwaway bb's lifecycle", () => {
     expect(readFileSync(file, "utf8")).toBe(before);
   });
 
-  it("keeps a serving bb and publishes its marker", async () => {
+  posixIt(NO_PROCESS_GROUPS)("keeps a serving bb and publishes its marker", async () => {
     const { bb, port, marker } = await servingBb();
     const file = path.join(dir, "out", KEPT_MARKER);
     mkdirSync(path.dirname(file), { recursive: true });

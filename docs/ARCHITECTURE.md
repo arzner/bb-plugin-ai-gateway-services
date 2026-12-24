@@ -114,7 +114,7 @@ To match built-in `provider-codex` quality and stay well inside BB's `8000 ms` t
 
 ## 4. Zero-Dependency Multi-Minute Voice Pipeline (Embedded WASM, Zero `ffmpeg`)
 
-To ensure a 5-minute (`300 s`) or 10-minute (`600 s`) voice note succeeds reliably on every OS and architecture (`Linux x86_64/arm64`, `macOS`, `Windows`) **without** installing system `ffmpeg` or native `.node` addons, the plugin carries its own audio library in `src/audio/`. Everything it needs is bundled into `dist/server.js` by `bb plugin build`: no files are loaded at runtime, there are no native addons, and the bundle imports nothing but Node built-ins.
+To ensure a 5-minute (`300 s`) or 10-minute (`600 s`) voice note succeeds reliably on every OS and architecture (`Linux x86_64/arm64`, `macOS`, `Windows`) **without** installing system `ffmpeg` or native `.node` addons, the plugin carries its own audio library in `src/audio/`. Everything it needs is bundled into `dist/server.js` by `bb plugin build`: no files are loaded at runtime, there are no native addons, and the bundle imports nothing but Node built-ins. CI runs the unit tests of the pipeline on Linux and Windows; voice input in a real native Windows bb is not yet verified ([#25](https://github.com/arzner/bb-plugin-ai-gateway-services/issues/25)).
 
 ### 4.1 Fast-Path vs Chunked-Path Decision
 
@@ -248,6 +248,7 @@ No admin/master credentials are ever used. The base URL and the API key are reso
 2. **Process Environment Variables** (inherited by `bb.service` via `EnvironmentFile=`).
 3. **Optional Mode-`0600` Runtime Env File** (`~/.config/bb/omniroute-runtime.env`), same variable names as 2:
    - Verified with `fs.lstat` and again with `fstat` on the descriptor opened with `O_NOFOLLOW`: must be a regular file (never a symlink), owned by the current UID, with mode `(st.mode & 0o077) === 0`, at most 64 KiB.
+   - Never used on Windows (section 5.2).
 
 ### 5.1 Variable Precedence Inside One Source (2 and 3)
 
@@ -256,10 +257,19 @@ No admin/master credentials are ever used. The base URL and the API key are reso
 | 1 | A complete same-prefix pair wins: `AI_GATEWAY_BASE_URL` + `AI_GATEWAY_API_KEY`, then `OMNIROUTE_BASE_URL` + `OMNIROUTE_API_KEY`. |
 | 2 | Otherwise the first key (`AI_GATEWAY_API_KEY`, then `OMNIROUTE_API_KEY`) may only go to the single gateway origin the source names: the other prefix's `*_BASE_URL`, `GOOGLE_GEMINI_BASE_URL` (+ `/v1`, after stripping `/v1beta`), or `ANTHROPIC_BASE_URL` (+ `/v1`), in this order. |
 | 3 | If those URLs point at more than one origin, the key's destination is ambiguous: a configuration error, and no later source is tried. |
-| 4 | If the source sets no URL variable at all, the URL comes from `model_providers.omniroute.base_url` in `~/.codex/config.toml` (parsed as TOML; not a symlink, owned by the current UID, not group- or world-writable). Only the `omniroute` provider is read. |
+| 4 | If the source sets no URL variable at all, the URL comes from `model_providers.omniroute.base_url` in `~/.codex/config.toml` (parsed as TOML; not a symlink, owned by the current UID, not group- or world-writable; never on Windows, section 5.2). Only the `omniroute` provider is read. |
 | 5 | A source with a key but no usable URL is skipped with a warning: an invalid dedicated URL, or URL variables that are all invalid (for example `ANTHROPIC_BASE_URL` without a scheme). The Codex URL of step 4 is never used for a source that supplies a URL variable, valid or not. |
 
 Dedicated gateway variables (`AI_GATEWAY_*`, `OMNIROUTE_*`) that end up unused (for example `AI_GATEWAY_BASE_URL` without `AI_GATEWAY_API_KEY`) produce a warning shown in `status` and the plugin log. Ambient vendor variables (`ANTHROPIC_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`) set for other tools are ignored silently.
+
+### 5.2 Windows
+
+Only sources 1 and 2 work on native Windows, and an environment key needs its URL in the environment too. The runtime env file and the Codex `config.toml` are **never used**: libuv makes up the mode there (`0666`, or `0444` for a read-only file) and reports no owner, so neither says anything about the file's ACL. The check is not relaxed for Windows: `readLocalFile` rejects every existing file without opening it (`platform` in `ResolveOptions` and `LocalFilePolicy`, default `process.platform`, is injectable for tests).
+
+- A file that does not exist produces no warning.
+- One that exists and would have been read (no complete pair in a source before it; for `config.toml`, a key in a source without any URL variable) produces a warning with the reason and what to do instead, and never `chmod` advice. It reaches `status`, the plugin log and the error of a failed task (`configProblem`).
+
+The CI job `windows` runs the unit tests, the type check and `bb plugin build` on `windows-latest`; tests about POSIX semantics are skipped there, each with its reason in the test name (`tests/helpers/platform.ts`). The live check runs on Linux only, so the plugin in a real native Windows bb is not yet verified ([#25](https://github.com/arzner/bb-plugin-ai-gateway-services/issues/25)).
 
 ---
 
@@ -300,7 +310,7 @@ bb-plugin-ai-gateway-services/
 │       ├── splitter.ts       # Silence analysis, cut search (75..110 s after the previous cut), WAV chunks
 │       └── track.ts, bytes.ts, errors.ts
 └── tests/
-    ├── helpers/              # fake-gateway.ts (local HTTP gateway), fake-omniroute.ts (codex-stt rules, fake audio)
+    ├── helpers/              # fake-gateway.ts (local HTTP gateway), fake-omniroute.ts (codex-stt rules, fake audio), platform.ts (skips on Windows, with reasons)
     ├── fixtures/             # Real MediaRecorder / encoder recordings (see its README)
     ├── audio/                # Audio library: decoding, planning, splitting, hostile inputs, 5-minute pipelines
     ├── complete.test.ts      # 8 s budget, SSE/JSON parsing, model failover

@@ -27,6 +27,7 @@ import {
 import { checkBase, demoWav, findPrivate, privateValues, proxyVariables, REFUSED_PORTS, remoteBrowserVariables } from "../../tools/repo-images/checks.js";
 import { DEMO_REPLIES, promptKind, startDemoGateway } from "../../tools/repo-images/demo-gateway.js";
 import { preflight, startGuardProxy } from "../../tools/repo-images/guard-proxy.js";
+import { NO_FILE_MODES, NO_SYMLINKS, posixIt } from "../helpers/platform.js";
 
 describe("checkBase", () => {
   it("accepts a loopback throwaway bb", () => {
@@ -327,7 +328,7 @@ describe("the --keep marker", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  it("round-trips owner-only and is refused with another mode or as a symlink", async () => {
+  posixIt(NO_FILE_MODES)("round-trips owner-only and is refused with another mode or as a symlink", async () => {
     const file = path.join(dir, KEPT_MARKER);
     writeKeptMarker(file, marker(dir));
     expect(readKeptMarker(file)).toEqual(marker(dir));
@@ -339,7 +340,7 @@ describe("the --keep marker", () => {
     expect(() => readKeptMarker(link)).toThrow(/not a regular file/u);
   });
 
-  it("is replaced atomically: a symlink in its place is replaced, never followed, and no temporary file stays", async () => {
+  posixIt(NO_SYMLINKS)("is replaced atomically: a symlink in its place is replaced, never followed, and no temporary file stays", async () => {
     const elsewhere = path.join(dir, "elsewhere.json");
     await writeFile(elsewhere, "keep me");
     const file = path.join(dir, KEPT_MARKER);
@@ -402,7 +403,7 @@ describe("the --keep marker", () => {
     expect(await stillServing({ base, dataDir: m.dataDir, launcherExited: null })).toMatch(/does not answer/u);
   });
 
-  it("publishes the marker only if bb still serves at that moment: a bb that died after the first check leaves the earlier marker", async () => {
+  posixIt(NO_FILE_MODES)("publishes the marker only if bb still serves at that moment: a bb that died after the first check leaves the earlier marker", async () => {
     const m = marker(dir);
     await mkdir(m.dataDir);
     await writeFile(path.join(m.dataDir, "host-id"), "host_abc123\n");

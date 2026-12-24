@@ -11,7 +11,8 @@ time budgets.
 CI runs it in mock mode on every pull request and push to `main` (job
 `livecheck`, read-only, uploads the report as an artifact); job
 `livecheck-comment` posts that report as one pull-request comment without
-checking out or running the pull request's code. Run the live mode yourself
+checking out or running the pull request's code. The live check is not
+ported to Windows: it relies on file modes, signals and process groups. Run the live mode yourself
 before opening a pull request that changes how the plugin talks to a gateway.
 
 ## Usage

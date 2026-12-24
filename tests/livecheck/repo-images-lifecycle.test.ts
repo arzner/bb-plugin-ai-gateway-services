@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { KEPT_MARKER, keptProjectName, writeKeptMarker } from "../../tools/livecheck/kept-bb.js";
 import { proxyVariables, remoteBrowserVariables } from "../../tools/repo-images/checks.js";
+import { NO_PROCESS_GROUPS, posixIt } from "../helpers/platform.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -150,7 +151,7 @@ function runRepoImages(args: string[], env: Record<string, string>) {
 }
 
 describe("repo-images lifecycle", () => {
-  it("on SIGINT during a bb CLI call stops the CLI and its child and deletes its temporary directory", async () => {
+  posixIt(NO_PROCESS_GROUPS)("on SIGINT during a bb CLI call stops the CLI and its child and deletes its temporary directory", async () => {
     const { marker, runTmp } = fakeKeptBb();
     const run = runRepoImages(["--marker", marker, "--shots", path.join(dir, "shots"), "--docs", path.join(dir, "docs")], { TMPDIR: runTmp });
     await run.until(() => cliPids() !== null);

@@ -13,6 +13,7 @@ import {
   parseDotenv,
   resolveGatewayConfig,
 } from "../src/config.js";
+import { NO_FILE_MODES, NO_SYMLINKS, posixIt } from "./helpers/platform.js";
 
 let home: string;
 
@@ -267,7 +268,7 @@ describe("resolveGatewayConfig", () => {
     expect(config.sources.baseUrl).toBe("env GOOGLE_GEMINI_BASE_URL (+/v1)");
   });
 
-  it("reads the 0600 runtime env file when settings and environment are empty", async () => {
+  posixIt(NO_FILE_MODES)("reads the 0600 runtime env file when settings and environment are empty", async () => {
     await writeRuntimeEnv("export OMNIROUTE_API_KEY=sk-file\nOMNIROUTE_BASE_URL=https://file.example.com\n");
     const config = await resolveGatewayConfig({}, { env: {}, homeDir: home });
     expect(config.apiKey).toBe("sk-file");
@@ -276,7 +277,7 @@ describe("resolveGatewayConfig", () => {
     expect(config.warnings).toEqual([]);
   });
 
-  it("rejects a runtime env file with mode 0644", async () => {
+  posixIt(NO_FILE_MODES)("rejects a runtime env file with mode 0644", async () => {
     await writeRuntimeEnv("OMNIROUTE_API_KEY=sk-file\n", 0o644);
     const config = await resolveGatewayConfig({}, { env: {}, homeDir: home });
     expect(config.apiKey).toBeNull();
@@ -290,7 +291,7 @@ describe("resolveGatewayConfig", () => {
     );
   });
 
-  it("rejects a runtime env file that is a symlink, even to a 0600 file", async () => {
+  posixIt(NO_SYMLINKS)("rejects a runtime env file that is a symlink, even to a 0600 file", async () => {
     const target = path.join(home, "real.env");
     await writeFile(target, "OMNIROUTE_API_KEY=sk-file\n");
     await chmod(target, 0o600);
@@ -302,7 +303,7 @@ describe("resolveGatewayConfig", () => {
     expect(configProblem(config)).toContain("Ignored ~/.config/bb/omniroute-runtime.env: it is a symlink.");
   });
 
-  it("rejects a runtime env file owned by another user", async () => {
+  posixIt(NO_FILE_MODES)("rejects a runtime env file owned by another user", async () => {
     await writeRuntimeEnv("OMNIROUTE_API_KEY=sk-file\n");
     const uid = typeof process.getuid === "function" ? process.getuid() : 0;
     const config = await resolveGatewayConfig({}, { env: {}, homeDir: home, expectedUid: uid + 1 });
@@ -310,13 +311,13 @@ describe("resolveGatewayConfig", () => {
     expect(config.warnings.join("\n")).toContain("is not owned by the current user");
   });
 
-  it("rejects a runtime env file that is a directory", async () => {
+  posixIt("no local file is inspected there, whatever its type")("rejects a runtime env file that is a directory", async () => {
     await mkdir(path.join(home, ".config", "bb", "omniroute-runtime.env"), { recursive: true });
     const config = await resolveGatewayConfig({}, { env: {}, homeDir: home });
     expect(config.warnings.join("\n")).toContain("is not a regular file");
   });
 
-  it("completes an environment key with the Codex config.toml URL when no URL variable is set", async () => {
+  posixIt(NO_FILE_MODES)("completes an environment key with the Codex config.toml URL when no URL variable is set", async () => {
     await writeCodexConfig('[model_providers.omniroute]\nbase_url = "https://codex.example.com/v1"\n');
     const config = await resolveGatewayConfig({}, { env: { OMNIROUTE_API_KEY: "sk-env" }, homeDir: home });
     expect(config.credentialSource).toBe("env");
@@ -358,7 +359,7 @@ describe("resolveGatewayConfig", () => {
     );
   });
 
-  it("ignores a world-writable or symlinked Codex config.toml", async () => {
+  posixIt(NO_FILE_MODES)("ignores a world-writable or symlinked Codex config.toml", async () => {
     await writeCodexConfig('[model_providers.omniroute]\nbase_url = "https://codex.example.com/v1"\n', 0o666);
     const env = { OMNIROUTE_API_KEY: "sk-env" };
     const writable = await resolveGatewayConfig({}, { env, homeDir: home });
@@ -408,7 +409,7 @@ describe("resolveGatewayConfig", () => {
     expect(configProblem(keyOnly)).toContain("Setting baseUrl is empty");
   });
 
-  it("skips an environment key without a URL instead of pairing it with the file URL", async () => {
+  posixIt(NO_FILE_MODES)("skips an environment key without a URL instead of pairing it with the file URL", async () => {
     await writeRuntimeEnv("OMNIROUTE_API_KEY=sk-file\nOMNIROUTE_BASE_URL=https://file.example.com/v1\n");
     const config = await resolveGatewayConfig({}, { env: { AI_GATEWAY_API_KEY: "sk-env" }, homeDir: home });
     expect(config.credentialSource).toBe("runtime-env-file");
@@ -417,7 +418,7 @@ describe("resolveGatewayConfig", () => {
     expect(config.warnings.join("\n")).toContain("Ignored the environment: it has AI_GATEWAY_API_KEY but no base URL");
   });
 
-  it("skips a runtime env file with a key but no URL", async () => {
+  posixIt(NO_FILE_MODES)("skips a runtime env file with a key but no URL", async () => {
     await writeRuntimeEnv("OMNIROUTE_API_KEY=sk-file\n");
     const config = await resolveGatewayConfig({}, { env: { OMNIROUTE_BASE_URL: "https://env.example.com/v1" }, homeDir: home });
     expect(config.baseUrl).toBeNull();
@@ -433,5 +434,82 @@ describe("resolveGatewayConfig", () => {
     const described = JSON.stringify(describeConfig(config));
     expect(described).not.toContain("sk-very-secret-value");
     expect(describeConfig(config).apiKey).toEqual({ configured: true, source: "settings" });
+  });
+});
+
+/** The platform is injected, so these run on every OS, against real files with whatever modes that OS gives them. */
+describe("local credential files on Windows", () => {
+  const windows = { platform: "win32" } as const;
+  const RUNTIME_ENV = "OMNIROUTE_API_KEY=sk-file\nOMNIROUTE_BASE_URL=https://file.example.com/v1\n";
+  const CODEX = '[model_providers.omniroute]\nbase_url = "https://codex.example.com/v1"\n';
+  const RUNTIME_ENV_WARNING =
+    "Ignored ~/.config/bb/omniroute-runtime.env: it cannot be checked on Windows, where file modes do not show who has access; " +
+    "move its URL and key to the plugin settings or the BB server's environment";
+
+  it.each(["0600", "0400", "0444", "0666"])("never uses the runtime env file, whatever its mode says (%s)", async (mode) => {
+    await writeRuntimeEnv(RUNTIME_ENV, Number.parseInt(mode, 8));
+    const config = await resolveGatewayConfig({}, { env: {}, homeDir: home, ...windows });
+    expect(config).toMatchObject({ baseUrl: null, apiKey: null, credentialSource: "none", errors: [] });
+    expect(config.warnings).toEqual([RUNTIME_ENV_WARNING]);
+  });
+
+  it("says why the runtime env file is ignored and what to do, without chmod advice", async () => {
+    await writeRuntimeEnv(RUNTIME_ENV);
+    const config = await resolveGatewayConfig({}, { env: {}, homeDir: home, ...windows });
+    expect(configProblem(config)).toBe(
+      "AI Gateway Services has no gateway base URL and API key. " +
+        `${RUNTIME_ENV_WARNING}. ` +
+        "Set baseUrl and apiKey in Settings → Installed plugins → AI Gateway Services, " +
+        "or provide AI_GATEWAY_BASE_URL and AI_GATEWAY_API_KEY to the BB server.",
+    );
+    expect(configProblem(config)).not.toMatch(/chmod|0600|sk-file/u);
+  });
+
+  it.each(["0600", "0444", "0644"])("never completes an environment key from the Codex config.toml, whatever its mode says (%s)", async (mode) => {
+    await writeCodexConfig(CODEX, Number.parseInt(mode, 8));
+    const config = await resolveGatewayConfig({}, { env: { AI_GATEWAY_API_KEY: "sk-env" }, homeDir: home, ...windows });
+    expect(config).toMatchObject({ baseUrl: null, apiKey: null, credentialSource: "none" });
+    expect(config.warnings).toEqual([
+      "Ignored ~/.codex/config.toml: it cannot be checked on Windows, where file modes do not show who has access; " +
+        "set AI_GATEWAY_BASE_URL next to AI_GATEWAY_API_KEY",
+      "Ignored the environment: it has AI_GATEWAY_API_KEY but no base URL",
+    ]);
+    expect(configProblem(config)).not.toMatch(/chmod|writable|codex\.example\.com|sk-env/u);
+  });
+
+  it("names the variable that belongs to the key when it warns about the Codex config.toml", async () => {
+    await writeCodexConfig(CODEX);
+    const config = await resolveGatewayConfig({}, { env: { OMNIROUTE_API_KEY: "sk-env" }, homeDir: home, ...windows });
+    expect(config.warnings[0]).toContain("set OMNIROUTE_BASE_URL next to OMNIROUTE_API_KEY");
+  });
+
+  it("does not warn about files that do not exist", async () => {
+    const nothing = await resolveGatewayConfig({}, { env: {}, homeDir: home, ...windows });
+    expect(nothing.warnings).toEqual([]);
+    expect(configProblem(nothing)).not.toContain("Windows");
+    const keyOnly = await resolveGatewayConfig({}, { env: { OMNIROUTE_API_KEY: "sk-env" }, homeDir: home, ...windows });
+    expect(keyOnly.warnings).toEqual(["Ignored the environment: it has OMNIROUTE_API_KEY but no base URL"]);
+  });
+
+  it("uses the plugin settings and the environment, and does not mention files they make unnecessary", async () => {
+    await writeRuntimeEnv(RUNTIME_ENV);
+    await writeCodexConfig(CODEX);
+    const fromSettings = await resolveGatewayConfig(
+      { baseUrl: "https://settings.example.com/v1", apiKey: "sk-settings" },
+      { env: {}, homeDir: home, ...windows },
+    );
+    expect(fromSettings).toMatchObject({ baseUrl: "https://settings.example.com/v1", apiKey: "sk-settings", credentialSource: "settings", warnings: [] });
+    const fromEnv = await resolveGatewayConfig(
+      {},
+      { env: { AI_GATEWAY_BASE_URL: "https://env.example.com/v1", AI_GATEWAY_API_KEY: "sk-env" }, homeDir: home, ...windows },
+    );
+    expect(fromEnv).toMatchObject({ baseUrl: "https://env.example.com/v1", apiKey: "sk-env", credentialSource: "env", warnings: [] });
+    expect(configProblem(fromEnv)).toBeNull();
+  });
+
+  it("ignores a directory in place of the runtime env file too", async () => {
+    await mkdir(path.join(home, ".config", "bb", "omniroute-runtime.env"), { recursive: true });
+    const config = await resolveGatewayConfig({}, { env: {}, homeDir: home, ...windows });
+    expect(config.warnings).toEqual([RUNTIME_ENV_WARNING]);
   });
 });

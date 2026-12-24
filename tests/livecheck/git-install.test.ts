@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { GIT_INSTALL_NPM_FLAGS, prepareGitInstallCopy } from "../../tools/livecheck/git-install.js";
 import { allowListed } from "../../tools/livecheck/throwaway-bb.js";
+import { NO_PROCESS_GROUPS, ON_WINDOWS, posixIt } from "../helpers/platform.js";
 
 let dir: string;
 let repo: string;
@@ -73,7 +74,7 @@ beforeEach(() => {
   mkdirSync(path.join(dir, "home"));
   repo = path.join(dir, "repo");
   mkdirSync(repo);
-  git("init", "-q");
+  if (!ON_WINDOWS) git("init", "-q");
 });
 
 afterEach(() => {
@@ -81,7 +82,7 @@ afterEach(() => {
 });
 
 describe("prepareGitInstallCopy", () => {
-  it("copies only the committed tree, removes bb's rc files and runs npm with bb's flags", async () => {
+  posixIt(NO_PROCESS_GROUPS)("copies only the committed tree, removes bb's rc files and runs npm with bb's flags", async () => {
     write("package.json", JSON.stringify({ name: "demo", version: "1.0.0", dependencies: { x: "1.0.0" } }));
     write("src/index.ts", "export const committed = true;\n");
     write(".npmrc", "registry=https://registry.example.invalid/\n");
@@ -116,7 +117,7 @@ describe("prepareGitInstallCopy", () => {
     expect([...GIT_INSTALL_NPM_FLAGS].sort()).toEqual(["--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev", "--omit=optional"]);
   });
 
-  it("reports a clean checkout as such", async () => {
+  posixIt(NO_PROCESS_GROUPS)("reports a clean checkout as such", async () => {
     write("package.json", JSON.stringify({ name: "demo", version: "1.0.0" }));
     git("add", ".");
     git("commit", "-qm", "init");
@@ -126,7 +127,7 @@ describe("prepareGitInstallCopy", () => {
     expect(copy.uncommitted).toBe(false);
   });
 
-  it("fails with npm's message when npm fails", async () => {
+  posixIt(NO_PROCESS_GROUPS)("fails with npm's message when npm fails", async () => {
     write("package.json", JSON.stringify({ name: "demo", version: "1.0.0" }));
     git("add", ".");
     git("commit", "-qm", "init");
@@ -134,7 +135,7 @@ describe("prepareGitInstallCopy", () => {
     await expect(prepareGitInstallCopy({ root: repo, dest: path.join(dir, "copy"), env: env(npm.bin) })).rejects.toThrow(/npm install .*failed \(1\): npm ERR! fake failure/u);
   });
 
-  it("refuses a destination that already exists", async () => {
+  posixIt(NO_PROCESS_GROUPS)("refuses a destination that already exists", async () => {
     write("package.json", JSON.stringify({ name: "demo", version: "1.0.0" }));
     git("add", ".");
     git("commit", "-qm", "init");
@@ -143,7 +144,7 @@ describe("prepareGitInstallCopy", () => {
     await expect(prepareGitInstallCopy({ root: repo, dest, env: env(fakeNpm().bin) })).rejects.toThrow(/EEXIST/u);
   });
 
-  it("with the real npm, leaves out a package that is only an optional dependency (issue #17)", async () => {
+  posixIt(NO_PROCESS_GROUPS)("with the real npm, leaves out a package that is only an optional dependency (issue #17)", async () => {
     write("vendor/required/package.json", JSON.stringify({ name: "required", version: "1.0.0" }));
     write("vendor/optional/package.json", JSON.stringify({ name: "optional", version: "1.0.0" }));
     write("vendor/dev/package.json", JSON.stringify({ name: "dev", version: "1.0.0" }));

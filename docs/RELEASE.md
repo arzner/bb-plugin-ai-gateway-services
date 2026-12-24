@@ -28,8 +28,8 @@ section. The bb marketplace lists the plugin from these tags.
    see [LIVECHECK.md](LIVECHECK.md). Put only a sanitized summary of its
    `report.md` into the pull request: no URLs, host names or keys (the report
    contains none, but check before pasting).
-5. CI must be green: `check` and `livecheck`; `livecheck-comment` keeps a
-   comment with the mock report on the pull request.
+5. CI must be green: `check`, `windows` and `livecheck`; `livecheck-comment`
+   keeps a comment with the mock report on the pull request.
 
 ## Screenshots and repository images
 
@@ -112,7 +112,7 @@ thread names, or keys. Ship new images with a version bump:
 ## After the merge
 
 The maintainer squash-merges. On the push to `main` the `release` job runs
-after `check` and `livecheck` passed for that commit, and only ever releases
+after `check`, `windows` and `livecheck` passed for that commit, and only ever releases
 that commit:
 
 - when the version's GitHub release exists already, it does nothing (later
@@ -131,5 +131,6 @@ reach users.
 
 - The repository topic `bb-plugin`, which makes the repository discoverable
   as a bb plugin.
-- Branch protection: `check` and `livecheck` as required status checks.
+- Branch protection: `check`, `windows` and `livecheck` as required status
+  checks.
 - A marketplace listing (`bb plugin publish`), once the release exists.

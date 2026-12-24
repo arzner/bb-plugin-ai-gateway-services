@@ -21,7 +21,7 @@ describe("public SDK surface", () => {
 
   it("keeps test-only entry points out of the plugin source", () => {
     const report = experimental_scanPublicSdkOnly(packageRoot, { allow: [/^zod$/u, /^toml$/u, ...AUDIO_DECODERS] });
-    const sourceViolations = report.violations.filter((violation) => violation.file.startsWith("src/"));
+    const sourceViolations = report.violations.filter((violation) => violation.file.replaceAll("\\", "/").startsWith("src/"));
     expect(sourceViolations).toEqual([]);
   });
 });

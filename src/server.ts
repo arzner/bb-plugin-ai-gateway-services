@@ -146,6 +146,7 @@ export function createGatewayServicesPlugin(deps: GatewayServicesDeps = {}) {
       ...(deps.env !== undefined ? { env: deps.env } : {}),
       ...(deps.homeDir !== undefined ? { homeDir: deps.homeDir } : {}),
       ...(deps.expectedUid !== undefined ? { expectedUid: deps.expectedUid } : {}),
+      ...(deps.platform !== undefined ? { platform: deps.platform } : {}),
     };
     const resolveConfig = deps.resolveConfig ?? resolveGatewayConfig;
     const resolve = () => resolveConfig(currentSettings, resolveOptions);

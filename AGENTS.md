@@ -46,7 +46,8 @@ Read `README.md` and `docs/ARCHITECTURE.md` for the full specification.
   client BB machines. Operate strictly with least-privilege virtual API keys.
 - Keep configured credentials in BB server-side secret settings
   (`secret: true`) and check any optional local key-file readers with `lstat`
-  (reject symlinks and files permissive beyond `0600`).
+  (reject symlinks and files permissive beyond `0600`). On Windows mode bits
+  prove nothing: never use such a file there, and never relax the check.
 - Zero external host binary dependencies: multi-minute voice chunking and
   silence detection must run entirely inside the plugin via embedded
   WebAssembly (WASM) audio decoding — never require system `ffmpeg`.
@@ -72,8 +73,9 @@ to a gateway, also run the live mode against the real gateway
 recording) and put only a sanitized summary in the pull request.
 
 CI (`.github/workflows/ci.yml`) is the gate on every pull request: job
-`check` (tests with `BB_PERF_STRICT=1`), and job `livecheck` (mock mode,
-read-only); `livecheck-comment` keeps one pull-request comment with its
+`check` (tests with `BB_PERF_STRICT=1`), job `windows` (tests, typecheck and
+build on `windows-latest`), and job `livecheck` (mock mode, read-only);
+`livecheck-comment` keeps one pull-request comment with its
 report without running the pull request's code. A version that reaches
 `main` is tagged `vX.Y.Z` on the tested commit with a GitHub release from
 `CHANGELOG.md` (`docs/RELEASE.md`).
@@ -105,6 +107,10 @@ test proves.
   followed by a close. A lock is never removed by another process, even a
   dead owner's. A start that still loses a port race is retried once
   on a new pair (`onFreshPair()` in `tests/livecheck/lifecycle.test.ts`).
+- A test is skipped on Windows only when it is about POSIX semantics (modes,
+  symlinks, signals, process groups), with `posixIt(reason)` from
+  `tests/helpers/platform.ts`. Windows behaviour is tested on every OS with an
+  injected `platform`.
 - `testTimeout` and `hookTimeout` (60 s) only detect hangs.
 
 ## Never touch the bb you work in
