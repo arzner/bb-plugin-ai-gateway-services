@@ -75,6 +75,20 @@ describe("server plugin", () => {
     await harness.lifecycle.dispose();
   });
 
+  it.each(["linux", "darwin", "win32"] as const)("describes only the credential sources that work on %s in the baseUrl setting", async (platform) => {
+    const { harness } = await load({}, {}, { platform });
+    const start =
+      "OpenAI-compatible API root, e.g. https://gateway.example.com/v1. Set it together with the API key, " +
+      "or leave both empty to use AI_GATEWAY_BASE_URL and AI_GATEWAY_API_KEY (or OMNIROUTE_*)";
+    // The marketplace screenshot shows the Linux and macOS text.
+    const end = platform === "win32" ? "." : " or ~/.config/bb/omniroute-runtime.env.";
+    const { baseUrl, ...others } = harness.inspection.registrations.settingsDescriptors;
+    expect(baseUrl).toEqual({ ...SETTINGS.baseUrl, description: start + end });
+    const { baseUrl: _baseUrl, ...sameEverywhere } = SETTINGS;
+    expect(others).toEqual(sameEverywhere);
+    await harness.lifecycle.dispose();
+  });
+
   it("registers the ai-gateway service with complete, transcribe and status and the CLI", async () => {
     const { harness } = await load();
     const services = harness.inspection.registrations.aiServiceRegistrations;

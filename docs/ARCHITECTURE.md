@@ -264,10 +264,12 @@ Dedicated gateway variables (`AI_GATEWAY_*`, `OMNIROUTE_*`) that end up unused (
 
 ### 5.2 Windows
 
-Only sources 1 and 2 work on native Windows, and an environment key needs its URL in the environment too. The runtime env file and the Codex `config.toml` are **never used**: libuv makes up the mode there (`0666`, or `0444` for a read-only file) and reports no owner, so neither says anything about the file's ACL. The check is not relaxed for Windows: `readLocalFile` rejects every existing file without opening it (`platform` in `ResolveOptions` and `LocalFilePolicy`, default `process.platform`, is injectable for tests).
+Only sources 1 and 2 work on native Windows, and an environment key needs its URL in the environment too. The runtime env file and the Codex `config.toml` are **never used**: libuv makes up the mode there (`0666`, or `0444` for a read-only file) and reports no owner, so neither says anything about the file's ACL. The check is not relaxed for Windows: `readLocalFile` rejects whatever exists without opening it (`platform` in `ResolveOptions` and `LocalFilePolicy`, default `process.platform`, is injectable for tests).
 
 - A file that does not exist produces no warning.
-- One that exists and would have been read (no complete pair in a source before it; for `config.toml`, a key in a source without any URL variable) produces a warning with the reason and what to do instead, and never `chmod` advice. It reaches `status`, the plugin log and the error of a failed task (`configProblem`).
+- One that exists and would have been read (no complete pair in a source before it; for `config.toml`, a key in a source without any URL variable) produces a warning, never with `chmod` advice. For a regular file or a symlink it gives the Windows reason and what to do instead; anything else, such as a directory, keeps its generic reason.
+- Like every warning, it is always listed by `status`. The plugin log gets it only when the plugin loads. The service status and the error of a failed task (`configProblem`) include it only when no credentials were found and there is no configuration error; an error replaces the warnings there.
+- The description of the `baseUrl` setting and the error for a half-set `baseUrl`/`apiKey` pair do not name local files there.
 
 The CI job `windows` runs the unit tests, the type check and `bb plugin build` on `windows-latest`; tests about POSIX semantics are skipped there, each with its reason in the test name (`tests/helpers/platform.ts`). The live check runs on Linux only, so the plugin in a real native Windows bb is not yet verified ([#25](https://github.com/arzner/bb-plugin-ai-gateway-services/issues/25)).
 

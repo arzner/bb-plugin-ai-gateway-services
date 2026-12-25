@@ -214,7 +214,7 @@ export interface LocalFilePolicy {
   /** Reject any group/other permission bit (`(mode & 0o077) !== 0`). */
   ownerOnly: boolean;
   expectedUid: number | null;
-  /** Operating system; defaults to `process.platform`. On `win32` every existing file is rejected. */
+  /** Operating system; defaults to `process.platform`. On `win32` nothing is ever opened. */
   platform?: NodeJS.Platform;
 }
 
@@ -248,8 +248,9 @@ function statProblem(stat: Stats, policy: LocalFilePolicy): string | null {
  * and size checks (`fstat`), so a swap or `chmod` in between is caught. The
  * read stops at the size limit even if the file grows.
  *
- * On Windows none of this can be checked, so an existing file is always
- * rejected without being opened.
+ * On Windows none of this can be checked, so whatever exists is rejected
+ * without being opened: a regular file or a symlink because of that, anything
+ * else for what it is.
  */
 export async function readLocalFile(filePath: string, policy: LocalFilePolicy): Promise<LocalFileResult> {
   const reject = (reason: string): LocalFileResult => ({ ok: false, missing: false, reason });
@@ -260,7 +261,9 @@ export async function readLocalFile(filePath: string, policy: LocalFilePolicy): 
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { ok: false, missing: true };
     return reject("cannot be inspected");
   }
-  if ((policy.platform ?? process.platform) === "win32") return reject(WINDOWS_FILE_PROBLEM);
+  if ((policy.platform ?? process.platform) === "win32") {
+    return reject(before.isFile() || before.isSymbolicLink() ? WINDOWS_FILE_PROBLEM : "is not a regular file");
+  }
   const problem = statProblem(before, policy);
   if (problem !== null) return reject(problem);
 
@@ -457,9 +460,9 @@ export async function resolveGatewayConfig(
   const platform = options.platform ?? process.platform;
   const errors: string[] = [];
   const warnings: string[] = [];
-  /** `windowsAdvice` says what to do instead where the file can never be used. */
+  /** `windowsAdvice` says what to do instead with a file that is only ignored because this is Windows. */
   const warnIgnoredFile = (file: string, reason: string, windowsAdvice: string) => {
-    warnings.push(`Ignored ${file}: it ${reason}${platform === "win32" ? `; ${windowsAdvice}` : ""}`);
+    warnings.push(`Ignored ${file}: it ${reason}${reason === WINDOWS_FILE_PROBLEM ? `; ${windowsAdvice}` : ""}`);
   };
 
   let codexBaseUrl: Resolved<string> | null | undefined;
@@ -595,7 +598,8 @@ export async function resolveGatewayConfig(
     if (settingsBaseUrl === "" || settingsApiKey === "") {
       errors.push(
         `Setting ${settingsBaseUrl === "" ? "baseUrl" : "apiKey"} is empty: set both baseUrl and apiKey in the plugin settings, ` +
-          "or leave both empty to use the environment or local files. A key is never combined with a URL from another source.",
+          `or leave both empty to use the environment${platform === "win32" ? "" : " or local files"}. ` +
+          "A key is never combined with a URL from another source.",
       );
     } else {
       const baseUrl = baseUrlSchema.safeParse(settingsBaseUrl);

@@ -507,9 +507,26 @@ describe("local credential files on Windows", () => {
     expect(configProblem(fromEnv)).toBeNull();
   });
 
-  it("ignores a directory in place of the runtime env file too", async () => {
+  it("calls a directory in place of either file what it is, without advice to move its content", async () => {
     await mkdir(path.join(home, ".config", "bb", "omniroute-runtime.env"), { recursive: true });
-    const config = await resolveGatewayConfig({}, { env: {}, homeDir: home, ...windows });
-    expect(config.warnings).toEqual([RUNTIME_ENV_WARNING]);
+    await mkdir(path.join(home, ".codex", "config.toml"), { recursive: true });
+    const config = await resolveGatewayConfig({}, { env: { OMNIROUTE_API_KEY: "sk-env" }, homeDir: home, ...windows });
+    expect(config).toMatchObject({ baseUrl: null, apiKey: null, credentialSource: "none" });
+    expect(config.warnings).toEqual([
+      "Ignored ~/.codex/config.toml: it is not a regular file",
+      "Ignored the environment: it has OMNIROUTE_API_KEY but no base URL",
+      "Ignored ~/.config/bb/omniroute-runtime.env: it is not a regular file",
+    ]);
+  });
+
+  it.each([
+    ["win32", "or leave both empty to use the environment. A key is never"],
+    ["linux", "or leave both empty to use the environment or local files. A key is never"],
+    ["darwin", "or leave both empty to use the environment or local files. A key is never"],
+  ] as const)("names only sources that work on %s when one of baseUrl and apiKey is empty", async (platform, text) => {
+    for (const settings of [{ baseUrl: "https://gateway.example.com/v1" }, { apiKey: "sk-settings" }]) {
+      const config = await resolveGatewayConfig(settings, { env: {}, homeDir: home, platform });
+      expect(configProblem(config)).toContain(text);
+    }
   });
 });
