@@ -13,7 +13,7 @@ import {
   parseDotenv,
   resolveGatewayConfig,
 } from "../src/config.js";
-import { NO_FILE_MODES, NO_FILE_OWNERS, NO_LOCAL_FILES, NO_SYMLINKS, posixIt } from "./helpers/platform.js";
+import { NO_FILE_MODES, NO_FILE_OWNERS, NO_SYMLINKS, posixIt } from "./helpers/platform.js";
 
 let home: string;
 
@@ -311,7 +311,7 @@ describe("resolveGatewayConfig", () => {
     expect(config.warnings.join("\n")).toContain("is not owned by the current user");
   });
 
-  posixIt(NO_LOCAL_FILES)("rejects a runtime env file that is a directory", async () => {
+  it("rejects a runtime env file that is a directory", async () => {
     await mkdir(path.join(home, ".config", "bb", "omniroute-runtime.env"), { recursive: true });
     const config = await resolveGatewayConfig({}, { env: {}, homeDir: home });
     expect(config.warnings.join("\n")).toContain("is not a regular file");
