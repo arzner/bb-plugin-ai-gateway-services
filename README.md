@@ -17,7 +17,7 @@ When coding agents (`Codex`, `Claude Code`, `Antigravity` ACP, etc.) connect thr
   - Short recordings (`<= 105 s`) stream straight through to the gateway untouched with zero CPU overhead.
   - Long voice notes (`2–10+ minutes`) that would otherwise hit upstream `120 s` (`HTTP 413`) single-clip limits are decoded in-memory by an embedded audio library (libopus as **WebAssembly (WASM)**, AAC and MP3 in TypeScript: `audio/webm` Opus/PCM, `audio/mp4` AAC/Opus, `audio/ogg` Opus, `audio/wav`, `audio/mpeg`, `audio/aac`), split at natural pauses (each cut in the lowest-energy pause `75–110 s` after the previous one, aiming for `95 s`) into `16 kHz` mono `16-bit` WAV segments of at most `110 s`, transcribed with bounded concurrency (`<= 2` in-flight slots + automatic retry on `503`/`429`), and joined cleanly within BB's `70 s` voice timeout.
 - **Zero duplicate secret storage**:
-  - Supports BB server-side secret settings (`secret: true`) as well as automatic discovery from the BB server environment (`AI_GATEWAY_API_KEY` / `OMNIROUTE_API_KEY`, `AI_GATEWAY_BASE_URL` / `OMNIROUTE_BASE_URL`) or a mode-`0600` local runtime environment file verified with `lstat`.
+  - Supports BB server-side secret settings (`secret: true`) as well as automatic discovery from the BB server environment (`AI_GATEWAY_API_KEY` / `OMNIROUTE_API_KEY`, `AI_GATEWAY_BASE_URL` / `OMNIROUTE_BASE_URL`) or, on Linux and macOS, a mode-`0600` local runtime environment file verified with `lstat`.
 - **CLI & settings diagnostics**:
   - `bb ai-gateway-services status` and `bb ai-gateway-services test` for headless verification and declarative provisioning (`bb settings ai-services set voice ai-gateway`).
 
@@ -65,9 +65,22 @@ Plugin settings (**Settings → Installed plugins → AI Gateway Services**, or 
 
 1. Plugin settings — set both `baseUrl` and `apiKey`, or neither. Setting only one is an error; it is never completed from another source.
 2. The BB server environment.
-3. `~/.config/bb/omniroute-runtime.env` with the same variable names, accepted only as a regular file — not a symlink — owned by the BB server's user with mode `0600` or `0400` (checked with `lstat` and again on the open descriptor).
+3. `~/.config/bb/omniroute-runtime.env` with the same variable names, accepted only as a regular file — not a symlink — owned by the BB server's user with mode `0600` or `0400` (checked with `lstat` and again on the open descriptor). Not used on Windows (see [Windows](#windows)).
 
 Inside 2 and 3 a complete same-prefix pair wins: `AI_GATEWAY_BASE_URL` + `AI_GATEWAY_API_KEY`, then `OMNIROUTE_BASE_URL` + `OMNIROUTE_API_KEY`. A key without its own URL may only use the single gateway origin the source names (the other prefix's URL, or `GOOGLE_GEMINI_BASE_URL` / `ANTHROPIC_BASE_URL` + `/v1`); several origins are a configuration error. When the source supplies no URL variable at all, `model_providers.omniroute.base_url` from `~/.codex/config.toml` is used; if it supplies URL variables that are all invalid, the source is skipped instead. Unused `AI_GATEWAY_*` / `OMNIROUTE_*` variables are reported as warnings. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) section 5.1.
+
+### Windows
+
+Native Windows is covered by CI (unit tests, type check and the plugin bundle on `windows-latest`), but not yet verified in a real bb there: [#25](https://github.com/arzner/bb-plugin-ai-gateway-services/issues/25). WSL2 is Linux.
+
+| Credential source | Linux, macOS | Windows |
+| --- | --- | --- |
+| Plugin settings (`baseUrl`, `apiKey`) | yes | yes |
+| Environment of the BB server (`AI_GATEWAY_*`, `OMNIROUTE_*`) | yes | yes, with the URL in the environment too |
+| `~/.config/bb/omniroute-runtime.env` | yes, mode `0600` or `0400` | never |
+| Base URL from `~/.codex/config.toml` | yes, not group- or world-writable | never |
+
+File modes on Windows do not show who has access to a file, so the plugin cannot check these two files and ignores them. When one exists and would have been used, `bb ai-gateway-services status` says so. The plugin log does too, but only when the plugin loads, and so does the error of a failed task when no credentials were found and no setting is invalid (an invalid setting is reported instead).
 
 Text completions try `textModels` in order. The time left in BB's `8 s` budget, counted from when BB calls the service (including reading the configuration), is split evenly between the models still to try. The next model is tried after a timeout, `404`, `408`, `429`, `5xx`, an empty, failed, truncated (`finish_reason: length`), unfinished (no `response.completed` / `[DONE]`) or interrupted reply, or a `400`/`422` about the model or a model-dependent parameter (decided by the error's `code`/`param`, then by a narrow message check). Authentication errors (`401`/`403`), redirects, other request errors such as `413`, content-filtered prompts (`error.code: content_filter`) and replies (`finish_reason: content_filter`), and connection failures stop immediately. In `auto` mode the same model is first retried on the other endpoint when `/responses` (or `/chat/completions`) is rejected with `400`, `404`, `405`, `415`, `422` or `501`; if the other endpoint is merely unavailable (`404`/`405`/`501`), the first failure still decides, and when both endpoints are unavailable at the endpoint level only a `404` moves on to the next model (an error whose `code`/`param` names the model is judged as a model failure). A model whose `/responses` endpoint is missing is remembered and asked on `/chat/completions` first. The key is redacted from every error message and reply.
 

@@ -27,6 +27,8 @@ import {
 import { checkBase, demoWav, findPrivate, privateValues, proxyVariables, REFUSED_PORTS, remoteBrowserVariables } from "../../tools/repo-images/checks.js";
 import { DEMO_REPLIES, promptKind, startDemoGateway } from "../../tools/repo-images/demo-gateway.js";
 import { preflight, startGuardProxy } from "../../tools/repo-images/guard-proxy.js";
+import { NO_FILE_MODES, NO_SYMLINKS, ON_WINDOWS, posixIt } from "../helpers/platform.js";
+import { REGISTER_TS } from "../helpers/register-ts.js";
 
 describe("checkBase", () => {
   it("accepts a loopback throwaway bb", () => {
@@ -256,7 +258,7 @@ describe("Node's env proxy", () => {
     const env: Record<string, string> = {};
     for (const [name, value] of Object.entries(process.env)) if (value !== undefined && proxyVariables({ [name]: value }).length === 0) env[name] = value;
     Object.assign(env, { NODE_USE_ENV_PROXY: "1", HTTP_PROXY: `http://127.0.0.1:${proxyPort}`, http_proxy: `http://127.0.0.1:${proxyPort}` });
-    const run = spawn(process.execPath, ["--import", path.join(ROOT, "tools", "register-ts.mjs"), path.join(ROOT, "tests", "helpers", "env-proxy-child.ts"), mode, String(targetPort)], {
+    const run = spawn(process.execPath, ["--import", REGISTER_TS, path.join(ROOT, "tests", "helpers", "env-proxy-child.ts"), mode, String(targetPort)], {
       cwd: ROOT,
       env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -327,7 +329,7 @@ describe("the --keep marker", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  it("round-trips owner-only and is refused with another mode or as a symlink", async () => {
+  posixIt(NO_FILE_MODES)("round-trips owner-only and is refused with another mode or as a symlink", async () => {
     const file = path.join(dir, KEPT_MARKER);
     writeKeptMarker(file, marker(dir));
     expect(readKeptMarker(file)).toEqual(marker(dir));
@@ -339,7 +341,7 @@ describe("the --keep marker", () => {
     expect(() => readKeptMarker(link)).toThrow(/not a regular file/u);
   });
 
-  it("is replaced atomically: a symlink in its place is replaced, never followed, and no temporary file stays", async () => {
+  posixIt(NO_SYMLINKS)("is replaced atomically: a symlink in its place is replaced, never followed, and no temporary file stays", async () => {
     const elsewhere = path.join(dir, "elsewhere.json");
     await writeFile(elsewhere, "keep me");
     const file = path.join(dir, KEPT_MARKER);
@@ -427,6 +429,8 @@ describe("the --keep marker", () => {
 
     // While it serves, the marker is replaced.
     expect(await publishKeptMarker(file, m, bb, async () => null)).toBeNull();
-    expect(readKeptMarker(file)).toEqual(m);
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual(m);
+    // It accepts only mode 0600, which Windows does not have.
+    if (!ON_WINDOWS) expect(readKeptMarker(file)).toEqual(m);
   });
 });

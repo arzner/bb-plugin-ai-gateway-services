@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -75,6 +75,20 @@ describe("server plugin", () => {
     await harness.lifecycle.dispose();
   });
 
+  it.each(["linux", "darwin", "win32"] as const)("describes only the credential sources that work on %s in the baseUrl setting", async (platform) => {
+    const { harness } = await load({}, {}, { platform });
+    const start =
+      "OpenAI-compatible API root, e.g. https://gateway.example.com/v1. Set it together with the API key, " +
+      "or leave both empty to use AI_GATEWAY_BASE_URL and AI_GATEWAY_API_KEY (or OMNIROUTE_*)";
+    // The marketplace screenshot shows the Linux and macOS text.
+    const end = platform === "win32" ? "." : " or ~/.config/bb/omniroute-runtime.env.";
+    const { baseUrl, ...others } = harness.inspection.registrations.settingsDescriptors;
+    expect(baseUrl).toEqual({ ...SETTINGS.baseUrl, description: start + end });
+    const { baseUrl: _baseUrl, ...sameEverywhere } = SETTINGS;
+    expect(others).toEqual(sameEverywhere);
+    await harness.lifecycle.dispose();
+  });
+
   it("registers the ai-gateway service with complete, transcribe and status and the CLI", async () => {
     const { harness } = await load();
     const services = harness.inspection.registrations.aiServiceRegistrations;
@@ -93,6 +107,20 @@ describe("server plugin", () => {
     const status = await harness.inspection.registrations.aiServiceRegistrations[0]!.status!();
     expect(status.ready).toBe(false);
     expect(status).toMatchObject({ message: expect.stringContaining("AI_GATEWAY_BASE_URL") });
+    await harness.lifecycle.dispose();
+  });
+
+  it("says in the service status, bb's needs-configuration message and the CLI why a local file is ignored on Windows", async () => {
+    await mkdir(path.join(home, ".config", "bb"), { recursive: true });
+    await writeFile(path.join(home, ".config", "bb", "omniroute-runtime.env"), `AI_GATEWAY_BASE_URL=https://gateway.example.com/v1\nAI_GATEWAY_API_KEY=${SECRET}\n`, { mode: 0o600 });
+    const { harness } = await load({}, {}, { platform: "win32" });
+    const reason = "Ignored ~/.config/bb/omniroute-runtime.env: it cannot be checked on Windows";
+    expect(harness.inspection.needsConfigurationMessages).toEqual([expect.stringContaining(reason)]);
+    const status = await harness.inspection.registrations.aiServiceRegistrations[0]!.status!();
+    expect(status).toMatchObject({ ready: false, message: expect.stringContaining(reason) });
+    const text = await harness.behavior.runCli(["status"]);
+    expect(text.stdout).toContain(`warning: ${reason}`);
+    expect(text.stdout).not.toContain(SECRET);
     await harness.lifecycle.dispose();
   });
 

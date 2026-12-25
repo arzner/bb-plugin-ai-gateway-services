@@ -53,7 +53,7 @@ combined with a URL from another source:
 2. BB server environment.
 3. `~/.config/bb/omniroute-runtime.env` with the same variable names. It must be
    a regular file (not a symlink) owned by the BB server's user with mode
-   `0600` or `0400`.
+   `0600` or `0400`. Never used on Windows.
 
 Inside 2 and 3:
 
@@ -68,6 +68,11 @@ Inside 2 and 3:
 - Unused `AI_GATEWAY_*` / `OMNIROUTE_*` variables (e.g. `AI_GATEWAY_BASE_URL`
   without `AI_GATEWAY_API_KEY`) show up as warnings in `status`; vendor URLs
   such as `ANTHROPIC_BASE_URL` are ignored silently.
+
+On native Windows only 1 and 2 work, and 2 needs the URL in the environment:
+file modes there do not show who has access, so the plugin never uses
+`omniroute-runtime.env` or `~/.codex/config.toml`. Native Windows is covered by
+the plugin's CI but not yet verified in a real bb; WSL2 is Linux.
 
 ## Diagnose
 
@@ -84,7 +89,12 @@ bb ai-gateway-services test --task all [--json]
   environment is ambiguous, or a setting is invalid. `status` lists the
   problem and every ignored variable or file.
 - **Ignored `~/.config/bb/omniroute-runtime.env`**: fix the mode with
-  `chmod 600` or replace the symlink with the file itself.
+  `chmod 600` or replace the symlink with the file itself. On Windows ("cannot
+  be checked on Windows") nothing makes the file usable, so do not try to change
+  its permissions: move the URL and key to the plugin settings or the BB
+  server's environment.
+- **Ignored `~/.codex/config.toml`** on Windows: set `AI_GATEWAY_BASE_URL` (or
+  `OMNIROUTE_BASE_URL`) next to the key.
 - **`HTTP 401` / `HTTP 403`**: the gateway rejected the key; no other model is
   tried.
 - **`HTTP 404` / `408` / `429` / `5xx`, timeouts, empty, truncated, unfinished

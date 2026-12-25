@@ -15,7 +15,9 @@ import { checkUpstream, liveCredentials } from "../../tools/livecheck/credential
 import { checkChunks, parseTranscript, type Recording } from "../../tools/livecheck/recordings.js";
 import { overBudget, Redactor, renderReport, type Check } from "../../tools/livecheck/report.js";
 import { checkPort, isolatedEnv, portBindable, portInUse, touchesLivePorts, which } from "../../tools/livecheck/throwaway-bb.js";
+import { NO_FILE_MODES, posixIt } from "../helpers/platform.js";
 import { ephemeralRange, freePortPair, MAX_ATTEMPTS, pairCandidate, releasePortPair, reservationDir } from "../helpers/ports.js";
+import { REGISTER_TS } from "../helpers/register-ts.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -139,7 +141,7 @@ function pickerProcess(dir: string, offered: number[]) {
     process.stdout.write(String(await freePortPair(async () => offered.shift(), async () => true, process.env.PORTS_DIR)) + "\\n");
     process.stdin.on("end", () => process.exit(0)).resume();
   `;
-  const child = spawn(process.execPath, ["--import", path.join(ROOT, "tools", "register-ts.mjs"), "--input-type=module", "-e", code], {
+  const child = spawn(process.execPath, ["--import", REGISTER_TS, "--input-type=module", "-e", code], {
     env: { ...process.env, PORTS_HELPER: pathToFileURL(path.join(ROOT, "tests", "helpers", "ports.ts")).href, OFFERED: JSON.stringify(offered), PORTS_DIR: dir },
     stdio: ["pipe", "pipe", "inherit"],
   });
@@ -238,11 +240,14 @@ describe("the throwaway bb's isolation", () => {
     expect(existsSync(path.join(portsDir, "30602.lock"))).toBe(false);
   });
 
-  it("keeps reservations in a private directory of this user, shared by every vitest run", async () => {
+  it("keeps reservations in one directory per user, shared by every vitest run", () => {
     expect(reservationDir({ AIGWS_TEST_PORTS_DIR: "/somewhere/ports" })).toBe("/somewhere/ports");
     expect(reservationDir({})).toBe(path.join(tmpdir(), `aigws-test-ports-${userInfo().uid}`));
     // Outside the run's sandbox (vitest.config.ts resolves it before TMPDIR moves).
     expect(path.dirname(reservationDir())).not.toBe(tmpdir());
+  });
+
+  posixIt(NO_FILE_MODES)("reserves only in a private directory of this user", async () => {
     const open = path.join(portsDir, "open");
     await mkdir(open, { mode: 0o755 });
     await chmod(open, 0o755);
@@ -316,7 +321,7 @@ describe("the throwaway bb's isolation", () => {
     expect(() => checkPort("80")).toThrow(/invalid/u);
   });
 
-  it("finds an executable on a PATH, as the title check's preflight for pi does", async () => {
+  posixIt(NO_FILE_MODES)("finds an executable on a PATH, as the title check's preflight for pi does", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "aigws-which-"));
     try {
       await writeFile(path.join(dir, "pi"), "#!/bin/sh\n");
@@ -352,10 +357,10 @@ describe("the throwaway bb's isolation", () => {
       PATH: ["/usr/bin", "/opt/tools"].join(path.delimiter),
       LANG: "C.UTF-8",
       HOME: "/tmp/fake",
-      XDG_CONFIG_HOME: "/tmp/fake/.config",
-      XDG_DATA_HOME: "/tmp/fake/.local/share",
-      XDG_STATE_HOME: "/tmp/fake/.local/state",
-      XDG_CACHE_HOME: "/tmp/fake/.cache",
+      XDG_CONFIG_HOME: path.join("/tmp/fake", ".config"),
+      XDG_DATA_HOME: path.join("/tmp/fake", ".local", "share"),
+      XDG_STATE_HOME: path.join("/tmp/fake", ".local", "state"),
+      XDG_CACHE_HOME: path.join("/tmp/fake", ".cache"),
       GIT_CONFIG_NOSYSTEM: "1",
       BB_SERVER_URL: "http://127.0.0.1:39926",
       BB_DATA_DIR: "/tmp/data",
@@ -375,14 +380,14 @@ describe("live credentials", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
-  it("resolves an env file with the plugin's rules (a key and the one gateway origin it names)", async () => {
+  posixIt(NO_FILE_MODES)("resolves an env file with the plugin's rules (a key and the one gateway origin it names)", async () => {
     const file = path.join(dir, "gateway.env");
     await writeFile(file, "OMNIROUTE_API_KEY=sk-live-0123456789\nGOOGLE_GEMINI_BASE_URL=https://gateway.example.com/v1beta\n");
     await chmod(file, 0o600);
     await expect(liveCredentials(file, {})).resolves.toEqual({ baseUrl: "https://gateway.example.com/v1", apiKey: "sk-live-0123456789", origin: "--env-file" });
   });
 
-  it("refuses a permissive or symlinked env file", async () => {
+  posixIt(NO_FILE_MODES)("refuses a permissive or symlinked env file", async () => {
     const file = path.join(dir, "gateway.env");
     await writeFile(file, "AI_GATEWAY_API_KEY=sk-live-0123456789\nAI_GATEWAY_BASE_URL=https://gateway.example.com/v1\n");
     await chmod(file, 0o644);

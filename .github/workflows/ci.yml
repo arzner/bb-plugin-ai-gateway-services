@@ -33,6 +33,35 @@ jobs:
         run: node scripts/bundle-inventory.mjs dist/server.js.map --check THIRD_PARTY_NOTICES.md
       - run: bb plugin publish --check
 
+  # The plugin on native Windows: unit tests, types and the bundle. Tests about
+  # POSIX semantics are skipped there; the verbose reporter lists each with its
+  # reason (tests/helpers/platform.ts). The live check stays Linux-only.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test -- --reporter=verbose
+        env:
+          # The browser test looks for Chrome in its Linux location by default.
+          CHROME_PATH: 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+      - run: npm run typecheck
+      - name: Install the bb CLI the plugin targets
+        run: npm install -g "bb-app@$(node -p "require('./package.json').engines.bb.replace(/^\D*/, '')")" --no-audit --no-fund
+      - run: npm run build
+      - name: Every bundled package is in THIRD_PARTY_NOTICES.md
+        run: node scripts/bundle-inventory.mjs dist/server.js.map --check THIRD_PARTY_NOTICES.md
+
   # Installs the plugin from this checkout into a throwaway bb of the version
   # it targets (tools/livecheck.ts, docs/LIVECHECK.md) and runs voice, thread
   # titles and commit messages through bb against a local OmniRoute mock.
@@ -107,11 +136,11 @@ jobs:
 
   # Tags a new package.json version that reaches main and publishes a GitHub
   # release; the bb marketplace lists the plugin from these vX.Y.Z tags. Runs
-  # only after the checks and the live check of this commit passed, and only
+  # only after the checks (Linux and Windows) and the live check of this commit passed, and only
   # ever releases this commit: an existing tag must point at it. A version
   # whose release exists already is a no-op, so later pushes publish nothing.
   release:
-    needs: [check, livecheck]
+    needs: [check, windows, livecheck]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

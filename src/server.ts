@@ -98,6 +98,19 @@ export const SETTINGS = {
   },
 } satisfies PluginSettingDescriptors;
 
+/** The settings as described on `platform`: Windows never uses the runtime env file, so its text does not offer it. */
+function settingsFor(platform: NodeJS.Platform): typeof SETTINGS {
+  if (platform !== "win32") return SETTINGS;
+  return {
+    ...SETTINGS,
+    baseUrl: {
+      ...SETTINGS.baseUrl,
+      description:
+        "OpenAI-compatible API root, e.g. https://gateway.example.com/v1. Set it together with the API key, or leave both empty to use AI_GATEWAY_BASE_URL and AI_GATEWAY_API_KEY (or OMNIROUTE_*).",
+    },
+  };
+}
+
 export interface GatewayServicesDeps extends ResolveOptions {
   /** Replaces `resolveGatewayConfig` (tests). */
   resolveConfig?: typeof resolveGatewayConfig;
@@ -126,7 +139,7 @@ function maxConcurrencyOf(settings: { maxConcurrency?: string | undefined }): 1 
 
 export function createGatewayServicesPlugin(deps: GatewayServicesDeps = {}) {
   return async function plugin(bb: BbPluginApi): Promise<void> {
-    const settings = bb.settings.define(SETTINGS);
+    const settings = bb.settings.define(settingsFor(deps.platform ?? process.platform));
     let currentSettings = await settings.get();
     const transcriber = new Transcriber({
       audio: deps.audio ?? embeddedRecordingAudio,
@@ -146,6 +159,7 @@ export function createGatewayServicesPlugin(deps: GatewayServicesDeps = {}) {
       ...(deps.env !== undefined ? { env: deps.env } : {}),
       ...(deps.homeDir !== undefined ? { homeDir: deps.homeDir } : {}),
       ...(deps.expectedUid !== undefined ? { expectedUid: deps.expectedUid } : {}),
+      ...(deps.platform !== undefined ? { platform: deps.platform } : {}),
     };
     const resolveConfig = deps.resolveConfig ?? resolveGatewayConfig;
     const resolve = () => resolveConfig(currentSettings, resolveOptions);

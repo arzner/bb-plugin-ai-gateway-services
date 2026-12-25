@@ -50,6 +50,8 @@ export interface ResolveOptions {
   homeDir?: string;
   /** Expected owner of the runtime env file; defaults to `process.getuid()`. */
   expectedUid?: number;
+  /** Operating system; defaults to `process.platform`. On `win32` the local files are never used. */
+  platform?: NodeJS.Platform;
 }
 
 /** The source that supplied the base URL and key pair. */
@@ -212,7 +214,16 @@ export interface LocalFilePolicy {
   /** Reject any group/other permission bit (`(mode & 0o077) !== 0`). */
   ownerOnly: boolean;
   expectedUid: number | null;
+  /** Operating system; defaults to `process.platform`. On `win32` nothing is ever opened. */
+  platform?: NodeJS.Platform;
 }
+
+/**
+ * Windows has no POSIX modes or owners: libuv reports `0666` (`0444` for a
+ * read-only file) whatever the file's ACL says, so no check of `statProblem`
+ * could prove that a file is private.
+ */
+const WINDOWS_FILE_PROBLEM = "cannot be checked on Windows, where file modes do not show who has access";
 
 /** Owner, mode and size rules shared by the `lstat` and the `fstat` check. */
 function statProblem(stat: Stats, policy: LocalFilePolicy): string | null {
@@ -236,6 +247,10 @@ function statProblem(stat: Stats, policy: LocalFilePolicy): string | null {
  * and the open descriptor must be the same file and pass the same owner, mode
  * and size checks (`fstat`), so a swap or `chmod` in between is caught. The
  * read stops at the size limit even if the file grows.
+ *
+ * On Windows none of this can be checked, so whatever exists is rejected
+ * without being opened: a regular file or a symlink because of that, anything
+ * else for what it is.
  */
 export async function readLocalFile(filePath: string, policy: LocalFilePolicy): Promise<LocalFileResult> {
   const reject = (reason: string): LocalFileResult => ({ ok: false, missing: false, reason });
@@ -245,6 +260,9 @@ export async function readLocalFile(filePath: string, policy: LocalFilePolicy): 
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { ok: false, missing: true };
     return reject("cannot be inspected");
+  }
+  if ((policy.platform ?? process.platform) === "win32") {
+    return reject(before.isFile() || before.isSymbolicLink() ? WINDOWS_FILE_PROBLEM : "is not a regular file");
   }
   const problem = statProblem(before, policy);
   if (problem !== null) return reject(problem);
@@ -426,6 +444,10 @@ interface CredentialPair {
  * `~/.codex/config.toml`. Several origins make the source ambiguous, which is
  * a configuration error. Dedicated variables that end up unused produce a
  * warning; ambient vendor URLs do not.
+ *
+ * On Windows neither local file is ever used (see `readLocalFile`); one that
+ * exists and would have been read produces a warning that says what to do.
+ *
  * The other values come from plugin settings or their defaults.
  */
 export async function resolveGatewayConfig(
@@ -435,19 +457,25 @@ export async function resolveGatewayConfig(
   const env = options.env ?? process.env;
   const homeDir = options.homeDir ?? os.homedir();
   const uid = currentUid(options.expectedUid);
+  const platform = options.platform ?? process.platform;
   const errors: string[] = [];
   const warnings: string[] = [];
+  /** `windowsAdvice` says what to do instead with a file that is only ignored because this is Windows. */
+  const warnIgnoredFile = (file: string, reason: string, windowsAdvice: string) => {
+    warnings.push(`Ignored ${file}: it ${reason}${reason === WINDOWS_FILE_PROBLEM ? `; ${windowsAdvice}` : ""}`);
+  };
 
   let codexBaseUrl: Resolved<string> | null | undefined;
-  const readCodexBaseUrl = async (): Promise<Resolved<string> | null> => {
+  const readCodexBaseUrl = async (keyPrefix: string): Promise<Resolved<string> | null> => {
     if (codexBaseUrl !== undefined) return codexBaseUrl;
     codexBaseUrl = null;
     const file = await readLocalFile(path.join(homeDir, ".codex", "config.toml"), {
       ownerOnly: false,
       expectedUid: uid,
+      platform,
     });
     if (!file.ok) {
-      if (!file.missing) warnings.push(`Ignored ${CODEX_CONFIG_FILE}: it ${file.reason}`);
+      if (!file.missing) warnIgnoredFile(CODEX_CONFIG_FILE, file.reason, `set ${keyPrefix}_BASE_URL next to ${keyPrefix}_API_KEY`);
       return codexBaseUrl;
     }
     const found = parseCodexBaseUrl(file.content);
@@ -554,7 +582,7 @@ export async function resolveGatewayConfig(
       return "ambiguous";
     }
     // Codex config.toml only completes a source that supplies no URL variable at all.
-    const baseUrl = urls[0] ?? (await readCodexBaseUrl());
+    const baseUrl = urls[0] ?? (await readCodexBaseUrl(keyed.prefix));
     if (baseUrl === null) {
       warnings.push(`Ignored ${label}: it has ${keyed.prefix}_API_KEY but no base URL`);
       return null;
@@ -570,7 +598,8 @@ export async function resolveGatewayConfig(
     if (settingsBaseUrl === "" || settingsApiKey === "") {
       errors.push(
         `Setting ${settingsBaseUrl === "" ? "baseUrl" : "apiKey"} is empty: set both baseUrl and apiKey in the plugin settings, ` +
-          "or leave both empty to use the environment or local files. A key is never combined with a URL from another source.",
+          `or leave both empty to use the environment${platform === "win32" ? "" : " or local files"}. ` +
+          "A key is never combined with a URL from another source.",
       );
     } else {
       const baseUrl = baseUrlSchema.safeParse(settingsBaseUrl);
@@ -592,12 +621,13 @@ export async function resolveGatewayConfig(
       const file = await readLocalFile(path.join(homeDir, ".config", "bb", "omniroute-runtime.env"), {
         ownerOnly: true,
         expectedUid: uid,
+        platform,
       });
       if (file.ok) {
         const fromFile = await pairFrom(parseDotenv(file.content), RUNTIME_ENV_FILE, "runtime-env-file", RUNTIME_ENV_FILE);
         if (fromFile !== "ambiguous") pair = fromFile;
       } else if (!file.missing) {
-        warnings.push(`Ignored ${RUNTIME_ENV_FILE}: it ${file.reason}`);
+        warnIgnoredFile(RUNTIME_ENV_FILE, file.reason, "move its URL and key to the plugin settings or the BB server's environment");
       }
     }
   }

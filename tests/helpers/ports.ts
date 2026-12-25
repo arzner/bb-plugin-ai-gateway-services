@@ -60,7 +60,9 @@ function privateDir(dir: string): void {
   }
   const stat = lstatSync(dir);
   const uid = process.getuid?.();
-  if (!stat.isDirectory() || (uid !== undefined && stat.uid !== uid) || (stat.mode & 0o077) !== 0) {
+  // Windows reports 0666 for every directory; its temporary directory belongs to the user already.
+  const shared = process.platform !== "win32" && (stat.mode & 0o077) !== 0;
+  if (!stat.isDirectory() || (uid !== undefined && stat.uid !== uid) || shared) {
     throw new Error(`${dir} is not a private directory of this user (a symlink, someone else's, or group/world accessible)`);
   }
 }

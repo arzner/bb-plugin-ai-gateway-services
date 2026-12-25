@@ -10,10 +10,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { collectOutputs, leakOutputCommands, scanFiles, type Exemption } from "../../tools/livecheck/leaks.js";
 import { Redactor } from "../../tools/livecheck/report.js";
+import { NO_FILE_MODES, NO_SYMLINKS, posixIt } from "../helpers/platform.js";
 
 const SETTINGS_KEY = "sk-livecheck-settings-0123456789abcdef";
 const FILE_KEY = "sk-livecheck-file-0123456789abcdef";
-const runningAsRoot = process.getuid?.() === 0;
+/** Root reads a file or directory of mode 0000 anyway. */
+const unlessRoot = process.getuid?.() === 0 ? it.skip : posixIt(NO_FILE_MODES);
 
 let root: string;
 let store: string;
@@ -43,20 +45,20 @@ function writeStore(content: string, mode: number, file = store): void {
 }
 
 describe("bb's secret store", () => {
-  it("allows the settings key in exactly the 0600 store file in mock mode", () => {
+  posixIt(NO_FILE_MODES)("allows the settings key in exactly the 0600 store file in mock mode", () => {
     writeStore(SETTINGS_KEY, 0o600);
     const scan = scanFiles(root, redactor, [exemption]);
     expect(scan).toMatchObject({ ok: true, stored: [path.join("data", "plugins", "ai-gateway-services", "secrets", "apiKey")], scanned: 2 });
   });
 
-  it("fails a store file with any other mode, 0700 included", () => {
+  posixIt(NO_FILE_MODES)("fails a store file with any other mode, 0700 included", () => {
     writeStore(SETTINGS_KEY, 0o700);
     const scan = scanFiles(root, redactor, [exemption]);
     expect(scan.ok).toBe(false);
     expect(scan.problems.join("\n")).toContain("with mode 0700, not 0600");
   });
 
-  it("does not exempt look-alike paths: a backup next to the store or a copy elsewhere", () => {
+  posixIt(NO_FILE_MODES)("does not exempt look-alike paths: a backup next to the store or a copy elsewhere", () => {
     writeStore(SETTINGS_KEY, 0o600);
     writeStore(SETTINGS_KEY, 0o600, `${store}.bak`);
     writeStore(SETTINGS_KEY, 0o600, path.join(root, "home", "backup", "data", "plugins", "ai-gateway-services", "secrets", "apiKey"));
@@ -67,7 +69,7 @@ describe("bb's secret store", () => {
     ]);
   });
 
-  it("does not exempt a symlink at the store's path, even to a 0600 file", () => {
+  posixIt(NO_SYMLINKS)("does not exempt a symlink at the store's path, even to a 0600 file", () => {
     const outside = mkdtempSync(path.join(tmpdir(), "aigws-leaks-target-"));
     try {
       writeStore(SETTINGS_KEY, 0o600, path.join(outside, "apiKey"));
@@ -80,7 +82,7 @@ describe("bb's secret store", () => {
     }
   });
 
-  it("finds another key in the store file", () => {
+  posixIt(NO_FILE_MODES)("finds another key in the store file", () => {
     writeStore(`${SETTINGS_KEY}\n${FILE_KEY}`, 0o600);
     const scan = scanFiles(root, redactor, [exemption]);
     expect(scan.problems).toEqual([`<file key> in ${path.join("data", "plugins", "ai-gateway-services", "secrets", "apiKey")}`]);
@@ -94,7 +96,7 @@ describe("bb's secret store", () => {
 });
 
 describe("no clean verdict without reading everything", () => {
-  it.skipIf(runningAsRoot)("fails on a directory it cannot read", () => {
+  unlessRoot("fails on a directory it cannot read", () => {
     const locked = path.join(root, "home", ".cache", "locked");
     mkdirSync(locked, { recursive: true });
     writeFileSync(path.join(locked, "log"), FILE_KEY);
@@ -108,7 +110,7 @@ describe("no clean verdict without reading everything", () => {
     }
   });
 
-  it.skipIf(runningAsRoot)("fails on a file it cannot read", () => {
+  unlessRoot("fails on a file it cannot read", () => {
     writeFileSync(path.join(root, "secret.log"), "x");
     chmodSync(path.join(root, "secret.log"), 0o000);
     const scan = scanFiles(root, redactor, []);
