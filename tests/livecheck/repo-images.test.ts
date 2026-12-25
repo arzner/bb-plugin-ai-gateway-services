@@ -27,7 +27,7 @@ import {
 import { checkBase, demoWav, findPrivate, privateValues, proxyVariables, REFUSED_PORTS, remoteBrowserVariables } from "../../tools/repo-images/checks.js";
 import { DEMO_REPLIES, promptKind, startDemoGateway } from "../../tools/repo-images/demo-gateway.js";
 import { preflight, startGuardProxy } from "../../tools/repo-images/guard-proxy.js";
-import { NO_FILE_MODES, NO_SYMLINKS, posixIt } from "../helpers/platform.js";
+import { NO_FILE_MODES, NO_SYMLINKS, ON_WINDOWS, posixIt } from "../helpers/platform.js";
 import { REGISTER_TS } from "../helpers/register-ts.js";
 
 describe("checkBase", () => {
@@ -404,7 +404,7 @@ describe("the --keep marker", () => {
     expect(await stillServing({ base, dataDir: m.dataDir, launcherExited: null })).toMatch(/does not answer/u);
   });
 
-  posixIt(NO_FILE_MODES)("publishes the marker only if bb still serves at that moment: a bb that died after the first check leaves the earlier marker", async () => {
+  it("publishes the marker only if bb still serves at that moment: a bb that died after the first check leaves the earlier marker", async () => {
     const m = marker(dir);
     await mkdir(m.dataDir);
     await writeFile(path.join(m.dataDir, "host-id"), "host_abc123\n");
@@ -429,6 +429,8 @@ describe("the --keep marker", () => {
 
     // While it serves, the marker is replaced.
     expect(await publishKeptMarker(file, m, bb, async () => null)).toBeNull();
-    expect(readKeptMarker(file)).toEqual(m);
+    expect(JSON.parse(await readFile(file, "utf8"))).toEqual(m);
+    // It accepts only mode 0600, which Windows does not have.
+    if (!ON_WINDOWS) expect(readKeptMarker(file)).toEqual(m);
   });
 });

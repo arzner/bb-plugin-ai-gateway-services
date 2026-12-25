@@ -17,7 +17,7 @@ import { chmodSync } from "node:fs";
 
 import { answers, keepOrStop, KEPT_MARKER, keptProjectName, publishKeptMarker, stillServing, writeKeptMarker, type KeptMarker } from "../../tools/livecheck/kept-bb.js";
 import { findBbApp, portBindable, portInUse, stopChildren, ThrowawayBb, touchesLivePorts } from "../../tools/livecheck/throwaway-bb.js";
-import { NO_FILE_MODES, NO_PROCESS_GROUPS, posixIt } from "../helpers/platform.js";
+import { NO_FILE_MODES, NO_PROCESS_GROUPS, ON_WINDOWS, posixIt } from "../helpers/platform.js";
 import { freePortPair, releasePortPair } from "../helpers/ports.js";
 import { REGISTER_TS } from "../helpers/register-ts.js";
 
@@ -398,7 +398,7 @@ describe("the throwaway bb's lifecycle", () => {
     return file;
   }
 
-  posixIt(NO_FILE_MODES)("--keep on a busy port fails and leaves an earlier marker as it was", async () => {
+  it("--keep on a busy port fails and leaves an earlier marker as it was", async () => {
     const port = await freePortPair();
     const busy = net.createServer(() => {});
     await new Promise<void>((resolve) => busy.listen(port, "127.0.0.1", () => resolve()));
@@ -410,7 +410,7 @@ describe("the throwaway bb's lifecycle", () => {
       expect(await run.exited).toBe(1);
       expect(run.output().stdout).toMatch(/is in use/u);
       expect(readFileSync(marker, "utf8")).toBe(before);
-      expect(statSync(marker).mode & 0o777).toBe(0o600);
+      if (!ON_WINDOWS) expect(statSync(marker).mode & 0o777).toBe(0o600);
     } finally {
       await new Promise<void>((resolve) => busy.close(() => resolve()));
     }
