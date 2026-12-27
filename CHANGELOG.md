@@ -36,9 +36,11 @@ CI and tooling, not part of the installed plugin's behavior:
   on `windows-latest`; a release waits for it (#24).
 - CI fails when `engines.bb` does not give an `X.Y.Z` bb version, instead of
   silently testing with the latest bb (#27).
-- The live check ignores the machine's npm configuration and proxy variables,
-  and detects a busy port more reliably (#19, #21).
-- Tests no longer fail on a heavily loaded machine (#21).
+- The live check isolates npm from the machine's configuration, removes the
+  standard proxy variables, refuses Node's environment proxy mode, and detects
+  a busy port more reliably (#19, #21).
+- Fixed test failures under load that came from wall-clock measurements and
+  port races (#21).
 - The bundle inventory lists a nested dependency as its own package, and
   `--check` without a notices file fails (#23). The bundle still contains the
   same 12 packages.
