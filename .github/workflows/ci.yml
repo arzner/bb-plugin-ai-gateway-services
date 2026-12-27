@@ -26,8 +26,17 @@ jobs:
           # Tight perfLimit() bounds (tests/helpers/perf.ts); AGENTS.md, "Test determinism".
           BB_PERF_STRICT: "1"
       - run: npm run typecheck
-      - name: Install the bb CLI the plugin targets
-        run: npm install -g "bb-app@$(node -p "require('./package.json').engines.bb.replace(/^\D*/, '')")" --no-audit --no-fund
+      # Used by every job that needs bb. The version is checked before the
+      # install: npm would take an empty one ("bb-app@") as the latest release.
+      - &install-bb
+        name: Install the bb version the plugin targets
+        shell: bash
+        run: |
+          range=$(node -p "require('./package.json').engines.bb")
+          [[ "$range" =~ ^(>=|\^|~)?([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "::error::engines.bb in package.json must be X.Y.Z, optionally after >=, ^ or ~; got '$range'"; exit 1; }
+          version=${BASH_REMATCH[2]}
+          npm install -g "bb-app@$version" --no-audit --no-fund
+          npm ls -g bb-app
       - run: npm run build
       - name: Every bundled package is in THIRD_PARTY_NOTICES.md
         run: node scripts/bundle-inventory.mjs dist/server.js.map --check THIRD_PARTY_NOTICES.md
@@ -56,8 +65,7 @@ jobs:
           # The browser test looks for Chrome in its Linux location by default.
           CHROME_PATH: 'C:\Program Files\Google\Chrome\Application\chrome.exe'
       - run: npm run typecheck
-      - name: Install the bb CLI the plugin targets
-        run: npm install -g "bb-app@$(node -p "require('./package.json').engines.bb.replace(/^\D*/, '')")" --no-audit --no-fund
+      - *install-bb
       - run: npm run build
       - name: Every bundled package is in THIRD_PARTY_NOTICES.md
         run: node scripts/bundle-inventory.mjs dist/server.js.map --check THIRD_PARTY_NOTICES.md
@@ -81,8 +89,7 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - name: Install the bb version the plugin targets
-        run: npm install -g "bb-app@$(node -p "require('./package.json').engines.bb.replace(/^\D*/, '')")" --no-audit --no-fund
+      - *install-bb
       - name: Live check (mock gateway)
         run: npm run livecheck -- --out livecheck-report
       - uses: actions/upload-artifact@v7
