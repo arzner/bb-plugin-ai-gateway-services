@@ -2,12 +2,48 @@
 
 Each release notes the bb version it was checked against.
 
-## Unreleased
+## 0.1.3 (bb 0.52.0)
 
-- **Native Windows: local credential files are never used** (#24). File modes there do not show who has access, so `~/.config/bb/omniroute-runtime.env` and `~/.codex/config.toml` cannot be checked. The runtime env file was always rejected, with advice that cannot help (`run chmod 600 on it`); `config.toml` was rejected as group- or world-writable, or accepted when read-only. Now an existing file that would have been used is ignored with the reason and what to do instead: the plugin settings, or `AI_GATEWAY_BASE_URL` and `AI_GATEWAY_API_KEY` in the environment of the bb server. The description of the `baseUrl` setting and the error for a half-set pair do not offer local files there either. Linux and macOS behave as before.
-- **CI on Windows** (#24): the job `windows` runs the unit tests, the type check and the plugin build on `windows-latest`, and a release waits for it. Native Windows is not yet verified in a real bb (#25); the README and `docs/ARCHITECTURE.md` section 5.2 describe what works there.
-- `scripts/bundle-inventory.mjs` attributes bundled code to the package after the last path segment that is exactly `node_modules`, so a nested dependency is listed as its own package instead of counting as its parent; `--check` without a notices file now fails instead of only printing the inventory. The current bundle lists the same 12 packages.
-- **CI fails when the targeted bb version cannot be determined** (#27): the jobs that install `bb-app` check that `engines.bb` gives an `X.Y.Z` version first. Without one, npm would have installed the latest bb and CI would have stayed green.
+Safer credential handling on native Windows, with clearer messages there.
+Nothing changes on Linux and macOS (WSL2 counts as Linux), and the requests to
+the gateway are the same as in 0.1.2.
+
+Native Windows has **not been tried in a real bb yet** (#25): only the unit
+tests, the type check and the plugin build run there, in CI. If you use bb on
+native Windows, a report in #25 is welcome.
+
+- **Native Windows: local credential files are never used** (#24). File modes
+  there do not show who has access to a file, so the plugin cannot check
+  `~/.config/bb/omniroute-runtime.env` and `~/.codex/config.toml` and now
+  ignores both. Set the gateway URL and key in the plugin settings, or
+  `AI_GATEWAY_BASE_URL` and `AI_GATEWAY_API_KEY` in the environment of the bb
+  server.
+  - The runtime env file never worked there: it was refused with the advice to
+    run `chmod 600`, which cannot help on Windows.
+  - **Check your setup** if only the key is in the environment and the URL
+    comes from `config.toml`: a read-only `config.toml` was accepted until now.
+    Set the URL next to the key.
+- **Clearer messages on native Windows** (#24). When one of these files exists
+  and would have been used, `bb ai-gateway-services status` says why it is
+  ignored and what to do instead. The description of the `baseUrl` setting and
+  the error for a URL without a key (or a key without a URL) no longer suggest
+  local files. The README has a new "Windows" section with the credential
+  sources that work there.
+
+CI and tooling, not part of the installed plugin's behavior:
+
+- A `windows` CI job runs the unit tests, the type check and the plugin build
+  on `windows-latest`; a release waits for it (#24).
+- CI fails when `engines.bb` does not give an `X.Y.Z` bb version, instead of
+  silently testing with the latest bb (#27).
+- The live check isolates npm from the machine's configuration, removes the
+  standard proxy variables, refuses Node's environment proxy mode, and detects
+  a busy port more reliably (#19, #21).
+- Fixed test failures under load that came from wall-clock measurements and
+  port races (#21).
+- The bundle inventory lists a nested dependency as its own package, and
+  `--check` without a notices file fails (#23). The bundle still contains the
+  same 12 packages.
 
 ## 0.1.2 (bb 0.52.0)
 
