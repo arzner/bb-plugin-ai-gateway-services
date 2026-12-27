@@ -40,6 +40,21 @@ From a throwaway bb with a demo gateway (`npm run repo-images`, see [docs/RELEAS
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the verified BB `0.52.0` `experimental_aiServices` contract, gateway protocol quirks (`OmniRoute v3.8.55+` `codex-stt` form validation, `120 s` PCM ceiling, `2`-slot concurrency guard), embedded WASM silence-splitting pipeline, credential resolution rules, and test strategy.
 
+## Gateway compatibility
+
+The plugin needs these OpenAI-compatible endpoints:
+
+- **Thread titles and commit messages**: `POST /v1/responses` or `POST /v1/chat/completions`
+- **Voice input**: `POST /v1/audio/transcriptions`
+
+| Gateway | Thread titles and commit messages | Voice input |
+| --- | --- | --- |
+| OmniRoute | Tested | Tested |
+| LiteLLM, OpenRouter, New-API / One-API, Bifrost | Expected to work, not tested | Requires the endpoint above, not tested |
+| CLIProxyAPI | Expected to work, not tested | Not supported: the current version (`v8.1.38`) has no transcription endpoint, and it is not known whether one is planned |
+
+The default models are OmniRoute IDs. For any other gateway, set `textModels` and `voiceModel` to model IDs that it offers.
+
 ## Configuration
 
 Select the service per task in **Settings → AI services**, or:
