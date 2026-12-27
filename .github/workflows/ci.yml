@@ -32,8 +32,9 @@ jobs:
         name: Install the bb version the plugin targets
         shell: bash
         run: |
-          version=$(node -p "require('./package.json').engines.bb.replace(/^\D*/, '')")
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::no X.Y.Z version in engines.bb of package.json, got '$version'"; exit 1; }
+          range=$(node -p "require('./package.json').engines.bb")
+          [[ "$range" =~ ^(>=|\^|~)?([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "::error::engines.bb in package.json must be X.Y.Z, optionally after >=, ^ or ~; got '$range'"; exit 1; }
+          version=${BASH_REMATCH[2]}
           npm install -g "bb-app@$version" --no-audit --no-fund
           npm ls -g bb-app
       - run: npm run build
